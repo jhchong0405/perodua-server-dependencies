@@ -12,9 +12,9 @@ umask 077
 unset PGPASSWORD PGPASSFILE PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGOPTIONS \
     PGSERVICE PGSERVICEFILE PGSSLMODE || true
 
-RELEASE=oracle-view-grey-v1.0.113
+RELEASE=oracle-view-grey-v1.0.114
 # Published to the private registry only: every account that can pull it can read the secrets in it.
-IMAGE=perodua-deploy.novutal.com/oracle-view:grey-v1.0.113@sha256:ea0faf38e50e02e1f2e824f036619ff5360447fafa4bde3947a7a84538261842
+IMAGE=perodua-deploy.novutal.com/oracle-view:grey-v1.0.114@sha256:dfa40a997c2cc404db6faa105fce7071381dbc5bef5864ba98475be121ce9b92
 REGISTRY=${IMAGE%%/*}
 REPOSITORY=${IMAGE%%[:@]*}
 DIGEST=${IMAGE##*@}
