@@ -2633,7 +2633,7 @@ the marks of the settings that are empty on grey in the POST mode (PR #61) and t
 `grey-v1.0.176` set the roll 1344 and 1345 texts: B-324 (compact Pallet No of 15 characters or fewer on the WOM order palletId) and the adapter version 0.115.0 in the unit code reasons.
 `grey-v1.0.177` set the roll 1346 texts (debt batch 1215 P1 fixes, RP 691772539, adapter 0.116.0): EBS-1, EBS-5, PWS-1, EPAC-1, PSS-10 notes; field contract row base_numbers.
 `grey-v1.0.178` set the roll 1346 op-units notes (EBS-10, PO lines target, ISS order lines UOM field, price rows) and the roll 1347 texts (B-329 ISS order unit texts in the manifest, B-330 price known rows UOM_CODE, B-331 EBS item hold, B-332 BOX unit holds the order; RP e8d320fa3, adapter 0.116.0).
-`grey-v1.0.179` sets the roll 1348 texts (B-333 ISS writer unit texts, B-334 EBS item category step and refusal hold, B-335 ISS package hold) and the mapping manifest of e3552a53d field of Manual PO (RP 9bd5e3269).
+`grey-v1.0.179` sets the roll 1348 texts (B-333 ISS writer unit texts, B-334 EBS item category step and refusal hold, B-335 ISS package hold) and the mapping manifest of e3552a53d.
 
 The image holds the Oracle settings file and the password of the role
 `oracle_view_rp` (owner decision of 2026-11-06). This repository holds no secret of
