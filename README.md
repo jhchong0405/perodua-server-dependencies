@@ -2418,7 +2418,7 @@ The Oracle Field Browser is a web tool for the integration work. It shows the
 Oracle EBS objects, the RP database (`perodua_oracle2` on the DB server, the
 database of the grey App: owner decision of 2026-11-07) and the RP-to-Oracle
 mapping, and it has a SQL console. `oracle-view.sh` runs the pinned
-image `perodua-deploy.novutal.com/oracle-view:grey-v1.0.185` with Docker Compose on
+image `perodua-deploy.novutal.com/oracle-view:grey-v1.0.186` with Docker Compose on
 the App server, and on the DB server it makes the role that the tool signs in
 with. The tool is at `https://stgiss.perodua.com.my/dev/oracle-view/` through a
 route of [https.sh](#https). Every page and every API call needs a login.
@@ -2428,7 +2428,7 @@ route of [https.sh](#https). Every page and every API call needs a login.
 | Container `oracle-view` on `127.0.0.1:8797` only, run from `/opt/perodua-oracle-view` | App server |
 | Route `stgiss.perodua.com.my /dev/oracle-view/ 8797 strip,http` | App server, `/etc/perodua-https/routes.conf` |
 | Role `oracle_view_rp` on the database `perodua_oracle2`: read and write on the tables, read-only by default, every right of the owner of the database (DDL, `TRUNCATE`, `CREATE`), and the schema `ovb_stage` for the staging tables of Copy to RP | DB server (PostgreSQL 16) |
-| Image `perodua-deploy.novutal.com/oracle-view:grey-v1.0.185`, pulled by digest, or streamed from the Mac ([Install from a streamed image](#install-from-a-streamed-image)) | Private registry |
+| Image `perodua-deploy.novutal.com/oracle-view:grey-v1.0.186`, pulled by digest, or streamed from the Mac ([Install from a streamed image](#install-from-a-streamed-image)) | Private registry |
 
 The Code section of the tool shows the mapping that the RP code writes. The
 tool reads it from the RP database: `perodua_master_feed` stores it in the
@@ -2639,7 +2639,8 @@ the marks of the settings that are empty on grey in the POST mode (PR #61) and t
 `grey-v1.0.182` set the roll 1351 texts of B-340 ISS unit hold fixes and B-341 EBS item write fixes (live post_interfaces read 2026-12-15 12:29 KL, 5 field notes)
 `grey-v1.0.183` set the roll 1352 texts of B-342 PSS ETA DSS_POID, B-343 PSS stock availability (PSS-13 ready) and B-344 EBS item ATTRIBUTE5 (live post_interfaces and interface_settings read 2026-12-15 14:24 KL)
 `grey-v1.0.184` set PSS-13 PSS stock availability (job pss_stock_availability, DSS.SVC_POS_STOCK_AVAILABILITY) ready -> live: grey batches 433 to 449 all done, 200 lines each, written 14:24:09 to 15:06:13 KL, no error (read 2026-12-15 15:07 KL)
-`grey-v1.0.185` sets the roll 1354 note of B-350 on PSS-13 PSS stock availability (job pss_stock_availability, DSS.SVC_POS_STOCK_AVAILABILITY): AVAILABLE_QTY 0 for a lost or archived key, the old key set to 0 before a new key, duplicate keys held, refused batches wait for Retry or Cancel; state live unchanged (grey batch 509 done, read 2026-12-15 17:08 KL)
+`grey-v1.0.185` set the roll 1354 note of B-350 on PSS-13 PSS stock availability (job pss_stock_availability, DSS.SVC_POS_STOCK_AVAILABILITY): AVAILABLE_QTY 0 for a lost or archived key, the old key set to 0 before a new key, duplicate keys held, refused batches wait for Retry or Cancel; state live unchanged (grey batch 509 done, read 2026-12-15 17:08 KL)
+`grey-v1.0.186` sets the roll 1355 texts of B-354 on PSS-2, PPS-2 and PSS-16 (an RP cancel of an ISS staging order writes ORDER_LINE_STATUS 43, a LINE_STATUS 43 row and the header by the roll-up, 71 CAN) and of B-355 on PSOS-2 and the VSALES DTL and HDR columns (a line-only cancel: CANCELLED, CANCEL_FLAG Y, CANCELLED_BY RP; the header only when all lines are cancelled); states unchanged (grey batches 558 and 560 done, read 2026-12-15 18:38 KL)
 
 The image holds the Oracle settings file and the password of the role
 `oracle_view_rp` (owner decision of 2026-11-06). This repository holds no secret of
@@ -2986,7 +2987,7 @@ stream the image from the Mac and add `--no-pull`
   container again: the tool reads the users file at its start only;
 - checks `http://127.0.0.1:8797/healthz` on the server.
 
-Wait for `Installed: oracle-view-grey-v1.0.185`. Then read the first passwords:
+Wait for `Installed: oracle-view-grey-v1.0.186`. Then read the first passwords:
 
 ```bash
 sudo cat /opt/perodua-oracle-view/initial-login.txt
@@ -3158,7 +3159,7 @@ oracle-view.sh`).
    Save the stream tag, not the digest reference and not the release tag. An
    archive of a digest reference has no image name: `docker load` keeps it as a
    dangling image, and the digest reference does not find it. A release tag
-   (`grey-v1.0.185`) can move to a later image: then the release before it becomes
+   (`grey-v1.0.186`) can move to a later image: then the release before it becomes
    a dangling image, and the switch back to the last good release (`--pull
    never`) does not find it. Each digest has its own stream tag, so no later
    pin moves it.
@@ -3168,7 +3169,7 @@ oracle-view.sh`).
    images](#install-from-streamed-images) tells: the script runs
    `stream-image.sh` (`bash scripts/stream-image.sh grey oracle-view.sh`), with
    its checks, its lock for each server and its messages. The pin of
-   grey-v1.0.185 is one manifest (`docker buildx imagetools inspect`,
+   grey-v1.0.186 is one manifest (`docker buildx imagetools inspect`,
    2026-11-11).
 
 2. On the App server:
@@ -3298,7 +3299,7 @@ Do the steps in this order.
 | Container (App server) | `sudo bash oracle-view.sh uninstall`, then type `oracle-view`. It removes the container, `initial-login.txt` and the files `install` made. The state volume, the users file and the image stay; `install` uses them again. `--purge` also removes the state volume (the mapping edits and the SQL audit), the users file and every local image of `perodua-deploy.novutal.com/oracle-view`. It lists what it removed. When a step fails, it also lists what it did not remove, keeps the deployment and exits 1: correct the cause, then run it again |
 | Role (DB server) | `sudo bash oracle-view.sh drop-role`, then type `oracle_view_rp`. It ends the sessions of the role, removes its rights in `perodua_oracle2` and in `perodua_oracle` (when it exists, so that an old grant cannot make the drop fail) and drops it (also `oracle_view_ro` of an earlier bundle). It skips a `perodua_oracle` that does not accept connections. It also drops the schema `ovb_stage` with the staging tables of Copy to RP and their data: when `ovb_stage` holds tables, it lists them and stops before any change; run it again with `--drop-staging` when they can go. It also stops when an object outside `ovb_stage` depends on an object in it ([The staging schema ovb_stage](#the-staging-schema-ovb_stage)). The other objects of the role in `perodua_oracle2` and `perodua_oracle` (what the SQL console made, for example a table in `public`) stay: it gives them to the owner of that database and names them. It stops before any change when `oracle_view_rp` owns one of these databases: a different owner is needed first. Rows that the SQL console changed stay changed |
 | `pg_hba.conf` line (DB server), if you added one | `sudo cp -p HBA_FILE.before-oracle-view HBA_FILE`, then `sudo -u postgres psql -X -d postgres -c 'SELECT pg_reload_conf()'` |
-| Registry | Delete the tag `oracle-view:grey-v1.0.185` and the tags of earlier releases when nobody needs them: each image holds the secrets |
+| Registry | Delete the tag `oracle-view:grey-v1.0.186` and the tags of earlier releases when nobody needs them: each image holds the secrets |
 
 `uninstall` and `drop-role` without a terminal, or in a non-interactive run
 (`--non-interactive` or `KIT_NON_INTERACTIVE=1`), need `--confirm oracle-view`
