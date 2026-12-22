@@ -628,7 +628,10 @@ cmd_uninstall() {
     if [[ -f $DEPLOY_DIR/rp-service.env ]]; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     stop_timers
     for file in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/${file:?}"; done
-    ! has_systemd || systemctl daemon-reload
+    if has_systemd; then
+        systemctl daemon-reload
+        systemctl reset-failed "${UNITS[@]}" 2> /dev/null || true
+    fi
     if ((${#ids[@]})); then
         docker stop "${ids[@]}" > /dev/null
         docker rm --force "${ids[@]}" > /dev/null

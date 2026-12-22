@@ -449,7 +449,8 @@ class Service(unittest.TestCase):
         self.ok("stop")
         self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers]])
         self.ok("uninstall", "--confirm", PROJECT)
-        self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers], ["daemon-reload"]])
+        units = [name for timer in timers for name in (timer.replace(".timer", ".service"), timer)]
+        self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers], ["daemon-reload"], ["reset-failed", *units]])
 
     def test_a_dry_run_changes_nothing(self):
         before = self.files()
