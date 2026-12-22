@@ -12,6 +12,8 @@ Client Stable UIUX v1.2.2 on Ubuntu 24.04 amd64 servers with sudo and internet a
 - **Oracle Field Browser** (separate): the web tool for the integration work (the
   Oracle EBS objects, the RP database, the RP-to-Oracle mapping and a SQL
   console), also pulled from there. See [Oracle Field Browser](#oracle-field-browser).
+- **RP service** (separate): the read-only RP pages with their own database
+  beside the App, also pulled from there. See [RP service](docs/rp-service.md).
 
 Both can also run on one server: do steps 2 and 3 on that server. With two
 servers, allow **App → DB port 5432**. Browsers need **App port 8110**.
@@ -777,8 +779,8 @@ On grey (v0.55.1, with `IMAGE_MAIL=on` and `MAIL_REDIRECT_TO=off`), in a
 
 | Path | Contents |
 | --- | --- |
-| `scripts/` | `install-dependencies.sh`, `deploy-db.sh`, `deploy-app.sh`, `service.sh`, `uninstall.sh`, the helpers they use (`uat_guard.py`, `uat_admins.py`, `uat_demo.py`, `reset_database.py`), `iss-api.sh` (ISS-Oracle API), `rp-adapter.sh` (RP adapter), `oracle-view.sh` (Oracle Field Browser), `https.sh` (HTTPS with nginx, the certificate from an issuer or Let's Encrypt), `stream-image.sh` (on the Mac: puts pinned images on a server, see [Install from streamed images](#install-from-streamed-images)), `client-check.ps1` (the check of each host name from a Windows PC) and the configuration templates. Your `deploy.conf`, backups and filestore archive also go here. |
-| `docs/` | [DEPLOYMENT.md](docs/DEPLOYMENT.md) (full reference), [RUNBOOK.md](docs/RUNBOOK.md) (self-check after deployment) and [WAF-REDIRECT-LOOP-2026-10-08.md](docs/WAF-REDIRECT-LOOP-2026-10-08.md) (record of a redirect loop behind a WAF) |
+| `scripts/` | `install-dependencies.sh`, `deploy-db.sh`, `deploy-app.sh`, `service.sh`, `uninstall.sh`, the helpers they use (`uat_guard.py`, `uat_admins.py`, `uat_demo.py`, `reset_database.py`), `iss-api.sh` (ISS-Oracle API), `rp-adapter.sh` (RP adapter), `oracle-view.sh` (Oracle Field Browser), `rp-service.sh` with `rp-service/` (RP service), `rp-image.sh` (on the Mac: builds and pushes the images of the RP service), `https.sh` with `nginx-snippets/` (HTTPS with nginx, the certificate from an issuer or Let's Encrypt), `stream-image.sh` (on the Mac: puts pinned images on a server, see [Install from streamed images](#install-from-streamed-images)), `client-check.ps1` (the check of each host name from a Windows PC) and the configuration templates. Your `deploy.conf`, backups and filestore archive also go here. |
+| `docs/` | [DEPLOYMENT.md](docs/DEPLOYMENT.md) (full reference), [RUNBOOK.md](docs/RUNBOOK.md) (self-check after deployment), [rp-service.md](docs/rp-service.md) (the RP service) and [WAF-REDIRECT-LOOP-2026-10-08.md](docs/WAF-REDIRECT-LOOP-2026-10-08.md) (record of a redirect loop behind a WAF) |
 | `tests/` | Automated checks, see [tests/README.md](tests/README.md) |
 
 ## 1. Download (both servers)
@@ -1019,9 +1021,11 @@ pseudo-terminals. Thus an agent always sets the variable or the option.
 | `oracle-view.sh` | `install`: registry login | `--no-pull` after a stream from the Mac, or `docker login` first |
 | `oracle-view.sh` | `uninstall`: type the project name | `--confirm oracle-view` |
 | `oracle-view.sh` | `drop-role`: type the role name | `--confirm oracle_view_rp` (and `--drop-staging` when `ovb_stage` holds tables) |
+| `rp-service.sh` | None: it never asks | `uninstall` needs `--confirm perodua-rp`. A pull uses the saved Docker login of root; without it the pull fails. `KIT_NO_PULL=1` uses only images that are on the server |
 
 `oracle-view-stream.sh` runs on the Mac and asks nothing: ssh runs in batch
-mode and sudo with `-n`. It has no `--non-interactive`.
+mode and sudo with `-n`. It has no `--non-interactive`. `rp-image.sh` also runs
+on the Mac, asks nothing and has no `--non-interactive`.
 
 `iss-api.sh logs --follow` asks nothing, but it runs until it is stopped: a
 non-interactive run refuses it. An agent uses `logs` without `--follow`.
@@ -2412,6 +2416,12 @@ first puts the previous settings and secrets back.
 | An object `is not visible to this account` | The user lacks the synonym or the `SELECT` grant on it |
 | `Oracle call timed out` | A query ran longer than `CALL_TIMEOUT` seconds (`rp-adapter.env`); raise it for `--exact` on large views |
 
+## RP service
+
+`rp-service.sh` runs the read-only RP pages beside the App, with their own
+database, a refresh each night and the sign-in of the hub. The steps are in
+[docs/rp-service.md](docs/rp-service.md).
+
 ## Oracle Field Browser
 
 The Oracle Field Browser is a web tool for the integration work. It shows the
@@ -3743,6 +3753,35 @@ change. `apply` marks the `api` routes, and `status` shows
 the copy of `https.sh` that the Let's Encrypt renewal timer runs: an older copy
 refuses `api`.
 
+### Timeouts, snippets and the RP route
+
+nginx waits 720 seconds for an answer of a service. A line with the word
+`timeout` in place of the path changes this for one host name, or with `*` for
+all host names. The line of a host name wins:
+
+```
+# HOST                          PATH        SECONDS
+*                               timeout     2520
+```
+
+These options of a route add settings before or in its block:
+
+| Option | Effect |
+| --- | --- |
+| `snippet=NAME` | nginx reads `nginx-snippets/NAME.conf` of the kit immediately before the block of the route. `apply` installs the file in `/etc/nginx/snippets`. `perodua-dev-close` sends the pages below `/dev` to `/uat` and leaves the App API and the sign-in open |
+| `rp` | The route of the [RP service](docs/rp-service.md): the path stays, and a request body is at most 64 KB. Each App route on this server then gets a rule for `uiux/api/oidc/end_session` without an access log, because that address holds a token. `rp` does not go with `strip` or `api` |
+
+Do not put `snippet=perodua-dev-close` on a server without `/uat`: its `/dev`
+pages then go to a path that does not exist.
+
+### A change of the nginx file by hand
+
+`apply` writes the complete nginx file. When a person changed the installed file
+or an installed snippet, and the new file does not have these lines, `apply`
+stops before any change and prints the lines. Put the change into the table or
+into the snippet of the kit, then run `apply` again. `apply --discard-changes`
+drops the lines.
+
 ### Later
 
 Each is `sudo bash https.sh COMMAND` from the `scripts` folder, except the check
@@ -3753,7 +3792,7 @@ from a PC; `--help` lists them all.
 | Renew the certificate before it expires | `csr` (it keeps the key), have the request signed, `install-cert FILE [CHAIN]`. nginx is reloaded and must serve the new certificate, or the previous one comes back. |
 | Renew a certificate from Let's Encrypt | Nothing: `perodua-https-renew.timer` renews it when fewer than 30 days are left. After downloading a newer `scripts` folder, run `letsencrypt --renew` from it, which updates the copy of the script that the timer runs (`apply` from it also updates that copy). |
 | Change to a new key | `csr --new-key`, have the request signed, `install-cert FILE [CHAIN]` (or `letsencrypt`). nginx keeps the old key until then. |
-| Change a path or port | Edit the table, then `apply`. |
+| Change a path, a port or a timeout | Edit the table, then `apply`. |
 | Add a host name | Add it to the table, `csr`, have the request signed, `install-cert FILE [CHAIN]`, then `apply`. With Let's Encrypt: add it to the table, `letsencrypt` (it prints the new record), have the record created, `letsencrypt` again, then `apply`. |
 | Go back from Let's Encrypt to the issuer | `csr`, have the request signed, `install-cert FILE [CHAIN]`. The timer leaves that certificate alone. |
 | Remove HTTPS | `uninstall --confirm yes`, which also removes the Let's Encrypt timer. With `--purge` it also deletes the key, certificate, request and table, and the Let's Encrypt accounts and certificates. |
