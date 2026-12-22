@@ -1724,7 +1724,7 @@ class LetsEncryptTest(Base):
     def test_apply_updates_the_copy_that_the_timer_runs(self):
         self.le_installed()
         copy = self.lib / "https.sh"
-        older = SCRIPT.read_text().replace("(strip|http|api)", "(strip)")  # before http
+        older = SCRIPT.read_text().replace("(strip|http|api|", "(strip|")  # before http
         self.assertNotEqual(older, SCRIPT.read_text())
         copy.write_text(older)
         command = re.search(r"^ExecStart=(.*)$", self.unit("service"), re.M).group(1).split()
