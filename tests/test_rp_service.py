@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -39,6 +40,8 @@ NEW_FILES = [
     SOURCE / "checks.py", SOURCE / "beside.yml", SOURCE / "beside.conf.template", SOURCE / "release.env",
     SCRIPTS / "nginx-snippets" / "perodua-dev-close.conf",
 ]
+GB = 1024 * 1024
+UAT_ISSUER = ISSUER.replace("/dev/", "/uat/")
 JWK = {"kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256", "n": "u" * 342, "e": "AQAB"}
 
 
@@ -60,10 +63,18 @@ with open(os.environ["FAKE_LOCK"], "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         entry["lock"] = "held"
+with open(os.environ["FAKE_LOCK"].replace(".lock", "-keys.lock"), "a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        entry["keys_lock"] = "free"
+    except BlockingIOError:
+        entry["keys_lock"] = "held"
 out, status = "", 0
 PROJECT = "label=com.docker.compose.project=perodua-rp"
 if args == ["compose", "version"]:
     out = "Docker Compose version v5.5.1\n"
+elif args == ["info", "--format", "{{.DockerRootDir}}"]:
+    out = "/var/lib/docker\n"
 elif args[:1] == ["compose"]:
     action = args[11:]
     entry["action"] = action
@@ -113,7 +124,10 @@ elif args[:1] == ["pull"]:
 elif args == ["logs", "--follow", "run1"]:
     out = "copy done tables=48\n"
     if state["result"] == "stopped":
-        os.kill(os.getppid(), 15)
+        parent = os.getppid()
+        if open(f"/proc/{parent}/comm").read().strip() == "timeout":
+            parent = int(open(f"/proc/{parent}/stat").read().rsplit(")", 1)[1].split()[1])
+        os.kill(parent, 15)
         sys.exit(143)
 elif args == ["wait", "run1"]:
     out = f"{state['result']}\n"
@@ -154,6 +168,14 @@ FAKE_SS = r'''#!/usr/bin/env python3
 import json, os
 if json.load(open(os.environ["FAKE_STATE"]))["port_used"]:
     print("LISTEN 0 4096 127.0.0.1:18762 0.0.0.0:*")
+'''
+FAKE_DF = r'''#!/usr/bin/env python3
+import json, os, sys
+state = json.load(open(os.environ["FAKE_STATE"]))
+assert sys.argv[1:3] == ["-Pk", "--"], sys.argv
+print("Filesystem 1024-blocks Used Available Capacity Mounted on")
+for path in sys.argv[3:]:
+    print("/dev/vda1 103000000 1", state["free"].get(path, state["free"]["/"]), "1% /")
 '''
 FAKE_SYSTEMCTL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -203,6 +225,13 @@ class Files(unittest.TestCase):
         self.assertEqual((SOURCE / "beside.yml").read_text().count("ports:"), 1)
         self.assertIn('  edge:\n    driver_opts:\n      com.docker.network.bridge.enable_ip_masquerade: "false"\n', text)
         self.assertEqual(text.count("source]"), 1)
+
+    def test_the_kernel_stops_this_service_before_the_app(self):
+        text = (SOURCE / "service.yml").read_text()
+        blocks = dict(re.findall(r"(?m)^  (db|migrate|api|web|refresh):\n((?:    .*\n)+)", text.split("\nnetworks:\n")[0]))
+        self.assertEqual({name for name, block in blocks.items() if "    oom_score_adj: 1000\n" in block}, {"db", "migrate", "api", "web", "refresh"})
+        for limit in ("cpus", "pids_limit"):
+            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh"})
 
 
 class Launch(unittest.TestCase):
@@ -327,10 +356,10 @@ class Service(unittest.TestCase):
         self.state.write_text(json.dumps({
             "config": 0, "up": [], "refresh": 0, "access": 0, "running": [], "owners": [], "app": ["appweb1"], "web_image": WEB_IMAGE,
             "images": [WEB_IMAGE], "revision": COMMIT, "pull_error": "", "answer": "401", "port_used": False,
-            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": [], "psql": 0}))
+            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": [], "psql": 0, "free": {"/": 40 * GB}}))
         fakes = self.tmp / "bin"
         fakes.mkdir()
-        for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("systemctl", FAKE_SYSTEMCTL)):
+        for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("df", FAKE_DF), ("systemctl", FAKE_SYSTEMCTL)):
             (fakes / name).write_text(text)
             (fakes / name).chmod(0o755)
         self.lock = lock_path(PROJECT)
@@ -368,8 +397,45 @@ class Service(unittest.TestCase):
     def deploy(self, command="install", *args):
         return self.ok(command, "--config", self.config, "--release", self.release, *args)
 
+    def deploy_output(self, *args):
+        self.deploy(*args)
+        return self.outputs[-1]
+
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def systemd(self):
+        SYSTEMD.mkdir(parents=True)
+        self.addCleanup(SYSTEMD.rmdir)
+
+    def systemctl(self):
+        return [call["systemctl"] for call in self.calls() if "systemctl" in call]
+
+    def newer(self, letter="b2"):
+        pins = {key: pin.replace("a1a1", letter * 2) for key, pin in PINS.items()}
+        self.write_release(RP_COMMIT=letter * 20, **pins)
+        self.set_state(revision=letter * 20)
+        return pins
+
+    def allow(self, text):
+        users = self.tmp / "users"
+        users.write_text(text)
+        return self.ok("allow", users)
+
+    def uat(self):
+        app = self.tmp / "app-uat"
+        if not app.exists():
+            shutil.copytree(self.app, app)
+            (app / "compose.yml").write_text((self.app / "compose.yml").read_text().replace('"demo"', '"perodua_uat"'))
+        self.config.write_text(f"RP_APP_DIR={app}\nRP_SOURCE_DATABASE=perodua_uat\nRP_ISSUER={UAT_ISSUER}\nRP_HUB_BASE=http://127.0.0.1:8111/uat\n")
+
+    def dev(self):
+        self.config.write_text(f"RP_APP_DIR={self.app}\nRP_SOURCE_DATABASE=demo\nRP_ISSUER={ISSUER}\nRP_HUB_BASE=http://127.0.0.1:8110/dev\n")
+
+    def good_ended(self, hours):
+        ended = subprocess.run(["date", "-d", f"{hours} hours ago", "+%Y-%m-%d %H:%M:%S %z"], capture_output=True, text=True, check=True).stdout
+        file = self.dir / "last-refresh"
+        file.write_text(re.sub(r"(?m)^GOOD=.*\n", f"GOOD={ended}", file.read_text()))
 
     def actions(self, first):
         return [call for call in self.calls() if call.get("action", [None])[:1] == [first]]
@@ -428,24 +494,24 @@ class Service(unittest.TestCase):
     def test_the_timers(self):
         self.deploy()
         read = lambda name: (self.units / name).read_text()
-        self.assertIn("OnCalendar=*-*-* 02:30:00 Asia/Kuala_Lumpur\n", read("perodua-rp-refresh.timer"))
+        self.assertIn("OnCalendar=*-*-* 02:30:00 Asia/Kuala_Lumpur\nOnCalendar=*-*-* 04:30:00 Asia/Kuala_Lumpur\nPersistent=true\n",
+                      read("perodua-rp-refresh.timer"))
         self.assertIn("OnCalendar=*:0/5\n", read("perodua-rp-keys.timer"))
-        self.assertIn(f"ExecStart=/bin/bash {self.dir}/rp-service.sh refresh --dir {self.dir}\nSuccessExitStatus=3\n", read("perodua-rp-refresh.service"))
+        self.assertIn(f"ExecStart=/bin/bash {self.dir}/rp-service.sh refresh --timer --dir {self.dir}\nSuccessExitStatus=3\n", read("perodua-rp-refresh.service"))
         self.assertIn(f"ExecStart=/bin/bash {self.dir}/rp-service.sh keys --dir {self.dir}\n", read("perodua-rp-keys.service"))
         for path in self.units.iterdir():
             self.assertNotIn("#", path.read_text())
-        self.config.write_text(self.config.read_text() + "RP_REFRESH_TIME=03:15\n")
+        self.config.write_text(self.config.read_text() + "RP_REFRESH_TIME=22:08\n")
         self.deploy("update")
-        self.assertIn("OnCalendar=*-*-* 03:15:00 Asia/Kuala_Lumpur\n", read("perodua-rp-refresh.timer"))
+        self.assertIn("OnCalendar=*-*-* 22:08:00 Asia/Kuala_Lumpur\nOnCalendar=*-*-* 00:08:00 Asia/Kuala_Lumpur\n", read("perodua-rp-refresh.timer"))
         self.ok("keys", script=self.dir / "rp-service.sh")
         self.ok("refresh", script=self.dir / "rp-service.sh")
 
     @unittest.skipUnless(IN_CONTAINER and not SYSTEMD.is_dir(), "needs a container without systemd")
     def test_the_timers_start_and_stop_with_systemd(self):
-        SYSTEMD.mkdir(parents=True)
-        self.addCleanup(SYSTEMD.rmdir)
+        self.systemd()
         timers = ["perodua-rp-refresh.timer", "perodua-rp-keys.timer"]
-        commands = lambda: [call["systemctl"] for call in self.calls() if "systemctl" in call]
+        commands = self.systemctl
         self.deploy()
         self.assertEqual(commands(), [["daemon-reload"], ["enable", "--quiet", *timers], ["restart", *timers]])
         self.assertIn("perodua-rp-refresh.timer: active, next run Wed 2026-12-23 02:30:00 +08", self.ok("status"))
@@ -453,7 +519,21 @@ class Service(unittest.TestCase):
         self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers]])
         self.ok("uninstall", "--confirm", PROJECT)
         units = [name for timer in timers for name in (timer.replace(".timer", ".service"), timer)]
-        self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers], ["daemon-reload"], ["reset-failed", *units]])
+        self.assertEqual(commands(), [["disable", "--now", "--quiet", *timers], ["clean", "--what=state", timers[0]],
+                                      ["daemon-reload"], ["reset-failed", *units]])
+
+    @unittest.skipUnless(IN_CONTAINER and not SYSTEMD.is_dir(), "needs a container without systemd")
+    def test_a_failed_update_of_a_stopped_service_starts_the_timers_again(self):
+        self.systemd()
+        self.deploy()
+        self.ok("stop")
+        self.newer()
+        self.set_state(up=[1, 0])
+        (self.units / "perodua-rp-refresh.timer").unlink()
+        self.assertIn("The last good release runs again", self.refused(1, "update", "--release", self.release))
+        timers = ["perodua-rp-refresh.timer", "perodua-rp-keys.timer"]
+        self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "--quiet", *timers], ["restart", *timers]])
+        self.assertTrue((self.units / "perodua-rp-refresh.timer").exists())
 
     def test_a_dry_run_changes_nothing(self):
         before = self.files()
@@ -490,6 +570,9 @@ class Service(unittest.TestCase):
             (dict(settings="RP_OTHER=1\n"), "has an unknown key"),
             (dict(settings="a line\n"), "is not a KEY=VALUE line"),
             (dict(settings=f"RP_APP_DIR={self.tmp}\n"), "is not the folder of an App"),
+            (dict(settings="RP_SOURCE_DATABASE=perodua_uat\n"), "that App uses demo"),
+            (dict(settings="RP_FREE_DISK=ten\n"), "a size, such as 10g"),
+            (dict(state=dict(free={"/": 9 * GB})), "The disk has 9216 MB free, and RP_FREE_DISK needs 10240 MB. No image was pulled"),
             (dict(release=dict(RP_SERVICE_IMAGE="")), "RP_SERVICE_IMAGE in"),
             (dict(release=dict(RP_DB_IMAGE="postgres:16")), "is not an image with its digest"),
             (dict(release=dict(RP_COMMIT="master")), "is not a commit"),
@@ -537,6 +620,38 @@ class Service(unittest.TestCase):
         self.set_state(pull_error="")
         self.deploy()
 
+    def test_the_disk_is_checked_only_for_a_pull(self):
+        self.set_state(free={"/": GB}, images=[WEB_IMAGE, *PINS.values()])
+        self.deploy()
+        self.newer()
+        before = self.files()
+        for more in ((), ("--dry-run",)):
+            self.assertIn("The disk has 1024 MB free", self.refused(1, "update", "--release", self.release, *more))
+            self.assert_no_change()
+            self.assertEqual(self.files(), before)
+        self.config.write_text(self.config.read_text() + "RP_FREE_DISK=900m\n")
+        self.deploy("update")
+
+    def test_a_refresh_needs_free_disk_space(self):
+        self.deploy()
+        self.ok("refresh")
+        good = self.last_refresh()["GOOD"]
+        self.assertIn("Disk:     more than 10g free\n", self.ok("status"))
+        for free in ({"/": 9 * GB}, {"/": 40 * GB, str(self.dir): 9 * GB}):
+            with self.subTest(free=free):
+                self.set_state(free=free)
+                self.assertIn("The disk has 9216 MB free, and RP_FREE_DISK needs 10240 MB. The refresh did not start", self.refused(1, "refresh"))
+                self.assertEqual([self.actions("run"), len(self.actions("exec"))], [[], 1])
+                found = self.last_refresh()
+                self.assertEqual((found["RESULT"], found["GOOD"]), ("failed", good))
+                self.assertIn("Disk:     The disk has 9216 MB free", self.ok("status"))
+                self.refused(1, "refresh", "--dry-run")
+                self.assertEqual((self.actions("run"), self.last_refresh()), ([], found))
+        self.set_state(free={"/": "-"})
+        self.assertIn("Cannot read the free space of the disk", self.refused(1, "refresh"))
+        self.set_state(free={"/": 10 * GB})
+        self.ok("refresh")
+
     def test_a_second_run_stops_at_the_lock(self):
         self.deploy()
         before = self.files()
@@ -566,6 +681,42 @@ class Service(unittest.TestCase):
                 self.assert_no_change()
                 held.close()
                 self.ok("refresh")
+
+    def test_the_timer_waits_for_another_command_and_names_a_skipped_refresh(self):
+        self.deploy()
+        self.ok("refresh")
+        self.good_ended(24)
+        good = self.last_refresh()["GOOD"]
+        held = self.hold(self.lock)
+        self.assertIn("runs for a long time", self.refused(3, "refresh", "--timer", PERODUA_RP_TIMER_WAIT="1"))
+        found = self.last_refresh()
+        self.assertEqual((found["RESULT"], found["GOOD"], self.actions("run")), ("skipped", good, []))
+        self.assertIn("Refresh:  skipped, ", self.ok("status"))
+        running = "".join(f"{key}={value}\n" for key, value in dict(found, RESULT="running").items())
+        (self.dir / "last-refresh").write_text(running)
+        self.refused(3, "refresh", "--timer", PERODUA_RP_TIMER_WAIT="1")
+        self.assertEqual((self.dir / "last-refresh").read_text(), running)
+        closer = threading.Timer(2, held.close)
+        closer.start()
+        self.ok("refresh", "--timer", PERODUA_RP_TIMER_WAIT="50")
+        self.assertEqual(self.last_refresh()["RESULT"], "done")
+        self.assertIn("must be a number of seconds", self.refused(2, "refresh", PERODUA_RP_TIMER_WAIT="x"))
+
+    def test_the_second_start_of_the_timer_only_repeats_a_missing_refresh(self):
+        self.deploy()
+        self.ok("refresh", "--timer")
+        self.assertEqual(len(self.actions("run")), 1)
+        before = self.files()
+        self.assertIn("The timer has nothing to do", self.ok("refresh", "--timer"))
+        self.assertEqual((self.actions("run"), self.files()), ([], before))
+        self.good_ended(24)
+        self.set_state(refresh=1)
+        self.refused(1, "refresh", "--timer")
+        self.set_state(refresh=0)
+        self.ok("refresh", "--timer")
+        self.assertEqual((len(self.actions("run")), self.last_refresh()["RESULT"]), (1, "done"))
+        self.ok("refresh")
+        self.assertEqual(len(self.actions("run")), 1)
 
     def test_refresh(self):
         self.deploy()
@@ -607,7 +758,7 @@ class Service(unittest.TestCase):
         self.set_state(refresh=0, once=["refresh0"])
         self.ok("refresh")
         self.assertEqual([(call.get("action") or call["args"])[0] for call in self.calls() if call.get("args", ["ps"])[0] != "ps"],
-                         ["compose", "exec","stop", "rm", "run", "logs", "wait", "stop", "rm"])
+                         ["compose", "exec", "info", "stop", "rm", "run", "logs", "wait", "stop", "rm"])
 
     def test_a_refresh_first_removes_a_database_that_a_stopped_one_left(self):
         self.deploy()
@@ -646,6 +797,10 @@ class Service(unittest.TestCase):
                 self.assertEqual(keys.read_bytes(), before)
                 self.assertEqual([path.name for path in keys.parent.iterdir()], ["jwks.json"])
 
+    def test_the_key_timer_can_run_while_the_containers_start(self):
+        self.deploy()
+        self.assertEqual([call["keys_lock"] for call in self.actions("up")], ["free"])
+
     def test_an_install_without_keys_starts_and_says_so(self):
         self.set_state(jwks=None)
         self.deploy()
@@ -660,7 +815,8 @@ class Service(unittest.TestCase):
         call = self.actions("run")[0]
         self.assertEqual(call["action"], [*RUN, "migrate", "python", "-m", "rp.beside", "access"])
         self.assertIn("RP_HUB_SUBJECTS=7,12\n", call["values"])
-        self.assertEqual((self.dir / "subjects").read_text(), "7,12\n")
+        self.assertEqual((self.dir / "subjects").read_text(), f"RP_HUB_ISSUER={ISSUER}\nRP_HUB_SUBJECTS=7,12\n")
+        self.assertEqual((self.dir / ".last-good" / "compose.env").read_bytes(), (self.dir / "compose.env").read_bytes())
         self.assertIn("Users:    2 may sign in", self.ok("status"))
         before = self.files()
         users.write_text("9\n")
@@ -678,7 +834,30 @@ class Service(unittest.TestCase):
         for more in ((), ("--dry-run",)):
             self.assertIn("The database of the RP service does not run", self.refused(1, "allow", users, *more))
             self.assertEqual(self.actions("run"), [])
-        self.assertEqual((self.dir / "subjects").read_text(), "7,12\n")
+        self.assertEqual(self.files(), before)
+
+    def test_a_stopped_allow_keeps_the_present_list(self):
+        self.deploy()
+        self.allow("7\n12\n")
+        before = self.files()
+        self.set_state(access="stopped")
+        (self.tmp / "users").write_text("7\n")
+        self.assertEqual(self.run_script("allow", self.tmp / "users").returncode, 143)
+        self.assertIn("RP_HUB_SUBJECTS=7\n", self.actions("run")[0]["values"])
+        self.assertEqual(self.files(), before)
+
+    def test_allow_changes_only_the_list_of_the_last_good_release(self):
+        self.deploy()
+        good = self.dir / ".last-good" / "compose.env"
+        older = good.read_text().replace("a1a1", "0c0c")
+        good.write_text(older)
+        self.allow("7\n")
+        self.assertEqual(good.read_text(), older.replace("RP_HUB_SUBJECTS=999999999999\n", "RP_HUB_SUBJECTS=7\n"))
+        self.assertEqual(self.values()["RP_SERVICE_IMAGE"], PINS["RP_SERVICE_IMAGE"])
+        other = good.read_text().replace(ISSUER, UAT_ISSUER)
+        good.write_text(other)
+        self.allow("9\n")
+        self.assertEqual(good.read_text(), other)
 
     def test_hub_entry_writes_nothing(self):
         present = json.dumps(CLIENTS)
@@ -687,20 +866,63 @@ class Service(unittest.TestCase):
         for text in ("", json.dumps(dict(CLIENTS, wom={"name": "WOM"})), json.dumps(dict(CLIENTS, rp=CLIENTS["wom"]))):
             result = self.run_script("hub-entry", stdin=text)
             self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.deploy()
+        self.tmp.chmod(0o755)
+        command = ["bash", str(SCRIPT), "hub-entry", "--dir", str(self.dir)]
+        result = subprocess.run(command, env=self.env, input=present, capture_output=True, text=True, timeout=30, user=65534, group=65534, extra_groups=[])
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn(f"Cannot read the saved settings in {self.dir}", result.stderr)
+        command[-1] = str(self.tmp / "none")
+        result = subprocess.run(command, env=self.env, input=present, capture_output=True, text=True, timeout=30, user=65534, group=65534, extra_groups=[])
+        self.assertEqual((result.returncode, list(json.loads(result.stdout))), (0, ["tms", "wom", "wom-dev", "rp"]))
         self.config.write_text("RP_HOST=uat.example.com\nRP_PREFIX=/rpx\n")
         self.assertEqual(json.loads(self.ok("hub-entry", "--config", self.config, stdin=present))["rp"]["post_logout_redirect_uri"],
                          "https://uat.example.com/rpx/app/")
 
     def test_uat_is_a_change_of_settings_only(self):
         self.deploy()
-        self.config.write_text(self.config.read_text() + "RP_ISSUER=https://stgiss.perodua.com.my/uat/uiux/api/oidc\n"
-                               "RP_HUB_BASE=http://127.0.0.1:8111/uat\nRP_SOURCE_DATABASE=perodua_uat\n")
+        self.uat()
         self.deploy("update")
-        self.assertEqual(self.values()["RP_HUB_ISSUER"], "https://stgiss.perodua.com.my/uat/uiux/api/oidc")
+        self.assertEqual(self.values()["RP_HUB_ISSUER"], UAT_ISSUER)
         self.assertEqual(self.values()["RP_SOURCE_DATABASE"], "perodua_uat")
         self.assertIn("http://127.0.0.1:8111/uat/uiux/api/oidc/jwks", [call["curl"][-1] for call in self.calls() if "curl" in call])
         self.ok("update", "--release", self.release)
         self.assertEqual(self.values()["RP_SOURCE_DATABASE"], "perodua_uat")
+
+    def test_the_list_of_one_hub_is_not_used_for_another_hub(self):
+        self.deploy()
+        self.allow("7\n12\n")
+        self.uat()
+        self.assertIn(f"The saved list of users is for the hub {ISSUER}", self.deploy_output("update", "--dry-run"))
+        self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "7,12")
+        output = self.deploy_output("update")
+        self.assertIn(f"It is not used for {UAT_ISSUER}", output)
+        self.assertIn("rp-service.sh allow FILE (nobody can sign in yet)", output)
+        for command in (("status",), ("update", "--release", self.release)):
+            self.ok(*command)
+            self.assertIn("The saved list of users is for the hub", self.outputs[-1])
+            self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "999999999999")
+        self.assertIn("Users:    0 may sign in", self.ok("status"))
+        self.allow("9\n")
+        self.assertEqual((self.dir / "subjects").read_text(), f"RP_HUB_ISSUER={UAT_ISSUER}\nRP_HUB_SUBJECTS=9\n")
+        self.ok("update", "--release", self.release)
+        self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "9")
+        self.dev()
+        self.deploy("update")
+        self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "999999999999")
+
+    def test_a_failed_change_of_the_hub_keeps_the_list_and_the_keys_of_the_old_hub(self):
+        self.deploy()
+        self.allow("7\n12\n")
+        self.uat()
+        self.set_state(up=[1, 0])
+        self.assertIn("The last good release runs again", self.refused(1, "update", "--config", self.config, "--release", self.release))
+        self.assertEqual([re.search(r"RP_HUB_SUBJECTS=(\S+)", call["values"]).group(1) for call in self.actions("up")], ["999999999999", "7,12"])
+        self.assertEqual([call["curl"][-1] for call in self.calls() if call.get("curl", [""])[-1].endswith("/jwks")],
+                         ["http://127.0.0.1:8111/uat/uiux/api/oidc/jwks", "http://127.0.0.1:8110/dev/uiux/api/oidc/jwks"])
+        self.assertIn("Users:    2 may sign in", self.ok("status"))
+        self.ok("update", "--release", self.release)
+        self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "7,12")
 
     def test_a_release_that_does_not_start_gives_way_to_the_last_good_one(self):
         self.deploy()
@@ -798,7 +1020,7 @@ class Service(unittest.TestCase):
             self.assertNotIn(PASSWORD, text)
 
     def test_usage(self):
-        for args in ((), ("start",), ("install", "--purge"), ("status", "--dry-run"), ("allow",), ("refresh", "now"), ("status", "--other")):
+        for args in ((), ("start",), ("install", "--purge"), ("status", "--dry-run"), ("allow",), ("refresh", "now"), ("status", "--other"), ("keys", "--timer")):
             with self.subTest(args=args):
                 result = subprocess.run(["bash", str(SCRIPT), *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 2, result.stderr)

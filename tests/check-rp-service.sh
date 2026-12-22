@@ -29,7 +29,7 @@ HOST=stgiss.perodua.com.my
 ROWS="SELECT coalesce(string_agg(id::text,',' ORDER BY id),'') FROM kit_check.part"
 if [[ -n ${RP_CHECK_SERVICE:-} ]]; then ROWS="SELECT oid FROM pg_database WHERE datname='rp'"; fi
 NOT_VALID='SELECT datname FROM pg_database WHERE datconnlimit=-2'
-LAB='' PASSED=0 FAILED=0 OUT='' CODE=0 ALL_OUTPUT='' BUILT=()
+LAB='' PASSED=0 FAILED=0 OUT='' CODE=0 ALL_OUTPUT='' REFRESH_LOG='' BUILT=()
 
 cleanup() {
     local ref
@@ -65,6 +65,10 @@ rows() { server docker exec "$(container db)" psql -U rp_owner -d rp -Atc "$ROWS
 maintain() { server docker exec "$(container db)" psql -U rp_owner -d postgres -qAtc "$1"; }
 source_sql() { docker exec "$SOURCE" psql -U postgres -d demo -qAtc "$1" < /dev/null; }
 answers() { server curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "$@"; }
+rp_compose() {
+    server docker compose --project-name perodua-rp --project-directory /opt/perodua-rp --env-file /opt/perodua-rp/compose.env \
+        --file /opt/perodua-rp/beside.yml --file /opt/perodua-rp/service.yml "$@"
+}
 reaches() { server nsenter -t "$(server docker inspect -f '{{.State.Pid}}' "$1")" -n nc -z -w 3 "$SOURCE_IP" 5432 > /dev/null 2>&1; }
 no_way() { [[ -n $1 ]] && ! reaches "$1"; }
 wait_for() {
@@ -153,6 +157,7 @@ services:
       DB_HOST: "$SOURCE_IP"
       DB_PORT: "5432"
       DB_USER: "odoo"
+      DB_NAME: "demo"
   web:
     image: $WEB_PIN
     entrypoint: ["sh", "-c", "cp /hub/hub.conf.template /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'"]
@@ -196,10 +201,15 @@ for item in db:536870912 migrate:536870912 api:805306368 web:134217728; do
     check "the memory limit of ${item%%:*}" equal "$(server docker inspect -f '{{.HostConfig.Memory}}' "$id")" "${item#*:}"
 done
 for name in db api web; do check "$name has no way to the database host" no_way "$(container "$name")"; done
-SLEEPER=$(server docker compose --project-name perodua-rp --project-directory /opt/perodua-rp --env-file /opt/perodua-rp/compose.env \
-    --file /opt/perodua-rp/beside.yml --file /opt/perodua-rp/service.yml run -d --rm --no-deps -T --entrypoint sleep refresh 60 2> /dev/null | tail -n 1)
+SLEEPER=$(rp_compose run -d --rm --no-deps -T --entrypoint sleep refresh 60 2> /dev/null | tail -n 1)
 check 'the refresh container has a way to the database host' reaches "$SLEEPER"
 check 'the memory limit of refresh' equal "$(server docker inspect -f '{{.HostConfig.Memory}}' "$SLEEPER")" 268435456
+LIMITS='{{.HostConfig.OomScoreAdj}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}'
+check 'the kernel stops refresh before the App, with 1 CPU and 100 processes' equal "$(server docker inspect -f "$LIMITS" "$SLEEPER")" '1000 1000000000 100'
+check 'the kernel stops db before the App, with 2 CPUs and 200 processes' equal "$(server docker inspect -f "$LIMITS" "$(container db)")" '1000 2000000000 200'
+for name in api web; do
+    check "the kernel stops $name before the App" equal "$(server docker inspect -f '{{.HostConfig.OomScoreAdj}}' "$(container "$name")")" 1000
+done
 INSPECTED=$(server docker inspect "$SLEEPER")
 server docker rm -f "$SLEEPER" > /dev/null
 
@@ -218,6 +228,11 @@ if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
     check 'a second refresh takes the new row' equal "$(rows)" 1,2,3,4
     check 'a refresh removes the database that a stopped one left' equal "$(maintain "$NOT_VALID")" ''
 fi
+KEPT=$(rp_compose run -d --no-deps -T refresh --source odoo --scope demo --company 1 --report /reports/check.json --dry-run 2> /dev/null | tail -n 1)
+server docker wait "$KEPT" > /dev/null
+REFRESH_LOG=$(server docker logs "$KEPT" 2>&1)
+INSPECTED+=$(server docker inspect "$KEPT")
+server docker rm "$KEPT" > /dev/null
 BEFORE=$(rows)
 source_sql 'ALTER TABLE part RENAME TO gone' > /dev/null
 service refresh
@@ -237,6 +252,15 @@ for file in /root/grey-oracle.lock /root/uat.lock "$OWN_LOCK"; do
     check "no refresh starts while $file is held" eval '[[ $CODE == 3 ]] && equal "$(rows)" "$BEFORE"'
     sleep 9
 done
+
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    service refresh --timer
+    check 'the timer has nothing to do when a good refresh ended in the last 3 hours' eval '[[ $CODE == 0 ]] && has "nothing to do"'
+fi
+server sh -c 'cp /opt/perodua-rp/rp-service.env /lab/saved.env; sed -i "s/^RP_FREE_DISK=.*/RP_FREE_DISK=99999g/" /opt/perodua-rp/rp-service.env'
+service refresh
+check 'a refresh needs the free space of RP_FREE_DISK' eval '[[ $CODE == 1 ]] && has "RP_FREE_DISK needs 102398976 MB" && equal "$(rows)" "$BEFORE"'
+server cp /lab/saved.env /opt/perodua-rp/rp-service.env
 
 printf '\n== users and keys\n'
 service allow /lab/users
@@ -273,8 +297,9 @@ service update --release /lab/b.env
 check 'update starts a stopped service' equal "$CODE" 0
 
 printf '\n== secrets\n'
+check 'control: the log of a refresh container is kept' eval '((${#REFRESH_LOG} > 10))'
 IDS=$(server docker ps -aq --filter label=com.docker.compose.project=perodua-rp)
-LOGS=''
+LOGS=$REFRESH_LOG
 for id in $IDS; do
     INSPECTED+=$(server docker inspect "$id")
     LOGS+=$(server docker logs "$id" 2>&1)
@@ -296,7 +321,7 @@ service uninstall --confirm perodua-rp
 check 'uninstall leaves no container and no network' eval \
     '[[ $CODE == 0 ]] && equal "$(server docker ps -aq --filter label=com.docker.compose.project=perodua-rp)$(server docker network ls -q --filter label=com.docker.compose.project=perodua-rp)" ""'
 service install --release /lab/b.env
-check 'a new install finds the data and the users again' eval '[[ $CODE == 0 ]] && equal "$(rows)" "$BEFORE" && server grep -qx 7,12 /opt/perodua-rp/subjects'
+check 'a new install finds the data and the users again' eval '[[ $CODE == 0 ]] && equal "$(rows)" "$BEFORE" && server grep -qx RP_HUB_SUBJECTS=7,12 /opt/perodua-rp/subjects'
 service uninstall --purge --confirm perodua-rp
 check 'uninstall --purge leaves only the web image of the App' equal "$(server docker image ls -q --no-trunc | sort -u)" "${WEB_PIN#*@}"
 check 'uninstall --purge leaves no volume and no folder' eval \

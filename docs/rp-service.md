@@ -10,7 +10,7 @@ the App into a new database and then puts that database into service.
 | Folder | `/opt/perodua-rp` |
 | Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs |
 | Port | `127.0.0.1:18762`, only for nginx on the same server |
-| Timers | `perodua-rp-refresh.timer` (02:30 KL time), `perodua-rp-keys.timer` (each 5 minutes) |
+| Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes) |
 | Locks | One command of `rp-service.sh` at a time. `install`, `update` and `refresh` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
 
 `rp-service.sh` asks no question and needs no typed secret. Each command that
@@ -71,9 +71,13 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_ISSUER` | The public address of the hub, which ends with `/uiux/api/oidc` |
 | `RP_HUB_BASE` | The same hub on this server, for the public keys |
 | `RP_APP_DIR` | The folder of the App: its web image, its database host and its password file |
-| `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads |
+| `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads. The database must be the `DB_NAME` of the App in `RP_APP_DIR` |
 | `RP_DB_MEMORY` and the other `_MEMORY` lines | The memory limit of each container |
-| `RP_REFRESH_TIME` | The time of the refresh, KL time |
+| `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
+| `RP_FREE_DISK` | The free space that the disk must have before a refresh and before a pull. Below it the command stops |
+
+When the server has no memory left, the kernel stops the containers of this
+service before the App. The database has at most 2 CPUs and the refresh 1 CPU.
 
 The database makes its two passwords at its first start and keeps them in Docker
 volumes. The refresh container is the only one with a way to the database server
@@ -82,10 +86,17 @@ of the App. It reads the password file of the App, mounted read only.
 ## 3. First refresh
 
 ```bash
+df -h /var/lib/docker
 sudo bash rp-service.sh refresh --dry-run
 sudo bash rp-service.sh refresh
+sudo bash rp-service.sh refresh
 sudo bash rp-service.sh status
+df -h /var/lib/docker
 ```
+
+The second refresh shows the usual size: from then on the live and the previous
+database are both on the disk. A refresh holds two more databases while it runs.
+Set `RP_FREE_DISK` to more than the space that these two need.
 
 The dry run loads and checks the data and then removes it. `status` must show
 `Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`. When a step
@@ -94,24 +105,34 @@ file means that the refresh is complete and only its report is missing.
 
 ## 4. Publish the pages
 
-1. Add this line to `/etc/perodua-https/routes.conf`:
+The live nginx file has changes that a person made by hand. First the table takes
+these changes, without the line of RP. `apply` refuses the two in one step.
 
-   ```
-   stgiss.perodua.com.my   /rp/   18762   http,rp
-   ```
-
-2. The live nginx file has changes that a person made by hand. The table now
-   holds them. Make sure that the table has the line `* timeout 2520`, and that
-   each `/dev/` route has the option `snippet=perodua-dev-close`. The file
-   `tests/fixtures/grey-routes-1222.conf` is the complete table of 2026-12-22.
-3. Run:
+1. Make sure that `/etc/perodua-https/routes.conf` has the line
+   `* timeout 2520`, and that each `/dev/` route has the option
+   `snippet=perodua-dev-close`. The file `tests/fixtures/grey-routes-1222.conf` is
+   the complete table of 2026-12-22.
+2. Run `apply`. The nginx file changes only in its 6 generation lines.
 
    ```bash
    sudo bash https.sh apply
    ```
 
-`apply` stops and names the lines when the new file would lose a change made by
-hand. Correct the table then. Do not use `--discard-changes` for these lines.
+3. Add this line to the table:
+
+   ```
+   stgiss.perodua.com.my   /rp/   18762   http,rp
+   ```
+
+4. Run `apply` again.
+
+   ```bash
+   sudo bash https.sh apply
+   ```
+
+`apply` stops and names the lines when the live file has a change made by hand and
+the new file is different. This is also true for lines that a person removed.
+Correct the table then. Do not use `--discard-changes` for these lines.
 
 The option `rp` keeps the path, limits a request body to 64 KB, and turns off the
 access log of the sign-out address of the hub on each host of the table, because
@@ -130,7 +151,8 @@ A user signs in only when the list has the user's number in Odoo (the `id` of
    sudo bash rp-service.sh allow FILE
    ```
 
-The file replaces the full list. Each refresh loads the list again.
+The file replaces the full list. Each refresh loads the list again. The list is
+for one hub: after a change of `RP_ISSUER` the script does not use it.
 
 ## 6. Hub entry
 
@@ -144,11 +166,20 @@ nothing.
 2. Make the new value:
 
    ```bash
-   bash rp-service.sh hub-entry < oidc_clients.before > oidc_clients.after
+   sudo bash rp-service.sh hub-entry < oidc_clients.before > oidc_clients.after
    ```
 
-3. Write `oidc_clients.after` into the parameter.
-4. Sign in to WOM and to TMS once.
+3. Read the parameter again into the file `oidc_clients.now`, immediately before
+   the write. Compare it:
+
+   ```bash
+   cmp oidc_clients.before oidc_clients.now
+   ```
+
+   When the files are different, somebody changed the parameter. Do not write.
+   Start again with step 1.
+4. Write `oidc_clients.after` into the parameter.
+5. Sign in to WOM and to TMS once.
 
 The command stops when the input is empty, when an entry is not valid, or when an
 entry would be lost or changed. When the parameter does not exist, the hub uses
@@ -177,7 +208,9 @@ sudo bash rp-service.sh update
 
 `update` reads `release.env` again. It also reads the web image of the App again:
 run it after a roll that changes the web image. When the new release does not
-start, the last good one runs again and the command ends with 1. The containers
+start, the last good one runs again with its timers, and the command ends with 1.
+When a refresh was missed while the service was stopped, the timer starts it
+immediately after `update`. The containers
 have 900 seconds to start (`PERODUA_RP_UP` in the environment) and then 180
 seconds to give the first answer (`PERODUA_RP_WAIT`).
 
@@ -212,10 +245,11 @@ RP_APP_DIR=/opt/perodua-app-uat
 RP_SOURCE_DATABASE=perodua_uat
 ```
 
-1. Run `sudo bash rp-service.sh update --config FILE`.
+1. Run `sudo bash rp-service.sh update --config FILE`. From now on nobody can sign
+   in: the list of the hub on `/dev` is not used, because a number is a different
+   person on `/uat`.
 2. Run `sudo bash rp-service.sh refresh`.
-3. Run `allow` with the user numbers of the other database: a number is a
-   different person there.
+3. Run `allow` with the user numbers of the other database.
 4. Do step 6 for the parameter of the other database.
 
 ## When something is wrong
@@ -225,5 +259,7 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Answer: 000` or `502` | `sudo docker logs` of the `api` container, then `update` |
 | `Keys: none` or an old time | `sudo bash rp-service.sh keys`. The App must run |
 | `Refresh: failed` | `sudo journalctl -u perodua-rp-refresh.service`, correct the cause, then `refresh` |
-| `Refresh: skipped` | A roll ran at that time. Run `refresh` after the roll |
+| `Refresh: skipped` | A roll or another command ran at that time. The timer starts again 2 hours after `RP_REFRESH_TIME`. When it is `skipped` again, run `refresh` |
+| `Disk: The disk has ... MB free` | Free some space on the server. No refresh starts below `RP_FREE_DISK` |
 | `Refresh: stopped before its end` | The server or the command stopped. Run `refresh` |
+| `Users: 0` after a change of the hub | Run `allow` with the numbers of the new hub |

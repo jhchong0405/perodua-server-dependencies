@@ -1636,7 +1636,8 @@ server for port 443. It refuses to run outside a container.
 2026-12-22, in `fixtures/grey-https-1222.conf` without its lines about the key)
 against the file that `apply` makes from `fixtures/grey-routes-1222.conf`: each
 line is equal. The RP line adds only its block and the sign-out rule. `apply`
-stops when the live file or a snippet has a change by hand that would be lost.
+stops when the live file or a snippet has a change by hand that would be lost, also
+when a person removed a block and the new file has it again.
 
 `check-https-rp.sh` runs the same table on a real nginx with echo servers:
 
@@ -1666,8 +1667,8 @@ The server is a throwaway `docker:29-dind` engine, with a `postgres:16` containe
 outside it as the database of the App and the stand-in images of
 `fixtures/rp-stand-in`. It checks the install, the published port, the way to the
 database host, the memory limits, a good, a failed and a stopped refresh, the
-locks, the user list, the keys, an update that does not start, a database that does not start,
-`allow` on a stopped service, the secrets in `docker inspect`, logs and files, and
+locks, the limit of the free disk space, the user list, the keys, an update that does not start, a database that does not start,
+`allow` on a stopped service, the secrets in `docker inspect`, logs (of a refresh container too) and files, and
 the uninstall with its images. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and
 `RP_CHECK_WEB`, name real images in place of the stand-ins.
 

@@ -22,16 +22,17 @@ WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
 WITHOUT_REPORT=4
+TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
-          RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME)
+          RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_FREE_DISK)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
 RP_DB_MEMORY=1g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
-RP_REFRESH_TIME=02:30
+RP_REFRESH_TIME=02:30 RP_FREE_DISK=10g
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
 RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE=''
 SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER=''
@@ -40,8 +41,8 @@ GENERATION=("${APP_FILES[@]}" service.yml launch.py checks.py release.env rp-ser
 UNITS=(perodua-rp-refresh.service perodua-rp-refresh.timer perodua-rp-keys.service perodua-rp-keys.timer)
 TIMERS=(perodua-rp-refresh.timer perodua-rp-keys.timer)
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
-COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 NON_INTERACTIVE=0 NO_PULL=0
-TEMP_DIR='' STAGE='' ONCE=0 ARGS=() GIVEN=()
+COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
+TEMP_DIR='' STAGE='' ONCE=0 UNDO=0 ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -49,10 +50,10 @@ Usage, on the App server:
        sudo bash rp-service.sh install [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
-       sudo bash rp-service.sh refresh [--dry-run]
+       sudo bash rp-service.sh refresh [--timer] [--dry-run]
        sudo bash rp-service.sh keys [--dry-run]
        sudo bash rp-service.sh allow FILE [--dry-run]
-       bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
+       sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
 Every command also takes --dir DIR (default $DEPLOY_DIR) and --unit-dir DIR
@@ -67,23 +68,29 @@ install    Runs the RP service beside the App: the Compose project $PROJECT with
            the pages have no data, and until allow nobody can sign in.
 update     The same on an installed service, with new images, settings or files. It
            also starts a stopped service. When the new release does not start, the
-           last good one runs again.
+           last good one runs again. After a change of RP_ISSUER nobody can sign in
+           until allow: the numbers of the users are other persons on another hub.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
 status     The release, the address, the keys, the number of users, the last
            refresh, the timers, the memory limits and the containers.
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
-           while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}.
+           while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, or
+           when the disk has less free space than RP_FREE_DISK.
            --dry-run loads and checks the new database and then removes it: the
            pages do not change.
+           --timer is for the nightly timer: it waits up to 15 minutes for another
+           command, and it does nothing when the last good refresh ended less than
+           $((TIMER_FRESH / 3600)) hours ago. The timer starts at RP_REFRESH_TIME and again $TIMER_AGAIN hours later.
 keys       Reads the public keys of the hub from the App on this server. A
            failure keeps the present file.
 allow      Reads the numbers of the Odoo users who may sign in, separated by line
            ends, spaces or commas. The list replaces the present one.
 hub-entry  Prints the new value of perodua_client_stable.oidc_clients: the present
            value from the standard input with the client rp. It writes nothing and
-           stops when an entry of the input is not valid or would change.
+           stops when an entry of the input is not valid or would change. It needs no
+           root on a computer without the service.
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
@@ -104,6 +111,7 @@ warn() { printf 'WARNING: %s\n' "$*" >&2; }
 now() { date '+%Y-%m-%d %H:%M:%S %z'; }
 cleanup() {
     ((ONCE == 0)) || remove_runs
+    ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
 }
@@ -117,10 +125,11 @@ lock_file() {
     [[ -d $base ]] || base=/run
     printf '%s/%s.lock' "$base" "$1"
 }
-lock() {
+open_lock() {
     exec 9> "$(lock_file "$PROJECT")"
-    flock -n 9 || busy 'Another rp-service.sh command runs now. Nothing was changed.'
+    flock -w "${1:-0}" 9
 }
+lock() { open_lock || busy 'Another rp-service.sh command runs now. Nothing was changed.'; }
 roll_lock() {
     local file
     for file in "${ROLL_LOCKS[@]}"; do
@@ -224,6 +233,7 @@ problem() {
             elif [[ ${BASH_REMATCH[2]} == m ]] && ((BASH_REMATCH[1] < 64)); then
                 echo 'at least 64m'
             fi ;;
+        RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
     esac
 }
@@ -255,11 +265,13 @@ app_value() {
     printf '%s' "$found"
 }
 read_app() {
-    local password=$RP_APP_DIR/secrets/db_password id
+    local password=$RP_APP_DIR/secrets/db_password id name
     [[ -f $RP_APP_DIR/compose.yml ]] || die "RP_APP_DIR=$RP_APP_DIR is not the folder of an App: it has no compose.yml"
     SOURCE_HOST=$(app_value DB_HOST)
     SOURCE_PORT=$(app_value DB_PORT)
     SOURCE_USER=$(app_value DB_USER)
+    name=$(app_value DB_NAME)
+    [[ $name == "$RP_SOURCE_DATABASE" ]] || die "RP_SOURCE_DATABASE=$RP_SOURCE_DATABASE is not the database of the App in $RP_APP_DIR: that App uses $name"
     [[ -f $password && ! -L $password && -s $password ]] || die "$password is not the password file of the App"
     (($(stat -c '0%a' -- "$password") & 4)) \
         || die "The user $IMAGE_UID of the refresh container cannot read $password: the file of the App must have mode 0444 in a folder with mode 0700"
@@ -276,6 +288,27 @@ pull_image() {
     printf 'Pulling %s\n' "${1%@*}"
     timeout -k 30 "$PULL_SECONDS" docker pull --quiet --platform "$PLATFORM" "$1" > "$TEMP_DIR/pull.log" 2>&1 < /dev/null \
         || die "The pull of $1 failed: $(tail -n 1 "$TEMP_DIR/pull.log"). When the registry wants a login, root on this server needs the pull account of the rolls"
+}
+disk_problem() {
+    local root free need=${RP_FREE_DISK%[mg]}
+    [[ $RP_FREE_DISK == *m ]] || need=$((need * 1024))
+    root=$(docker info --format '{{.DockerRootDir}}') || root=''
+    free=$(df -Pk -- "${root:-/}" "$@" | awk 'NR > 1 && $4 !~ /^[0-9]+$/ { bad = 1 } NR > 1 && (least == "" || $4 < least) { least = $4 } END { print bad ? "" : least }') || free=''
+    if [[ ! $free =~ ^[0-9]+$ ]]; then
+        printf 'Cannot read the free space of the disk'
+    elif ((free / 1024 < need)); then
+        printf 'The disk has %s MB free, and RP_FREE_DISK needs %s MB' "$((free / 1024))" "$need"
+    fi
+}
+check_disk_for_pulls() {
+    local image reason
+    ((NO_PULL == 0)) || return 0
+    for image in "$RP_DB_IMAGE" "$RP_SERVICE_IMAGE" "$RP_REFRESH_IMAGE" "$RP_WEB_IMAGE"; do
+        have_image "$image" && continue
+        reason=$(disk_problem)
+        [[ -z $reason ]] || die "$reason. No image was pulled and nothing was changed. Free some space, or change RP_FREE_DISK"
+        return 0
+    done
 }
 list_images() {
     local file=$DEPLOY_DIR/images
@@ -295,8 +328,21 @@ check_place() {
         || die "Another program uses the port $RP_PORT on this server"
 }
 
-users() { if [[ -s $DEPLOY_DIR/subjects ]]; then cat -- "$DEPLOY_DIR/subjects"; else printf '%s\n' "$NOBODY"; fi; }
-user_count() { if [[ -s $DEPLOY_DIR/subjects ]]; then tr ',' '\n' < "$DEPLOY_DIR/subjects" | grep -c .; else echo 0; fi; }
+saved_list() { [[ ! -f $DEPLOY_DIR/subjects ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/subjects"; }
+own_list() { [[ $(saved_list RP_HUB_ISSUER) != "$RP_ISSUER" ]] || saved_list RP_HUB_SUBJECTS; }
+users() {
+    local list
+    list=$(own_list)
+    printf '%s\n' "${list:-$NOBODY}"
+}
+user_count() { own_list | tr ',' '\n' | grep -c . || true; }
+with_list() { sed "s/^RP_HUB_SUBJECTS=.*/RP_HUB_SUBJECTS=$2/" "$1"; }
+name_other_list() {
+    local hub
+    hub=$(saved_list RP_HUB_ISSUER)
+    [[ -z $hub || $hub == "$RP_ISSUER" ]] \
+        || warn "The saved list of users is for the hub $hub. It is not used for $RP_ISSUER, where a number is a different person: nobody can sign in until allow loads a new list"
+}
 pairs() {
     local key
     for key; do printf '%s=%s\n' "$key" "${!key}"; done
@@ -361,20 +407,24 @@ switch_back() {
     for file in "${GENERATION[@]}"; do cp -p -- "$good/$file" "$STAGE/$file"; done
     publish
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
+    read_keys
     start || die 'The new release does not start, and the last good one does not start again (logs above). See docs/rp-service.md, Way back.'
+    install_units
     die 'The new release does not start (log above). The last good release runs again.'
 }
 
+again_time() { printf '%02d:%s' "$(((10#${RP_REFRESH_TIME%:*} + TIMER_AGAIN) % 24))" "${RP_REFRESH_TIME#*:}"; }
 unit_text() {
     local run="ExecStart=/bin/bash $DEPLOY_DIR/rp-service.sh"
     case $1 in
         perodua-rp-refresh.service)
             printf '%s\n' '[Unit]' 'Description=Load the data of the RP service from the App' 'Wants=network-online.target' \
-                'After=network-online.target docker.service' '' '[Service]' Type=oneshot "$run refresh --dir $DEPLOY_DIR" \
+                'After=network-online.target docker.service' '' '[Service]' Type=oneshot "$run refresh --timer --dir $DEPLOY_DIR" \
                 SuccessExitStatus=3 ;;
         perodua-rp-refresh.timer)
             printf '%s\n' '[Unit]' 'Description=Load the data of the RP service each night' '' '[Timer]' \
-                "OnCalendar=*-*-* $RP_REFRESH_TIME:00 Asia/Kuala_Lumpur" AccuracySec=1min '' '[Install]' WantedBy=timers.target ;;
+                "OnCalendar=*-*-* $RP_REFRESH_TIME:00 Asia/Kuala_Lumpur" "OnCalendar=*-*-* $(again_time):00 Asia/Kuala_Lumpur" \
+                Persistent=true AccuracySec=1min '' '[Install]' WantedBy=timers.target ;;
         perodua-rp-keys.service)
             printf '%s\n' '[Unit]' 'Description=Read the public keys of the sign-in hub for the RP service' \
                 'After=docker.service' '' '[Service]' Type=oneshot "$run keys --dir $DEPLOY_DIR" ;;
@@ -400,10 +450,13 @@ install_units() {
 }
 stop_timers() { ! has_systemd || systemctl disable --now --quiet "${TIMERS[@]}" 2> /dev/null || true; }
 
-fetch_keys() {
-    local host=${RP_ISSUER#https://} count
+fetch_keys() (
+    host=${RP_ISSUER#https://}
     exec 8> "$(lock_file "$PROJECT-keys")"
-    flock -w 60 8 || return 1
+    if ! flock -w 60 8; then
+        printf 'ERROR: Another command reads the public keys for more than 60 seconds\n' >&2
+        return 1
+    fi
     if ! curl --silent --show-error --fail --max-time 20 --max-filesize 65536 --noproxy '*' --header "Host: ${host%%/*}" \
         --output "$TEMP_DIR/jwks.json" "$RP_HUB_BASE$API/oidc/jwks" 2> "$TEMP_DIR/curl.log"; then
         printf 'ERROR: The App at %s does not give its public keys: %s\n' "$RP_HUB_BASE" "$(tail -n 1 "$TEMP_DIR/curl.log")" >&2
@@ -417,7 +470,8 @@ fetch_keys() {
     install -m 0644 -- "$TEMP_DIR/jwks.json" "$DEPLOY_DIR/keys/.jwks.new" || return 1
     mv -f -- "$DEPLOY_DIR/keys/.jwks.new" "$DEPLOY_DIR/keys/jwks.json" || return 1
     printf 'Public keys of the hub: %s\n' "$count"
-}
+)
+read_keys() { fetch_keys || warn 'Nobody can sign in until the timer perodua-rp-keys.timer or the command keys reads the keys'; }
 
 route_line() { printf '%s   %s/   %s   http,rp' "$RP_HOST" "$RP_PREFIX" "$RP_PORT"; }
 route_listed() { grep -qsE "^[[:space:]]*${RP_HOST//./\\.}[[:space:]]+$RP_PREFIX/[[:space:]]+$RP_PORT([[:space:]]|\$)" "$ROUTES_FILE"; }
@@ -430,7 +484,8 @@ plan() {
         printf '  %s %s\n' "$(if have_image "$image"; then echo use; else echo pull; fi)" "$image"
     done
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
-    printf '  write and start the timers %s in %s (refresh at %s KL)\n' "${TIMERS[*]}" "$UNIT_DIR" "$RP_REFRESH_TIME"
+    printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
+        "$RP_REFRESH_TIME" "$(again_time)"
     printf 'Nothing was changed.\n'
 }
 
@@ -451,6 +506,8 @@ cmd_deploy() {
     read_release
     read_app
     check_place
+    check_disk_for_pulls
+    name_other_list
     if ((DRY_RUN)); then
         plan
         return 0
@@ -465,7 +522,7 @@ cmd_deploy() {
     check_revision "$RP_REFRESH_IMAGE"
     stage
     publish
-    fetch_keys || warn 'Nobody can sign in until the timer perodua-rp-keys.timer or the command keys reads the keys'
+    read_keys
     start || switch_back
     save_good
     install_units
@@ -475,19 +532,34 @@ cmd_deploy() {
     route_listed || printf 'Next: add this line to %s, then run: sudo bash https.sh apply\n  %s\n' "$ROUTES_FILE" "$(route_line)"
 }
 
+last() { [[ ! -f $DEPLOY_DIR/last-refresh ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/last-refresh"; }
 record() {
-    local file=$DEPLOY_DIR/last-refresh good='' ended
+    local file=$DEPLOY_DIR/last-refresh good ended
     ended=$(now)
-    [[ ! -f $file ]] || good=$(sed -n 's/^GOOD=//p' "$file")
+    good=$(last GOOD)
     [[ $1 != "done" ]] || good=$ended
-    printf 'RESULT=%s\nSTARTED=%s\nENDED=%s\nEXIT=%s\nGOOD=%s\n' "$1" "$2" "$ended" "$3" "$good" > "$file.new"
-    mv -f -- "$file.new" "$file"
+    printf 'RESULT=%s\nSTARTED=%s\nENDED=%s\nEXIT=%s\nGOOD=%s\n' "$1" "$2" "$ended" "$3" "$good" > "$file.$$"
+    mv -f -- "$file.$$" "$file"
+}
+fresh() {
+    local good
+    good=$(last GOOD)
+    [[ -n $good ]] && good=$(date -d "$good" +%s 2> /dev/null) && (($(date +%s) - good < TIMER_FRESH))
 }
 cmd_refresh() {
-    local code=0 started file report=last.json extra=()
-    lock
-    open_deployment
+    local code=0 started file reason report=last.json extra=()
     started=$(now)
+    if ((TIMER)) && ! open_lock "$TIMER_WAIT"; then
+        if installed && ((DRY_RUN == 0)) && [[ $(last RESULT) != running ]]; then record skipped "$started" 3; fi
+        busy 'Another rp-service.sh command runs for a long time. The refresh did not start, and the running data stays.'
+    fi
+    ((TIMER)) || lock
+    started=$(now)
+    open_deployment
+    if ((TIMER)) && fresh; then
+        printf 'The last good refresh ended %s. The timer has nothing to do.\n' "$(last GOOD)"
+        return 0
+    fi
     if ((DRY_RUN)); then report=check.json extra=(--dry-run); fi
     if file=$(roll_lock); then
         ((DRY_RUN)) || record skipped "$started" 3
@@ -499,6 +571,11 @@ cmd_refresh() {
     fi
     ((DRY_RUN)) || record running "$started" ''
     drop_unfinished
+    reason=$(disk_problem "$DEPLOY_DIR")
+    if [[ -n $reason ]]; then
+        ((DRY_RUN)) || record failed "$started" 1
+        die "$reason. The refresh did not start, and the running data stays. Free some space, or change RP_FREE_DISK"
+    fi
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
     if ((code == WITHOUT_REPORT)); then
@@ -533,16 +610,19 @@ cmd_allow() {
     fi
     new_stage
     cp -p -- "$DEPLOY_DIR/compose.env" "$STAGE/before.env"
-    sed "s/^RP_HUB_SUBJECTS=.*/RP_HUB_SUBJECTS=$list/" "$STAGE/before.env" > "$STAGE/compose.env"
+    with_list "$STAGE/before.env" "$list" > "$STAGE/compose.env"
+    printf 'RP_HUB_ISSUER=%s\nRP_HUB_SUBJECTS=%s\n' "$RP_ISSUER" "$list" > "$STAGE/subjects"
+    UNDO=1
     mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env"
-    if ! run_once migrate python -m rp.beside access; then
-        mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
-        die 'The RP service refused the list (above). The present list stays.'
-    fi
-    printf '%s\n' "$list" > "$STAGE/subjects"
+    run_once migrate python -m rp.beside access || die 'The RP service refused the list (above). The present list stays.'
+    trap '' HUP INT TERM
     mv -f -- "$STAGE/subjects" "$DEPLOY_DIR/subjects"
+    UNDO=0
     file=$DEPLOY_DIR/$LAST_GOOD/compose.env
-    [[ ! -f $file ]] || cp -p -- "$DEPLOY_DIR/compose.env" "$file"
+    if [[ -f $file ]] && grep -qxF -- "RP_HUB_ISSUER=$RP_ISSUER" "$file"; then
+        with_list "$file" "$list" > "$STAGE/good.env"
+        mv -f -- "$STAGE/good.env" "$file"
+    fi
     printf 'The list has %s users. Each refresh loads it again.\n' "$after"
 }
 
@@ -553,6 +633,8 @@ cmd_keys() {
 
 cmd_hub_entry() {
     [[ ! -t 0 ]] || usage_error 'hub-entry needs the present value of the parameter on the standard input'
+    [[ ! -d $DEPLOY_DIR || ( -r $DEPLOY_DIR && -x $DEPLOY_DIR ) ]] \
+        || die "Cannot read the saved settings in $DEPLOY_DIR. Run: sudo bash rp-service.sh hub-entry"
     if installed 2> /dev/null; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     [[ -z $CONFIG ]] || read_pairs "$CONFIG" "${SETTINGS[@]}"
     check_settings
@@ -561,10 +643,9 @@ cmd_hub_entry() {
 }
 
 refresh_text() {
-    local file=$DEPLOY_DIR/last-refresh result started ended good
-    [[ -f $file ]] || { printf 'none yet'; return 0; }
-    result=$(sed -n 's/^RESULT=//p' "$file") started=$(sed -n 's/^STARTED=//p' "$file")
-    ended=$(sed -n 's/^ENDED=//p' "$file") good=$(sed -n 's/^GOOD=//p' "$file")
+    local result started ended good
+    [[ -f $DEPLOY_DIR/last-refresh ]] || { printf 'none yet'; return 0; }
+    result=$(last RESULT) started=$(last STARTED) ended=$(last ENDED) good=$(last GOOD)
     if [[ $result != running ]]; then
         printf '%s, %s to %s' "$result" "$started" "$ended"
     elif flock -n "$(lock_file "$PROJECT")" true; then
@@ -580,7 +661,7 @@ timer_text() {
         "$(systemctl show -p NextElapseUSecRealtime --value "$1" 2> /dev/null || true)"
 }
 cmd_status() {
-    local keys=$DEPLOY_DIR/keys/jwks.json code key timer
+    local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason
     open_deployment
     printf 'Release:  commit %s\n' "$RP_COMMIT"
     for key in RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE RP_WEB_IMAGE; do
@@ -597,11 +678,14 @@ cmd_status() {
         printf 'Keys:     none: nobody can sign in\n'
     fi
     printf 'Users:    %s may sign in\n' "$(user_count)"
+    name_other_list
     printf 'Source:   database %s of the App in %s, company %s\n' "$RP_SOURCE_DATABASE" "$RP_APP_DIR" "$RP_COMPANY"
     printf 'Refresh:  %s\n' "$(refresh_text)"
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
     printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
         "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY"
+    reason=$(disk_problem "$DEPLOY_DIR")
+    printf 'Disk:     %s\n' "${reason:-more than $RP_FREE_DISK free}"
     compose ps --all < /dev/null
 }
 
@@ -637,6 +721,7 @@ cmd_uninstall() {
     [[ $CONFIRM == "$PROJECT" ]] || usage_error "uninstall needs --confirm $PROJECT. Nothing was changed"
     if [[ -f $DEPLOY_DIR/rp-service.env ]]; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     stop_timers
+    ! has_systemd || systemctl clean --what=state "${TIMERS[0]}" 2> /dev/null || true
     for file in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/${file:?}"; done
     if has_systemd; then
         systemctl daemon-reload
@@ -684,6 +769,7 @@ while (($#)); do
             shift 2 ;;
         --purge) PURGE=1; GIVEN+=("$1"); shift ;;
         --dry-run) DRY_RUN=1; GIVEN+=("$1"); shift ;;
+        --timer) TIMER=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
@@ -708,7 +794,8 @@ allowed() {
 }
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
-    refresh|keys|stop|allow) allowed --dry-run ;;
+    refresh) allowed --dry-run --timer ;;
+    keys|stop|allow) allowed --dry-run ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
     uninstall) allowed --confirm --purge --dry-run ;;
@@ -724,7 +811,8 @@ for name in "$DEPLOY_DIR" "$UNIT_DIR"; do
 done
 DEPLOY_DIR=$(realpath -m -- "$DEPLOY_DIR") UNIT_DIR=$(realpath -m -- "$UNIT_DIR")
 [[ $DEPLOY_DIR == /*/* && $UNIT_DIR != / ]] || usage_error '--dir must be a folder below another folder, such as /opt/perodua-rp'
-[[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ ]] || usage_error 'PERODUA_RP_WAIT and PERODUA_RP_UP must be a number of seconds'
+[[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ && $TIMER_WAIT =~ ^[0-9]{1,4}$ ]] \
+    || usage_error 'PERODUA_RP_WAIT, PERODUA_RP_UP and PERODUA_RP_TIMER_WAIT must be a number of seconds'
 CHECKS=$SOURCE_DIR/checks.py
 [[ -f $CHECKS ]] || CHECKS=$SCRIPT_DIR/checks.py
 command -v python3 > /dev/null || die 'python3 is required: sudo apt-get install python3'

@@ -9,9 +9,13 @@ services:
     pull_policy: never
     environment:
       PGOPTIONS: -c log_min_error_statement=panic
+    cpus: 2
+    pids_limit: 200
+    oom_score_adj: 1000
     logging: *logging
   migrate:
     pull_policy: never
+    oom_score_adj: 1000
     logging: *logging
   api:
     pull_policy: never
@@ -25,11 +29,13 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    oom_score_adj: 1000
     logging: *logging
   web:
     pull_policy: never
     environment:
       PUBLIC_ROOT: ${RP_PREFIX:?}
+    oom_score_adj: 1000
     logging: *logging
   refresh:
     image: ${RP_REFRESH_IMAGE:?}
@@ -76,6 +82,9 @@ services:
           create_host_path: false
     networks: [data, source]
     mem_limit: ${RP_REFRESH_MEMORY:?}
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m
