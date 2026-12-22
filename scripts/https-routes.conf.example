@@ -24,7 +24,9 @@
 # PM-2026/04/1470), in its order. /dev on the App deployment at port 8110
 # (HTTP_PORT in /opt/perodua-app/app.env); WOM and TMS are not served here yet.
 # HOST                          PATH        PORT   OPTION
+*                               timeout     2520
 stgiss.perodua.com.my           /dev/       8110
+stgiss.perodua.com.my           /rp/        -      rp
 stgissrp.perodua.com.my         /dev/       8110
 stgisswom.perodua.com.my        /dev/       -
 stgisssp.perodua.com.my         /dev/       8110
