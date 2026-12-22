@@ -79,6 +79,11 @@ elif args[:1] == ["compose"]:
             state["running"] = ["db1", "api1", "web1"]
     elif action[:5] == ["run", "--rm", "--no-deps", "-T", "refresh"]:
         out, status = "copy done tables=48\n", state["refresh"]
+        if status == "stopped":
+            state["once"] = ["refresh1"]
+            json.dump(state, open(path, "w"))
+            os.kill(os.getppid(), 15)
+            sys.exit(130)
         if state["during_refresh"]:
             entry["last_refresh"] = open(state["during_refresh"]).read()
     elif action[:5] == ["run", "--rm", "--no-deps", "-T", "migrate"]:
@@ -93,6 +98,8 @@ elif args[:2] == ["ps", "--quiet"] and any(a.startswith("label=com.docker.compos
     out = "".join(name + "\n" for name in state["app"])
 elif args[:3] == ["ps", "--all", "--format"]:
     out = "".join(name + "\n" for name in state["owners"])
+elif args[:3] == ["ps", "--all", "--quiet"] and "label=com.docker.compose.oneoff=True" in args:
+    out = "".join(name + "\n" for name in state["once"])
 elif args[:1] == ["ps"] and args[-1] == PROJECT:
     out = "".join(name + "\n" for name in state["running"] if "label=com.docker.compose.service=db" not in args or name == "db1")
 elif args[:3] == ["inspect", "--format", "{{.Config.Image}}"]:
@@ -107,6 +114,8 @@ elif args[:1] == ["pull"]:
         status = 1
     else:
         state["images"].append(args[-1])
+elif args[:1] in (["stop"], ["rm"]) and state["once"] and args[-1] == state["once"][-1]:
+    state["once"] = [] if args[:1] == ["rm"] else state["once"]
 elif args[:1] in (["stop"], ["rm"]):
     state["running"] = []
 elif args[:2] == ["network", "ls"]:
@@ -315,7 +324,7 @@ class Service(unittest.TestCase):
         self.state.write_text(json.dumps({
             "config": 0, "up": [], "refresh": 0, "access": 0, "running": [], "owners": [], "app": ["appweb1"], "web_image": WEB_IMAGE,
             "images": [WEB_IMAGE], "revision": COMMIT, "pull_error": "", "answer": "401", "port_used": False,
-            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": ""}))
+            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": []}))
         fakes = self.tmp / "bin"
         fakes.mkdir()
         for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("systemctl", FAKE_SYSTEMCTL)):
@@ -582,6 +591,19 @@ class Service(unittest.TestCase):
         self.assertIn("The database of the RP service does not run", self.refused(1, "refresh"))
         (self.dir / "last-refresh").write_text(f"RESULT=running\nSTARTED=then\nENDED=then\nEXIT=\nGOOD={good}\n")
         self.assertIn("stopped before its end, started then", self.ok("status"))
+
+    def test_a_stopped_refresh_leaves_no_container(self):
+        self.deploy()
+        self.set_state(refresh="stopped")
+        self.assertEqual(self.run_script("refresh").returncode, 143)
+        calls = [call for call in self.calls() if call.get("args", [None])[0] in ("stop", "rm")]
+        self.assertEqual([call["args"] for call in calls], [["stop", "-t", "60", "refresh1"], ["rm", "--force", "refresh1"]])
+        self.assertEqual({call["lock"] for call in calls}, {"held"})
+        self.assertIn("stopped before its end", self.ok("status"))
+        self.set_state(refresh=0, once=["refresh0"])
+        self.ok("refresh")
+        self.assertEqual([call["args"][0] for call in self.calls() if "args" in call and call["args"][0] in ("stop", "rm", "compose")][:4],
+                         ["compose", "stop", "rm", "compose"])
 
     def test_a_refresh_that_cannot_write_its_report_is_done(self):
         self.deploy()

@@ -40,7 +40,7 @@ UNITS=(perodua-rp-refresh.service perodua-rp-refresh.timer perodua-rp-keys.servi
 TIMERS=(perodua-rp-refresh.timer perodua-rp-keys.timer)
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 NON_INTERACTIVE=0 NO_PULL=0
-TEMP_DIR='' STAGE='' ARGS=() GIVEN=()
+TEMP_DIR='' STAGE='' ONCE=0 ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -102,6 +102,7 @@ busy() { printf 'BUSY: %s\n' "$*" >&2; exit 3; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 now() { date '+%Y-%m-%d %H:%M:%S %z'; }
 cleanup() {
+    ((ONCE == 0)) || remove_runs
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
 }
@@ -142,6 +143,22 @@ compose_in() {
 }
 compose() { compose_in "$DEPLOY_DIR" "$@"; }
 project_items() { docker "$@" --filter "label=com.docker.compose.project=$PROJECT"; }
+remove_runs() {
+    local ids=()
+    mapfile -t ids < <(project_items ps --all --quiet --filter label=com.docker.compose.oneoff=True)
+    ((${#ids[@]})) || return 0
+    docker stop -t 60 "${ids[@]}" > /dev/null 2>&1 || true
+    docker rm --force "${ids[@]}" > /dev/null 2>&1 || true
+}
+run_once() {
+    local code=0
+    remove_runs
+    ONCE=1
+    compose run --rm --no-deps -T "$@" < /dev/null || code=$?
+    remove_runs
+    ONCE=0
+    return "$code"
+}
 database_runs() { [[ -n $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; }
 
 is_ours() { [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" ]]; }
@@ -472,8 +489,8 @@ cmd_refresh() {
         die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
     fi
     ((DRY_RUN)) || record running "$started" ''
-    compose run --rm --no-deps -T refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
-        --report "/reports/$report" "${extra[@]}" < /dev/null || code=$?
+    run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
+        --report "/reports/$report" "${extra[@]}" || code=$?
     if ((code == WITHOUT_REPORT)); then
         warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
         code=0
@@ -508,7 +525,7 @@ cmd_allow() {
     cp -p -- "$DEPLOY_DIR/compose.env" "$STAGE/before.env"
     sed "s/^RP_HUB_SUBJECTS=.*/RP_HUB_SUBJECTS=$list/" "$STAGE/before.env" > "$STAGE/compose.env"
     mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env"
-    if ! compose run --rm --no-deps -T migrate python -m rp.beside access < /dev/null; then
+    if ! run_once migrate python -m rp.beside access; then
         mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
         die 'The RP service refused the list (above). The present list stays.'
     fi
