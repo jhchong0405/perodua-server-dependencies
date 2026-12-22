@@ -3776,11 +3776,19 @@ pages then go to a path that does not exist.
 
 ### A change of the nginx file by hand
 
-`apply` writes the complete nginx file. When a person changed the installed file
-or an installed snippet, and the new file does not have these lines, `apply`
-stops before any change and prints the lines. Put the change into the table or
-into the snippet of the kit, then run `apply` again. `apply --discard-changes`
-drops the lines.
+`apply` writes the complete nginx file. When a person added, changed or removed
+lines of the installed file, and the new file is different, `apply` stops before
+any change. It prints the lines that only the present file has and the lines that
+only the new file has. It also stops when an installed snippet is not the file of
+the kit.
+
+1. Put the change into the table or into the snippet of the kit, and make no other
+   change of the table.
+2. Run `apply`. The new file is now equal to the present one.
+3. Make the other changes of the table and run `apply` again.
+
+`apply --discard-changes` drops the change by hand. A block that somebody removed
+to close an address then opens again.
 
 ### Later
 

@@ -158,6 +158,19 @@ sed -i 's/^\* timeout 2520$/* timeout 3000/' "$STATE/routes.conf"
 sed -i 's/proxy_send_timeout 2520s;/proxy_send_timeout 3000s;/' "$CONF"
 bash https.sh apply > /dev/null && pass 'apply takes the change from the table' || fail 'apply refuses the table with the change'
 
+step 'a block that a person removed stays closed'
+expect '200  port=8000 ' "https://$HOST/api/orders"
+cp "$CONF" /tmp/whole.conf
+sed -i '/^    location \/api\/ {$/,/^    }$/d' "$CONF"
+nginx -s reload
+sleep 1
+expect '404 ' "https://$HOST/api/orders"
+if bash https.sh apply 2> /tmp/err; then fail 'apply opened the block again'; fi
+grep -q 'removed by hand' /tmp/err && grep -q '^    location /api/ {$' /tmp/err && pass 'apply names the removed block' || fail "$(cat /tmp/err)"
+expect '404 ' "https://$HOST/api/orders"
+bash https.sh apply --discard-changes > /dev/null
+cmp -s "$CONF" /tmp/whole.conf && pass 'apply --discard-changes brings the block back' || fail 'the file is not the one before'
+
 step 'uninstall'
 bash https.sh uninstall --confirm yes
 [[ ! -e /etc/nginx/snippets/perodua-dev-close.conf && ! -e $CONF ]] && pass 'the file and the snippet are removed' || fail 'a file stays'

@@ -169,10 +169,11 @@ apply         Writes the nginx configuration: port 80 redirects to HTTPS, and on
               and no other nginx file may be the default server of port 443.
               The change is kept only if nginx -t accepts it and nginx then runs
               it. Every PORT must be known and the certificate installed.
-              When somebody changed the nginx file or an installed snippet by
-              hand and the change is not in the new file, apply prints the lines
-              and stops. Put the change into the table, or remove it with
-              --discard-changes.
+              When somebody added, changed or removed lines of the nginx file or
+              of an installed snippet by hand, and the new file is different,
+              apply prints the lines and stops. Put the change into the table and
+              run apply. Then change the table for other work and run apply
+              again. --discard-changes drops the change.
               Also updates the Let's Encrypt timer's copy of this script, if
               there is one, so that it reads the same table.
 status        The certificate, Let's Encrypt, nginx and every route.
@@ -632,15 +633,19 @@ hand_changed() {
     [[ -n $generation ]] || return 1
     [[ $(sed "s/\"generation $generation\"/\"generation @GENERATION@\"/" "$NGINX_CONF" | sha256sum | cut -c1-16) != "$generation" ]]
 }
-lost_lines() {
+lines_only_in() {
     { diff -d -- "$1" "$2" || true; } | sed -n 's/^< //p' \
         | { grep -Ev '^[[:space:]]*(#|$)|^[[:space:]]*return 200 "generation [0-9a-f]*";$' || true; }
 }
 check_changes() {
-    local name source target lost
+    local name source target present='' new=''
     if [[ -f $NGINX_CONF ]] && hand_changed; then
-        lost=$(lost_lines "$NGINX_CONF" "$1")
-        [[ -z $lost ]] || die "$NGINX_CONF was changed by hand, and the new file does not have these lines. Put the change into $ROUTES_FILE (https.sh --help: a timeout line, the option snippet), or run apply --discard-changes. Nothing was changed."$'\n'"$lost"
+        present=$(lines_only_in "$NGINX_CONF" "$1") new=$(lines_only_in "$1" "$NGINX_CONF")
+    fi
+    if [[ -n $present$new ]]; then
+        [[ -z $present ]] || present=$'\n'"Only in the present file:"$'\n'"$present"
+        [[ -z $new ]] || new=$'\n'"Only in the new file (new in the table, or removed by hand from the present file):"$'\n'"$new"
+        die "$NGINX_CONF was changed by hand, and the new file is different. Put the change into $ROUTES_FILE (https.sh --help: a timeout line, the option snippet) and run apply. Add other changes of the table after that, and run apply again. Or drop the change with apply --discard-changes. Nothing was changed.$present$new"
     fi
     while IFS= read -r name; do
         source=$SNIPPET_SOURCE/$name.conf target=$(snippet_file "$name")

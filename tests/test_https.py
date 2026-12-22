@@ -1313,12 +1313,46 @@ class GreyTest(Base):
         self.assertEqual(self.conf.read_text(), live)
         self.assertEqual(self.reloads(), 0)
         self.routes.write_text(self.table + RP_LINE)
+        message = self.refused("apply")
+        self.assertNotIn("Only in the present file", message)
+        self.assertEqual(message.split("Only in the new file")[1].count("    location /rp/ {\n"), 2)
+        self.assertEqual(self.conf.read_text(), live)
+        self.assertEqual(self.reloads(), 0)
+        self.routes.write_text(self.table)
+        self.ok("apply")
+        self.assertEqual(self.lines(self.conf.read_text()), self.lines(live))
+        self.routes.write_text(self.table + RP_LINE)
         self.ok("apply")
         self.assertIn("location /rp/ {", self.conf.read_text())
         self.conf.write_text(live)
         self.routes.write_text(self.old_table())
         self.ok("apply", "--discard-changes")
         self.assertNotIn("2520s", self.conf.read_text())
+
+    def test_apply_does_not_bring_back_what_a_person_removed(self):
+        self.ok("apply")
+        block = re.search(r"\n    location /api/ \{\n(?:        .*\n)+    \}\n", self.conf.read_text()).group()
+        whole = self.conf.read_text()
+        self.assertEqual(whole.count(block), 2)
+        closed = {"removed": whole.replace(block, ""), "a comment": whole.replace(block, re.sub(r"(?m)^(?=.)", "#", block))}
+        for way, text in closed.items():
+            for table in (self.table, self.table + RP_LINE):
+                with self.subTest(way=way, rp=table != self.table):
+                    self.conf.write_text(text)
+                    self.routes.write_text(table)
+                    message = self.refused("apply")
+                    self.assertNotIn("Only in the present file", message)
+                    self.assertEqual(message.split("Only in the new file")[1].count("    location /api/ {\n"), 2)
+                    self.assertEqual(self.conf.read_text(), text)
+        self.routes.write_text(self.table.replace("stgiss.perodua.com.my /api/ 8000 strip,http,api\n", ""))
+        self.conf.write_text(re.sub(r"\n    location = /api/\w+(\.json)? \{\n        return 404;\n    \}\n", "", closed["removed"])
+                             .replace("\nlimit_req_zone $binary_remote_addr zone=perodua_https_api:10m rate=10r/s;\n", ""))
+        self.ok("apply")
+        self.assertNotIn("/api/ {", self.conf.read_text())
+        self.routes.write_text(self.table)
+        self.conf.write_text(closed["removed"])
+        self.ok("apply", "--discard-changes")
+        self.assertEqual(self.conf.read_text().count(block), 2)
 
     def test_apply_keeps_a_changed_snippet(self):
         self.ok("apply")
