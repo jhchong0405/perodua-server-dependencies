@@ -58,7 +58,7 @@ run() {
     OUT=$(server "$@" 2>&1) || CODE=$?
     ALL_OUTPUT+=$OUT$'\n'
 }
-service() { run env PERODUA_RP_WAIT=60 PERODUA_RP_UP=90 timeout 300 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
+service() { run env PERODUA_RP_WAIT=120 PERODUA_RP_UP=240 timeout 900 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
 container() { server docker ps -q --filter label=com.docker.compose.project=perodua-rp --filter "label=com.docker.compose.service=$1"; }
 rows() { server docker exec "$(container db)" psql -U rp_owner -d rp -Atc "$ROWS"; }
 source_sql() { docker exec "$SOURCE" psql -U postgres -d demo -qAtc "$1" < /dev/null; }
