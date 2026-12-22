@@ -76,6 +76,7 @@ different_files() {
 cmd_files() {
     local file changed
     changed=$(different_files)
+    changed=${changed% }
     if [ "$DRY_RUN" = 1 ]; then
         printf 'DRY-RUN: files would write the commit %s to %s and change these files: %s\n' "$SHA" "$KIT_DIR/release.env" "${changed:-none}"
         return 0
@@ -113,6 +114,7 @@ push() {
 cmd_build() {
     local changed tag=$REPOSITORY:${SHA:0:12} service refresh database
     changed=$(different_files)
+    changed=${changed% }
     [ -z "$changed" ] || die "These files in $KIT_DIR are not those of $SHA: $changed. Run: bash rp-image.sh files $SHA"
     if [ "$DRY_RUN" = 1 ]; then
         printf 'DRY-RUN: build would build for %s from %s and push:\n' "$PLATFORM" "$SHA"
