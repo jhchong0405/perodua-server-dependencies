@@ -89,7 +89,8 @@ sudo bash rp-service.sh status
 
 The dry run loads and checks the data and then removes it. `status` must show
 `Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`. When a step
-fails, the pages keep the data of the last good refresh.
+fails, the pages keep the data of the last good refresh. A warning about the report
+file means that the refresh is complete and only its report is missing.
 
 ## 4. Publish the pages
 

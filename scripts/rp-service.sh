@@ -21,6 +21,7 @@ PULL_SECONDS=900
 WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
+WITHOUT_REPORT=4
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
@@ -473,6 +474,10 @@ cmd_refresh() {
     ((DRY_RUN)) || record running "$started" ''
     compose run --rm --no-deps -T refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" < /dev/null || code=$?
+    if ((code == WITHOUT_REPORT)); then
+        warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
+        code=0
+    fi
     if ((DRY_RUN)); then
         ((code == 0)) || die "The check of a refresh failed with exit $code (above). The running data did not change."
         printf 'DRY-RUN: the new database is correct, and it is removed again. The running data did not change.\n'

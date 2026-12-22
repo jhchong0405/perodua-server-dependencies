@@ -583,6 +583,15 @@ class Service(unittest.TestCase):
         (self.dir / "last-refresh").write_text(f"RESULT=running\nSTARTED=then\nENDED=then\nEXIT=\nGOOD={good}\n")
         self.assertIn("stopped before its end, started then", self.ok("status"))
 
+    def test_a_refresh_that_cannot_write_its_report_is_done(self):
+        self.deploy()
+        self.set_state(refresh=4)
+        self.assertIn("The RP service shows the data of", self.ok("refresh"))
+        self.assertIn(f"could not write {self.dir}/reports/last.json", self.outputs[-1])
+        found = self.last_refresh()
+        self.assertEqual((found["RESULT"], found["GOOD"]), ("done", found["ENDED"]))
+        self.assertIn("the new database is correct", self.ok("refresh", "--dry-run"))
+
     def test_keys(self):
         self.deploy()
         keys = self.dir / "keys" / "jwks.json"
