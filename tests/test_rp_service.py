@@ -69,6 +69,17 @@ with open(os.environ["FAKE_LOCK"].replace(".lock", "-keys.lock"), "a") as lock:
         entry["keys_lock"] = "free"
     except BlockingIOError:
         entry["keys_lock"] = "held"
+def save_report():
+    if state["report_state"] != "none" and "--dry-run" not in state["asked"]:
+        final = state["report_state"] or {"0": "swapped", "4": "running", "137": "running"}.get(str(state["result"]), "failed")
+        value = "running" if state["result"] in ("runs", "stopped") else final
+        with open(state["reports"] + "/last.json", "w") as file:
+            json.dump({"state": value, "steps": [{"state": "done"}], "run": state["runs"]}, file, indent=1)
+
+
+if (args[0] in ("inspect", "stop", "ps", "rm", "info") or args[:2] == ["logs", "--tail"]) and (
+        state["silent"] == "always" or state["silent"] == "after_run" and state["once"]):
+    time.sleep(3)
 out, status = "", 0
 PROJECT = "label=com.docker.compose.project=perodua-rp"
 if args == ["compose", "version"]:
@@ -91,7 +102,11 @@ elif args[:1] == ["compose"]:
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"]:
         out, state["once"] = "run1\n", ["run1"]
         state["result"] = state["refresh"] if action[4] == "refresh" else state["access"]
+        if action[4] == "refresh":
+            state.update(asked=action, runs=state["runs"] + 1, reports=args[4] + "/reports")
+            save_report()
         if state["starts_late"]:
+            json.dump(state, open(path, "w"))
             time.sleep(20)
         if state["during_refresh"]:
             entry["last_refresh"] = open(state["during_refresh"]).read()
@@ -144,8 +159,11 @@ elif args == ["wait", "run1"]:
         state["result"] = 0
     out = f"{state['result']}\n"
 elif args[:1] in (["stop"], ["rm"]) and state["once"] and args[-1] == state["once"][-1]:
-    state["once"] = [] if args[:1] == ["rm"] else state["once"]
-    state["result"] = state["after_stop"] if state["result"] == "runs" else state["result"]
+    if not state["stays"]:
+        state["once"] = [] if args[:1] == ["rm"] else state["once"]
+        if state["result"] == "runs":
+            state["result"] = state["after_stop"]
+            save_report()
 elif args[:1] in (["stop"], ["rm"]):
     state["running"] = []
 elif args[:2] == ["network", "ls"]:
@@ -370,7 +388,8 @@ class Service(unittest.TestCase):
             "config": 0, "up": [], "refresh": 0, "access": 0, "running": [], "owners": [], "app": ["appweb1"], "web_image": WEB_IMAGE,
             "images": [WEB_IMAGE], "revision": COMMIT, "pull_error": "", "answer": "401", "port_used": False,
             "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": [], "psql": 0, "free": {"/": 40 * GB},
-            "result": 0, "log_ends": False, "log_hangs": False, "starts_late": False, "after_stop": 143}))
+            "result": 0, "log_ends": False, "log_hangs": False, "starts_late": False, "after_stop": 143,
+            "report_state": "", "asked": [], "runs": 0, "reports": "", "silent": "", "stays": False}))
         fakes = self.tmp / "bin"
         fakes.mkdir()
         for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("df", FAKE_DF), ("systemctl", FAKE_SYSTEMCTL)):
@@ -581,6 +600,13 @@ class Service(unittest.TestCase):
         self.deploy("update")
         self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "--quiet", refresh, keys], ["restart", refresh, keys]])
         self.ok("timer", "off")
+        self.ok("stop")
+        self.assertIn(f"The RP service is stopped. The choice is removed, and update starts the timer {refresh}", self.ok("timer", "on"))
+        self.assertEqual(self.systemctl(), [])
+        self.assertNotIn("off by choice", self.ok("status"))
+        self.deploy("update")
+        self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "--quiet", refresh, keys], ["restart", refresh, keys]])
+        self.ok("timer", "off")
         self.ok("uninstall", "--purge", "--confirm", PROJECT)
         self.assertFalse(self.dir.exists())
 
@@ -602,7 +628,7 @@ class Service(unittest.TestCase):
         self.assertIn("perodua-rp-refresh.timer: off by choice (systemd does not run here)", self.ok("status"))
         self.ok("stop")
         self.ok("timer", "on")
-        self.assertIn("a refresh fails until update starts the service", self.outputs[-1])
+        self.assertIn("The choice is removed, and update starts the timer", self.outputs[-1])
         self.assertNotIn("off by choice", self.ok("status"))
 
     def test_a_dry_run_changes_nothing(self):
@@ -877,9 +903,106 @@ class Service(unittest.TestCase):
     def test_a_refresh_whose_container_does_not_start_before_the_limit_ends(self):
         self.deploy()
         self.short_limit()
-        self.set_state(starts_late=True)
-        self.assertIn("The refresh ran longer than 5 minutes and was stopped. The running data stays.\n", self.refused(1, "refresh"))
+        self.set_state(starts_late=True, refresh="runs", after_stop=137)
+        self.assertIn("The refresh ran longer than 5 minutes and was stopped. Run refresh again. After a good refresh, status shows", self.refused(1, "refresh"))
         self.assertEqual(self.last_refresh()["RESULT"], "failed")
+        self.assertEqual(self.ends(), [["stop", "-t", "60", "run1"], ["rm", "--force", "run1"]])
+        self.assertEqual(json.loads(self.state.read_text())["once"], [])
+
+    def report(self, name="last.json"):
+        return json.loads((self.dir / "reports" / name).read_text())
+
+    def test_a_refresh_that_is_stopped_after_its_swap_is_done(self):
+        self.deploy()
+        self.ok("refresh")
+        self.short_limit()
+        for state, code in ((dict(refresh="runs", after_stop=143), "124"), (dict(refresh="runs", after_stop=137), "124"),
+                            (dict(refresh=137), "137"), (dict(refresh=143), "143"), (dict(refresh=1), "1")):
+            with self.subTest(state=state):
+                self.good_ended(24)
+                self.set_state(report_state="swapped", **state)
+                result = self.run_script("refresh")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex(result.stderr, rf"The refresh was stopped after its swap with exit {code}\b.*: the new data is live\n")
+                self.assertNotIn("The running data stays", result.stderr)
+                found = self.last_refresh()
+                self.assertEqual((found["RESULT"], found["EXIT"], found["GOOD"]), ("done", code, found["ENDED"]))
+
+    def test_a_refresh_without_a_final_report_makes_no_statement_about_the_data(self):
+        self.deploy()
+        self.ok("refresh")
+        self.good_ended(24)
+        good = self.last_refresh()["GOOD"]
+        self.short_limit()
+        for state in (dict(refresh=137, report_state="none"), dict(refresh=137, report_state="running"),
+                      dict(refresh=1, report_state="running"), dict(refresh="runs", after_stop=137, report_state="running")):
+            with self.subTest(state=state):
+                self.set_state(**state)
+                message = self.refused(1, "refresh")
+                self.assertIn("Run refresh again. After a good refresh, status shows the time of the data.", message)
+                self.assertNotIn("The running data stays", message)
+                self.assertNotIn("is live", message)
+                self.assertEqual((self.last_refresh()["RESULT"], self.last_refresh()["GOOD"]), ("failed", good))
+                self.assertEqual((self.report("last.good.json")["state"], self.report("last.good.json")["run"]), ("swapped", 1))
+        self.set_state(refresh=1, report_state="none")
+        self.assertIn("The refresh failed with exit 1 (above). The running data stays.", self.refused(1, "refresh"))
+
+    def test_a_docker_that_does_not_answer_does_not_hold_the_lock(self):
+        self.deploy()
+        self.ok("refresh")
+        self.short_limit()
+        self.env["PERODUA_RP_CALL"] = "1"
+        self.set_state(silent="always")
+        for more in ((), ("--dry-run",)):
+            self.assertIn("Docker does not answer: the refresh did not start", self.refused(1, "refresh", *more))
+            self.assertEqual(self.actions("run"), [])
+        self.set_state(silent="after_run", refresh="runs")
+        for more in ((), ("--dry-run",)):
+            with self.subTest(more=more):
+                self.set_state(once=[])
+                message = self.refused(1, "refresh", *more)
+                self.assertIn("Docker did not answer in 1 seconds (docker stop)", message)
+                self.assertIn("The refresh ran longer than 5 minutes, and its container could not be stopped. Correct Docker. ", message)
+                self.assertNotIn("was stopped", message)
+                self.assertEqual("The running data stays" in message, bool(more))
+        self.hold(self.lock).close()
+        self.assertEqual((self.last_refresh()["RESULT"], self.last_refresh()["EXIT"]), ("failed", "124"))
+        self.set_state(silent="", refresh=0)
+        self.ok("refresh")
+        self.assertIn("PERODUA_RP_CALL must be a number of seconds", self.refused(2, "refresh", PERODUA_RP_CALL="0"))
+
+    def test_a_container_that_stays_is_an_error(self):
+        self.deploy()
+        self.ok("refresh")
+        self.short_limit()
+        for state, message, result in ((dict(refresh="runs"), "minutes, and its container could not be stopped", "failed"),
+                                       (dict(refresh=0), "The new data is live, and the container of the refresh could not be stopped", "done")):
+            with self.subTest(state=state):
+                self.set_state(stays=True, once=[], **state)
+                error = self.refused(1, "refresh")
+                self.assertIn(message, error)
+                self.assertNotIn("was stopped", error)
+                self.assertEqual(self.last_refresh()["RESULT"], result)
+        self.assertIn("The refresh did not start: the container of an earlier run could not be stopped", self.refused(1, "refresh"))
+        self.assertEqual(self.actions("run"), [])
+        self.set_state(stays=False)
+        self.ok("refresh")
+
+    @unittest.skipUnless(IN_CONTAINER and not SYSTEMD.is_dir(), "needs a container without systemd")
+    def test_an_update_of_an_older_folder_takes_the_default_limit_and_starts_both_timers(self):
+        self.systemd()
+        self.deploy()
+        settings = self.dir / "rp-service.env"
+        settings.write_text(settings.read_text().replace("RP_REFRESH_LIMIT=60\n", ""))
+        self.assertNotIn("RP_REFRESH_LIMIT", settings.read_text())
+        self.assertFalse((self.dir / "refresh-timer-off").exists())
+        self.ok("status")
+        self.ok("update", "--release", self.release)
+        timers = ["perodua-rp-refresh.timer", "perodua-rp-keys.timer"]
+        self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "--quiet", *timers], ["restart", *timers]])
+        self.assertIn("RP_REFRESH_LIMIT=60\n", settings.read_text())
+        self.assertFalse((self.dir / "refresh-timer-off").exists())
+        self.assertNotIn("off by choice", self.ok("status"))
 
     def test_a_refresh_that_ends_at_the_limit_keeps_its_own_result(self):
         self.deploy()
@@ -894,7 +1017,7 @@ class Service(unittest.TestCase):
                 self.assertEqual(found.returncode, code, found.stderr)
                 self.assertNotIn("ran longer", found.stderr)
                 self.assertEqual((self.last_refresh()["RESULT"], self.last_refresh()["EXIT"]), (result, exit_code))
-        self.assertIn("PERODUA_RP_MINUTE must be a number of seconds", self.refused(2, "refresh", PERODUA_RP_MINUTE="0"))
+        self.assertIn("PERODUA_RP_MINUTE and PERODUA_RP_CALL must be a number of seconds", self.refused(2, "refresh", PERODUA_RP_MINUTE="0"))
 
     def test_a_refresh_first_removes_a_database_that_a_stopped_one_left(self):
         self.deploy()

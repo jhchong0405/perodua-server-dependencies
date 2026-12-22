@@ -21,8 +21,8 @@ PULL_SECONDS=900
 WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
-WITHOUT_REPORT=4 TOO_LONG=124
-MINUTE=${PERODUA_RP_MINUTE:-60} END=0 LAST_STEP=''
+WITHOUT_REPORT=4 TOO_LONG=124 NO_ANSWER=2
+MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LAST_STEP='' LEFT=''
 TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 NOBODY=999999999999
@@ -91,7 +91,8 @@ refresh    Loads a new RP database from the database of the App and puts it into
            $((TIMER_FRESH / 3600)) hours ago. The timer starts at RP_REFRESH_TIME and again $TIMER_AGAIN hours later.
 timer      off stops the nightly timer of the refresh and keeps this choice until
            timer on. The timer of the keys does not change. After on, the timer
-           starts immediately when it missed a refresh.
+           starts immediately when it missed a refresh. When the service is
+           stopped, on removes only the choice, and update starts the timer.
 keys       Reads the public keys of the hub from the App on this server. A
            failure keeps the present file.
 allow      Reads the numbers of the Odoo users who may sign in, separated by line
@@ -119,7 +120,7 @@ busy() { printf 'BUSY: %s\n' "$*" >&2; exit 3; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 now() { date '+%Y-%m-%d %H:%M:%S %z'; }
 cleanup() {
-    ((ONCE == 0)) || remove_runs
+    ((ONCE == 0)) || remove_runs || warn 'A container of the RP service could not be stopped'
     ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
@@ -163,26 +164,39 @@ compose_in() {
 }
 compose() { compose_in "$DEPLOY_DIR" "$@"; }
 project_items() { docker "$@" --filter "label=com.docker.compose.project=$PROJECT"; }
+quick() {
+    local code=0
+    timeout -k 10 "$CALL_SECONDS" "$@" || code=$?
+    ((code != 124 && code != 137)) || warn "Docker did not answer in $CALL_SECONDS seconds ($1 $2)"
+    return "$code"
+}
+runs() { quick docker ps --all --quiet --filter label=com.docker.compose.oneoff=True --filter "label=com.docker.compose.project=$PROJECT"; }
 remove_runs() {
-    local ids=()
-    mapfile -t ids < <(project_items ps --all --quiet --filter label=com.docker.compose.oneoff=True)
-    ((${#ids[@]})) || return 0
-    docker stop -t 60 "${ids[@]}" > /dev/null 2>&1 || true
-    docker rm --force "${ids[@]}" > /dev/null 2>&1 || true
+    local found ids=()
+    found=$(runs) || return 1
+    [[ -n $found ]] || return 0
+    mapfile -t ids <<< "$found"
+    quick docker stop -t 60 "${ids[@]}" > /dev/null || true
+    quick docker rm --force "${ids[@]}" > /dev/null || true
+    found=$(runs) && [[ -z $found ]]
 }
 over() { ((END && SECONDS >= END)); }
 until_end() {
     local left=$((END - SECONDS))
+    if [[ $2 == compose ]] && ((left > CALL_SECONDS)); then
+        quick "$@"
+        return
+    fi
     ((left > 0)) || left=1
     timeout --foreground -k 30 "$left" "$@"
 }
-run_state() { docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1" 2> /dev/null || true; }
+run_state() { quick docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1" || true; }
 stop_late() {
     local state
     state=$(run_state "$1")
     if [[ $state != "false "* ]]; then
-        LAST_STEP=$(docker logs --tail 1 "$1" 2>&1) || LAST_STEP=''
-        docker stop -t 60 "$1" > /dev/null 2>&1 || true
+        [[ -z $state ]] || LAST_STEP=$(quick docker logs --tail 1 "$1" 2>&1) || LAST_STEP=''
+        quick docker stop -t 60 "$1" > /dev/null || true
         state=$(run_state "$1")
         [[ $state == "false 0" || $state == "false $WITHOUT_REPORT" ]] || return "$TOO_LONG"
     fi
@@ -190,7 +204,11 @@ stop_late() {
 }
 run_once() {
     local code=1 id
-    remove_runs
+    LEFT=''
+    if ! remove_runs; then
+        LEFT=before
+        return 1
+    fi
     ONCE=1
     if id=$(compose run --detach --no-deps -T "$@" < /dev/null); then
         id=${id##*$'\n'}
@@ -204,7 +222,7 @@ run_once() {
     elif over; then
         code=$TOO_LONG
     fi
-    remove_runs
+    remove_runs || LEFT=after
     ONCE=0
     return "$code"
 }
@@ -212,7 +230,11 @@ drop_unfinished() {
     compose exec -T db psql --username rp_owner --dbname postgres --no-psqlrc --quiet --set ON_ERROR_STOP=1 <<< "$UNFINISHED" \
         || warn 'The database did not remove what a stopped refresh left'
 }
-database_runs() { [[ -n $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; }
+database_runs() {
+    local found
+    found=$(quick docker ps --quiet --filter label=com.docker.compose.service=db --filter "label=com.docker.compose.project=$PROJECT") || return "$NO_ANSWER"
+    [[ -n $found ]]
+}
 
 is_ours() { [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" ]]; }
 installed() { is_ours && [[ -f $DEPLOY_DIR/compose.env && -f $DEPLOY_DIR/rp-service.env ]]; }
@@ -328,7 +350,7 @@ pull_image() {
 disk_problem() {
     local root free need=${RP_FREE_DISK%[mg]}
     [[ $RP_FREE_DISK == *m ]] || need=$((need * 1024))
-    root=$(docker info --format '{{.DockerRootDir}}') || root=''
+    root=$(quick docker info --format '{{.DockerRootDir}}') || root=''
     free=$(df -Pk -- "${root:-/}" "$@" | awk 'NR > 1 && $4 !~ /^[0-9]+$/ { bad = 1 } NR > 1 && (least == "" || $4 < least) { least = $4 } END { print bad ? "" : least }') || free=''
     if [[ ! $free =~ ^[0-9]+$ ]]; then
         printf 'Cannot read the free space of the disk'
@@ -586,8 +608,24 @@ fresh() {
     good=$(last GOOD)
     [[ -n $good ]] && good=$(date -d "$good" +%s 2> /dev/null) && (($(date +%s) - good < TIMER_FRESH))
 }
+report_state() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$DEPLOY_DIR/reports/last.json" 2> /dev/null || true; }
+put_report_away() {
+    local folder=$DEPLOY_DIR/reports
+    if [[ $(report_state) == swapped ]]; then
+        mv -f -- "$folder/last.json" "$folder/last.good.json"
+    else
+        rm -f -- "$folder/last.json"
+    fi
+}
+data_text() {
+    if ((DRY_RUN)) || [[ $2 == failed || $2 == busy || ( -z $2 && -z $LEFT && $1 =~ ^[13]$ ) ]]; then
+        printf 'The running data stays.'
+    else
+        printf 'Run refresh again. After a good refresh, status shows the time of the data.'
+    fi
+}
 cmd_refresh() {
-    local code=0 started file reason report=last.json extra=() LIMIT=(until_end)
+    local code=0 started file reason report=last.json extra=() LIMIT=(until_end) state='' cause
     started=$(now)
     if ((TIMER)) && ! open_lock "$TIMER_WAIT"; then
         if installed && ((DRY_RUN == 0)) && [[ $(last RESULT) != running ]]; then record skipped "$started" 3; fi
@@ -605,8 +643,10 @@ cmd_refresh() {
         ((DRY_RUN)) || record skipped "$started" 3
         busy "A roll holds $file. The refresh did not start, and the running data stays."
     fi
-    if ! database_runs; then
+    database_runs || code=$?
+    if ((code)); then
         ((DRY_RUN)) || record failed "$started" 1
+        ((code != NO_ANSWER)) || die 'Docker does not answer: the refresh did not start. Correct Docker, then run refresh again.'
         die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
     fi
     ((DRY_RUN)) || record running "$started" ''
@@ -617,36 +657,56 @@ cmd_refresh() {
         ((DRY_RUN)) || record failed "$started" 1
         die "$reason. The refresh did not start, and the running data stays. Free some space, or change RP_FREE_DISK"
     fi
+    ((DRY_RUN)) || put_report_away
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
     if ((code == WITHOUT_REPORT)); then
         warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
         code=0
     fi
-    if ((code == TOO_LONG)); then
+    if [[ $LEFT == before ]]; then
+        ((DRY_RUN)) || record failed "$started" 1
+        die 'The refresh did not start: the container of an earlier run could not be stopped. Correct Docker, then run refresh again.'
+    fi
+    ((DRY_RUN)) || state=$(report_state)
+    if ((code)) && [[ $state != swapped ]]; then
         ((DRY_RUN)) || record failed "$started" "$code"
-        die "The refresh ran longer than $RP_REFRESH_LIMIT minutes and was stopped. The running data stays.${LAST_STEP:+ Its last line was: $LAST_STEP}"
+        if ((code != TOO_LONG)); then
+            cause="$(if ((DRY_RUN)); then echo 'The check of a refresh'; else echo 'The refresh'; fi) failed with exit $code (above)"
+        else
+            cause="The refresh ran longer than $RP_REFRESH_LIMIT minutes"
+            [[ -n $LEFT ]] || cause+=' and was stopped'
+        fi
+        [[ -z $LEFT ]] || cause+=', and its container could not be stopped. Correct Docker'
+        die "$cause. $(data_text "$code" "$state")${LAST_STEP:+ Its last line was: $LAST_STEP}"
     fi
     if ((DRY_RUN)); then
-        ((code == 0)) || die "The check of a refresh failed with exit $code (above). The running data did not change."
+        [[ -z $LEFT ]] || die 'The new database is correct, and the container of the check could not be stopped. The running data stays. Correct Docker.'
         printf 'DRY-RUN: the new database is correct, and it is removed again. The running data did not change.\n'
         return 0
     fi
-    if ((code)); then
-        record failed "$started" "$code"
-        die "The refresh failed with exit $code (above). The running data stays."
-    fi
-    record "done" "$started" 0
+    record "done" "$started" "$code"
+    [[ -z $LEFT ]] || die 'The new data is live, and the container of the refresh could not be stopped. Correct Docker.'
+    ((code == 0)) || warn "The refresh was stopped after its swap with exit $code$( ((code != TOO_LONG)) || printf ', the limit of %s minutes' "$RP_REFRESH_LIMIT"): the new data is live"
     printf 'The RP service shows the data of %s.\n' "$started"
 }
 
 cmd_timer() {
-    local timer=${TIMERS[0]} known=0
+    local timer=${TIMERS[0]} known=0 service=0
     lock
     open_deployment
     if ((DRY_RUN)); then
         printf 'DRY-RUN: timer %s would switch the timer %s %s. Nothing was changed.\n' "${ARGS[0]}" "$timer" "${ARGS[0]}"
         return 0
+    fi
+    if [[ ${ARGS[0]} == on ]]; then
+        database_runs || service=$?
+        ((service != NO_ANSWER)) || die 'Docker does not answer. The choice did not change.'
+        if ((service)); then
+            rm -f -- "${DEPLOY_DIR:?}/${CHOICE:?}"
+            printf 'The RP service is stopped. The choice is removed, and update starts the timer %s.\n' "$timer"
+            return 0
+        fi
     fi
     if has_systemd && [[ -f $UNIT_DIR/$timer ]]; then known=1; else warn "systemd does not run the timer $timer here: only the choice is saved"; fi
     if [[ ${ARGS[0]} == off ]]; then
@@ -658,7 +718,6 @@ cmd_timer() {
     ((known == 0)) || systemctl enable --now --quiet "$timer" || die "The timer $timer did not start. The choice did not change."
     rm -f -- "${DEPLOY_DIR:?}/${CHOICE:?}"
     printf 'The timer %s is on. When it missed a refresh, it starts one immediately.\n' "$timer"
-    database_runs || warn 'The RP service is stopped: a refresh fails until update starts the service'
 }
 
 cmd_allow() {
@@ -680,7 +739,11 @@ cmd_allow() {
     printf 'RP_HUB_ISSUER=%s\nRP_HUB_SUBJECTS=%s\n' "$RP_ISSUER" "$list" > "$STAGE/subjects"
     UNDO=1
     mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env"
-    run_once migrate python -m rp.beside access || die 'The RP service refused the list (above). The present list stays.'
+    if ! run_once migrate python -m rp.beside access; then
+        [[ $LEFT != before ]] || die 'The container of an earlier run could not be stopped. The present list stays. Correct Docker.'
+        die 'The RP service refused the list (above). The present list stays.'
+    fi
+    [[ -z $LEFT ]] || warn 'The container that loaded the list could not be stopped. Correct Docker'
     trap '' HUP INT TERM
     mv -f -- "$STAGE/subjects" "$DEPLOY_DIR/subjects"
     UNDO=0
@@ -885,7 +948,8 @@ DEPLOY_DIR=$(realpath -m -- "$DEPLOY_DIR") UNIT_DIR=$(realpath -m -- "$UNIT_DIR"
 [[ $DEPLOY_DIR == /*/* && $UNIT_DIR != / ]] || usage_error '--dir must be a folder below another folder, such as /opt/perodua-rp'
 [[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ && $TIMER_WAIT =~ ^[0-9]{1,4}$ ]] \
     || usage_error 'PERODUA_RP_WAIT, PERODUA_RP_UP and PERODUA_RP_TIMER_WAIT must be a number of seconds'
-[[ $MINUTE =~ ^[1-9][0-9]{0,3}$ ]] || usage_error 'PERODUA_RP_MINUTE must be a number of seconds, 1 or more'
+[[ $MINUTE =~ ^[1-9][0-9]{0,3}$ && $CALL_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] \
+    || usage_error 'PERODUA_RP_MINUTE and PERODUA_RP_CALL must be a number of seconds, 1 or more'
 CHECKS=$SOURCE_DIR/checks.py
 [[ -f $CHECKS ]] || CHECKS=$SCRIPT_DIR/checks.py
 command -v python3 > /dev/null || die 'python3 is required: sudo apt-get install python3'
@@ -894,7 +958,7 @@ if [[ $COMMAND == hub-entry ]]; then
     exit 0
 fi
 [[ $EUID -eq 0 ]] || die 'Run with sudo or as root.'
-if ! command -v docker > /dev/null || ! docker compose version > /dev/null 2>&1; then
+if ! command -v docker > /dev/null || ! quick docker compose version > /dev/null 2>&1; then
     die 'Docker with the Compose plugin is required: sudo bash install-dependencies.sh --role app'
 fi
 command -v curl > /dev/null || die 'curl is required: sudo apt-get install curl'
