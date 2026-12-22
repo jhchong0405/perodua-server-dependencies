@@ -16,6 +16,13 @@ location ${PUBLIC_ROOT}/uiux/api/session/ {
     default_type application/json;
     return 404 '{"code":"unavailable","message":"RP takes no password. Use the sign-in page of the hub.","data":null}';
 }
+location = ${PUBLIC_ROOT}/perodua/rp/mvp-plans.xlsx {
+    default_type application/json;
+    if ($request_method !~ ^(GET|HEAD)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    proxy_pass http://odoo_http/perodua/rp/mvp-plans.xlsx;
+}
 location ${PUBLIC_ROOT}/uiux/api/ {
     default_type application/json;
     if ($request_method !~ ^(GET|HEAD)$) {
