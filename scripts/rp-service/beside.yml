@@ -78,12 +78,19 @@ services:
       RP_HUB_ISSUER: ${RP_HUB_ISSUER:?Set the issuer of the hub}
       RP_HUB_CLIENT: ${RP_HUB_CLIENT:-rp}
       RP_HUB_KEYS: /hub/jwks.json
+      RP_ARCHIVE_ROOT: /archives
     command: ["python", "-m", "rp.beside", "serve"]
     volumes:
       - app:/run/rp:ro
       - type: bind
         source: ${RP_HUB_KEYS_DIR:?Select the folder with the public keys of the hub}
         target: /hub
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RP_ARCHIVE_DIR:-./archives}
+        target: /archives
         read_only: true
         bind:
           create_host_path: false
