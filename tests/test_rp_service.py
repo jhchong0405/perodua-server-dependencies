@@ -50,7 +50,7 @@ def client(name, origin):
 CLIENTS = {"tms": client("TMS", "https://stgisstms.perodua.com.my"), "wom": client("WOM", "https://stgisswom.perodua.com.my"),
            "wom-dev": client("WOM (dev)", "https://wom-dev.example.com:8443")}
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
 args = sys.argv[1:]
 path = os.environ["FAKE_STATE"]
 state = json.load(open(path))
@@ -72,6 +72,9 @@ elif args[:1] == ["compose"]:
         status = state["config"]
     elif action[:1] == ["up"]:
         status = state["up"].pop(0) if state["up"] else 0
+        if status == "waits":
+            json.dump(state, open(path, "w"))
+            time.sleep(50)
         if status == 0:
             state["running"] = ["db1", "api1", "web1"]
     elif action[:5] == ["run", "--rm", "--no-deps", "-T", "refresh"]:
@@ -625,6 +628,12 @@ class Service(unittest.TestCase):
         self.assertEqual(self.files(), before)
         self.deploy("update")
         self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "7,12")
+        self.ok("stop")
+        users.write_text("9\n")
+        for more in ((), ("--dry-run",)):
+            self.assertIn("The database of the RP service does not run", self.refused(1, "allow", users, *more))
+            self.assertEqual(self.actions("run"), [])
+        self.assertEqual((self.dir / "subjects").read_text(), "7,12\n")
 
     def test_hub_entry_writes_nothing(self):
         present = json.dumps(CLIENTS)
@@ -660,11 +669,20 @@ class Service(unittest.TestCase):
         self.assertIn("the log of the stack", message)
         self.assertEqual([re.search(r"RP_SERVICE_IMAGE=(\S+)", call["values"]).group(1) for call in self.actions("up")],
                          [newer["RP_SERVICE_IMAGE"], PINS["RP_SERVICE_IMAGE"]])
-        self.assertEqual({name: data for name, data in self.files().items() if "jwks" not in name},
-                         {name: data for name, data in before.items() if "jwks" not in name})
+        same = lambda files: {name: data for name, data in files.items() if not name.endswith(("jwks.json", "/images"))}
+        self.assertEqual(same(self.files()), same(before))
         self.set_state(up=[])
         self.deploy("update")
         self.assertEqual(self.values()["RP_API_MEMORY"], "1g")
+
+    def test_a_start_that_waits_for_the_database_ends(self):
+        self.deploy()
+        self.write_release(RP_COMMIT="b2" * 20)
+        self.set_state(revision="b2" * 20, up=["waits", 0])
+        message = self.refused(1, "update", "--release", self.release, PERODUA_RP_UP="1")
+        self.assertIn("The last good release runs again", message)
+        self.assertEqual(len(self.actions("logs")), 1)
+        self.assertIn("must be a number of seconds", self.refused(2, "status", PERODUA_RP_UP="x"))
 
     def test_a_first_release_that_does_not_answer_is_an_error(self):
         self.set_state(answer="502")
@@ -696,7 +714,7 @@ class Service(unittest.TestCase):
         self.assertIn(["network", "rm", "n1", "n2"], calls)
         self.assertNotIn(["volume", "rm", "v1", "v2", "v3"], calls)
         self.assertEqual(sorted(path.name for path in self.dir.iterdir()),
-                         [".rp-service", "archives", "last-refresh", "reports", "rp-service.env", "subjects"])
+                         [".rp-service", "archives", "images", "last-refresh", "reports", "rp-service.env", "subjects"])
         self.assertEqual(list(self.units.iterdir()), [])
         self.ok("install", "--release", self.release)
         self.assertEqual(self.values()["RP_HUB_SUBJECTS"], "7")
@@ -709,6 +727,19 @@ class Service(unittest.TestCase):
         self.assertEqual(sorted(args[-1] for args in calls if args[:2] == ["image", "rm"]), sorted(PINS.values()))
         self.assertFalse(self.dir.exists())
         self.assertEqual((self.app / "secrets" / "db_password").read_text(), PASSWORD)
+
+    def test_uninstall_purge_removes_the_images_of_the_older_releases_too(self):
+        self.deploy()
+        newer = {key: pin.replace("a1a1", "b2b2") for key, pin in PINS.items()}
+        self.write_release(RP_COMMIT="b2" * 20, **newer)
+        self.set_state(revision="b2" * 20)
+        self.deploy("update")
+        self.ok("uninstall", "--confirm", PROJECT)
+        self.assertEqual([call for call in self.calls() if call.get("args", [])[:2] == ["image", "rm"]], [])
+        self.ok("uninstall", "--purge", "--confirm", PROJECT)
+        removed = [call["args"][-1] for call in self.calls() if call.get("args", [])[:2] == ["image", "rm"]]
+        self.assertEqual(sorted(removed), sorted([*PINS.values(), *newer.values()]))
+        self.assertFalse(self.dir.exists())
 
     def test_no_output_no_file_and_no_command_holds_the_password_of_the_app(self):
         self.deploy()

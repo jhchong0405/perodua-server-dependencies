@@ -24,7 +24,7 @@ FIXTURES=$KIT/tests/fixtures/rp-stand-in
 NAME=kit-rp-check
 REG=$NAME-registry ENGINE=$NAME-engine SOURCE=$NAME-source NETWORK=$NAME-net
 PORT=5056 REPO=localhost:5056/kit-rp-check
-COMMIT_A=$(printf 'a%.0s' {1..40}) COMMIT_B=$(printf 'b%.0s' {1..40}) COMMIT_C=$(printf 'c%.0s' {1..40})
+COMMIT_A=$(printf 'a%.0s' {1..40}) COMMIT_B=$(printf 'b%.0s' {1..40}) COMMIT_C=$(printf 'c%.0s' {1..40}) COMMIT_D=$(printf 'd%.0s' {1..40})
 HOST=stgiss.perodua.com.my
 ROWS="SELECT coalesce(string_agg(id::text,',' ORDER BY id),'') FROM kit_check.part"
 if [[ -n ${RP_CHECK_SERVICE:-} ]]; then ROWS="SELECT oid FROM pg_database WHERE datname='rp'"; fi
@@ -58,7 +58,7 @@ run() {
     OUT=$(server "$@" 2>&1) || CODE=$?
     ALL_OUTPUT+=$OUT$'\n'
 }
-service() { run env PERODUA_RP_WAIT=60 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
+service() { run env PERODUA_RP_WAIT=60 PERODUA_RP_UP=90 timeout 300 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
 container() { server docker ps -q --filter label=com.docker.compose.project=perodua-rp --filter "label=com.docker.compose.service=$1"; }
 rows() { server docker exec "$(container db)" psql -U rp_owner -d rp -Atc "$ROWS"; }
 source_sql() { docker exec "$SOURCE" psql -U postgres -d demo -qAtc "$1" < /dev/null; }
@@ -89,7 +89,7 @@ folder_of() {
     fi
 }
 release() {
-    printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=%s\nRP_REFRESH_IMAGE=%s\nRP_DB_IMAGE=%s\n' "$2" "$3" "$4" "$DB_PIN" > "$LAB/server/$1.env"
+    printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=%s\nRP_REFRESH_IMAGE=%s\nRP_DB_IMAGE=%s\n' "$2" "$3" "$4" "${5:-$DB_PIN}" > "$LAB/server/$1.env"
 }
 
 for name in "$REG" "$ENGINE" "$SOURCE"; do
@@ -99,7 +99,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 LAB=$(mktemp -d "${TMPDIR:-/tmp}/kit-rp-check.XXXXXX")
-mkdir -p "$LAB/server/app/secrets" "$LAB/db" "$LAB/broken"
+mkdir -p "$LAB/server/app/secrets" "$LAB/db" "$LAB/broken" "$LAB/no-db"
 PASSWORD=$(openssl rand -hex 16)
 
 docker network create "$NETWORK" > /dev/null
@@ -116,18 +116,23 @@ source_sql 'SET ROLE odoo; CREATE TABLE part(id int); INSERT INTO part VALUES (1
 
 printf 'FROM postgres:16\n' > "$LAB/db/Dockerfile"
 printf 'FROM %s:service-a\nCMD ["false"]\nENTRYPOINT ["sh", "-c", "case \\"$*\\" in *serve*) exit 1 ;; esac; exec \\"$@\\"", "sh"]\n' "$REPO" > "$LAB/broken/Dockerfile"
+printf 'FROM postgres:16\nRUN printf "#!/bin/sh\\nexit 1\\n" > /usr/local/bin/docker-entrypoint.sh\n' > "$LAB/no-db/Dockerfile"
 DB_PIN=$(push db "$COMMIT_A" "$LAB/db")
+NO_DB_PIN=$(push no-db "$COMMIT_A" "$LAB/no-db")
 WEB_PIN=$(push web "$COMMIT_A" "$(folder_of "${RP_CHECK_WEB:-}" web web)")
 SERVICE_A=$(push service-a "$COMMIT_A" "$(folder_of "${RP_CHECK_SERVICE:-}" service service)")
 SERVICE_B=$(push service-b "$COMMIT_B" "$(folder_of "${RP_CHECK_SERVICE:-}" service service)")
 SERVICE_C=$(push service-c "$COMMIT_C" "$LAB/broken")
+SERVICE_D=$(push service-d "$COMMIT_D" "$(folder_of "${RP_CHECK_SERVICE:-}" service service)")
 REFRESH_A=$(push refresh-a "$COMMIT_A" "$(folder_of "${RP_CHECK_REFRESH:-}" service refresh)")
 REFRESH_B=$(push refresh-b "$COMMIT_B" "$(folder_of "${RP_CHECK_REFRESH:-}" service refresh)")
 REFRESH_C=$(push refresh-c "$COMMIT_C" "$(folder_of "${RP_CHECK_REFRESH:-}" service refresh)")
-BUILT+=("$REPO:db" "$REPO:web" "$REPO:service-a" "$REPO:service-b" "$REPO:service-c" "$REPO:refresh-a" "$REPO:refresh-b" "$REPO:refresh-c")
+REFRESH_D=$(push refresh-d "$COMMIT_D" "$(folder_of "${RP_CHECK_REFRESH:-}" service refresh)")
+BUILT+=("$REPO:db" "$REPO:no-db" "$REPO:service-d" "$REPO:refresh-d" "$REPO:web" "$REPO:service-a" "$REPO:service-b" "$REPO:service-c" "$REPO:refresh-a" "$REPO:refresh-b" "$REPO:refresh-c")
 release a "$COMMIT_A" "$SERVICE_A" "$REFRESH_A"
 release b "$COMMIT_B" "$SERVICE_B" "$REFRESH_B"
 release c "$COMMIT_C" "$SERVICE_C" "$REFRESH_C"
+release d "$COMMIT_D" "$SERVICE_D" "$REFRESH_D" "$NO_DB_PIN"
 
 printf '%s' "$PASSWORD" > "$LAB/server/app/secrets/db_password"
 chmod 0444 "$LAB/server/app/secrets/db_password"
@@ -250,8 +255,14 @@ service update --release /lab/c.env
 check 'a release that does not start gives way to the last good one' eval \
     '[[ $CODE == 1 ]] && has "The last good release runs again" && equal "$(server docker inspect -f "{{.Config.Image}}" "$(container api)")" "$SERVICE_B"'
 check 'RP answers after the switch back' equal "$(answers http://127.0.0.1:18762/rp/uiux/api/session/me)" 401
+service update --release /lab/d.env
+check 'a release whose database does not start gives way to the last good one' eval \
+    '[[ $CODE == 1 ]] && has "The last good release runs again" && equal "$(server docker inspect -f "{{.Config.Image}}" "$(container db)")" "$DB_PIN"'
+check 'the data is still there after the switch back' equal "$(rows)" "$BEFORE"
 service stop
 check 'stop leaves no running container' equal "$(server docker ps -q --filter label=com.docker.compose.project=perodua-rp)" ''
+service allow /lab/users
+check 'allow on a stopped service ends at once' eval '[[ $CODE == 1 ]] && has "does not run"'
 service update --release /lab/b.env
 check 'update starts a stopped service' equal "$CODE" 0
 
@@ -281,6 +292,7 @@ check 'uninstall leaves no container and no network' eval \
 service install --release /lab/b.env
 check 'a new install finds the data and the users again' eval '[[ $CODE == 0 ]] && equal "$(rows)" "$BEFORE" && server grep -qx 7,12 /opt/perodua-rp/subjects'
 service uninstall --purge --confirm perodua-rp
+check 'uninstall --purge leaves only the web image of the App' equal "$(server docker image ls -q --no-trunc | sort -u)" "${WEB_PIN#*@}"
 check 'uninstall --purge leaves no volume and no folder' eval \
     '[[ $CODE == 0 ]] && equal "$(server docker volume ls -q --filter label=com.docker.compose.project=perodua-rp)" "" && ! server test -e /opt/perodua-rp'
 check 'the web container of the App still runs' eval '[[ -n $(server docker ps -q --filter label=com.docker.compose.project.working_dir=/opt/app) ]]'

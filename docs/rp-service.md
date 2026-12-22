@@ -176,7 +176,9 @@ sudo bash rp-service.sh update
 
 `update` reads `release.env` again. It also reads the web image of the App again:
 run it after a roll that changes the web image. When the new release does not
-start, the last good one runs again and the command ends with 1.
+start, the last good one runs again and the command ends with 1. The containers
+have 900 seconds to start (`PERODUA_RP_UP` in the environment) and then 180
+seconds to give the first answer (`PERODUA_RP_WAIT`).
 
 A release that changed the RP database cannot go back to an older image on the
 same data. In that case run `uninstall --purge --confirm perodua-rp`, `install`

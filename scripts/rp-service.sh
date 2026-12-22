@@ -19,6 +19,8 @@ IMAGE_UID=10001
 PLATFORM=linux/amd64
 PULL_SECONDS=900
 WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
+UP_SECONDS=${PERODUA_RP_UP:-900}
+LIMIT=()
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
@@ -134,11 +136,12 @@ has_systemd() { [[ -d /run/systemd/system ]]; }
 compose_in() {
     local directory=$1
     shift
-    docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
+    "${LIMIT[@]}" docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
         --file "$directory/beside.yml" --file "$directory/service.yml" "$@"
 }
 compose() { compose_in "$DEPLOY_DIR" "$@"; }
 project_items() { docker "$@" --filter "label=com.docker.compose.project=$PROJECT"; }
+database_runs() { [[ -n $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; }
 
 is_ours() { [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" ]]; }
 installed() { is_ours && [[ -f $DEPLOY_DIR/compose.env && -f $DEPLOY_DIR/rp-service.env ]]; }
@@ -247,6 +250,11 @@ pull_image() {
     timeout -k 30 "$PULL_SECONDS" docker pull --quiet --platform "$PLATFORM" "$1" > "$TEMP_DIR/pull.log" 2>&1 < /dev/null \
         || die "The pull of $1 failed: $(tail -n 1 "$TEMP_DIR/pull.log"). When the registry wants a login, root on this server needs the pull account of the rolls"
 }
+list_images() {
+    local file=$DEPLOY_DIR/images
+    { [[ ! -f $file ]] || cat -- "$file"; printf '%s\n' "$RP_SERVICE_IMAGE" "$RP_REFRESH_IMAGE" "$RP_DB_IMAGE"; } | sort -u > "$file.new"
+    mv -f -- "$file.new" "$file"
+}
 check_revision() {
     [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$1") == "$RP_COMMIT" ]] \
         || die "The image $1 is not from the commit $RP_COMMIT of $RELEASE_FILE"
@@ -300,7 +308,7 @@ answer() {
         "http://127.0.0.1:$RP_PORT$RP_PREFIX$API/session/me" 2> /dev/null || true
 }
 start() {
-    local end
+    local end LIMIT=(timeout -k 30 "$UP_SECONDS")
     compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
     end=$((SECONDS + WAIT_SECONDS))
     until [[ $(answer) == 401 ]]; do
@@ -424,6 +432,7 @@ cmd_deploy() {
     is_ours || printf 'DIR=%s\n' "$DEPLOY_DIR" > "$DEPLOY_DIR/$IDENTITY"
     install -d -m 0755 -- "$DEPLOY_DIR/keys"
     install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$DEPLOY_DIR/archives" "$DEPLOY_DIR/reports"
+    list_images
     for image in "$RP_DB_IMAGE" "$RP_SERVICE_IMAGE" "$RP_REFRESH_IMAGE" "$RP_WEB_IMAGE"; do pull_image "$image"; done
     check_revision "$RP_SERVICE_IMAGE"
     check_revision "$RP_REFRESH_IMAGE"
@@ -457,7 +466,7 @@ cmd_refresh() {
         ((DRY_RUN)) || record skipped "$started" 3
         busy "A roll holds $file. The refresh did not start, and the running data stays."
     fi
-    if [[ -z $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; then
+    if ! database_runs; then
         ((DRY_RUN)) || record failed "$started" 1
         die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
     fi
@@ -478,11 +487,12 @@ cmd_refresh() {
 }
 
 cmd_allow() {
-    local list before after file
+    local list before after file LIMIT=(timeout -k 30 "$UP_SECONDS")
     lock
     open_deployment
     [[ -f ${ARGS[0]} && -r ${ARGS[0]} ]] || die "Cannot read ${ARGS[0]}"
     list=$(python3 "$CHECKS" subjects "${ARGS[0]}") || die 'The list was not loaded. The present list stays.'
+    database_runs || die 'The database of the RP service does not run: the present list stays. Run: sudo bash rp-service.sh update'
     before=$(user_count)
     after=$(tr ',' '\n' <<< "$list" | grep -c .)
     if ((DRY_RUN)); then
@@ -578,12 +588,13 @@ cmd_stop() {
 }
 
 cmd_uninstall() {
-    local ids=() networks=() volumes=() file key kept
+    local ids=() networks=() volumes=() images=() file image kept
     lock
     is_ours || die "There is no RP service in $DEPLOY_DIR"
     mapfile -t ids < <(project_items ps --all --quiet)
     mapfile -t networks < <(project_items network ls --quiet)
     ((PURGE == 0)) || mapfile -t volumes < <(project_items volume ls --quiet)
+    [[ ! -f $DEPLOY_DIR/images ]] || mapfile -t images < "$DEPLOY_DIR/images"
     kept="The data volumes, the archives, the user list and the settings stay in Docker and in $DEPLOY_DIR."
     ((PURGE == 0)) || kept="It also removes ${#volumes[@]} data volumes, the archives, the user list, the settings and the images of this service."
     if ((DRY_RUN)); then
@@ -603,14 +614,11 @@ cmd_uninstall() {
     ((${#networks[@]} == 0)) || docker network rm "${networks[@]}" > /dev/null
     if ((PURGE)); then
         ((${#volumes[@]} == 0)) || docker volume rm "${volumes[@]}" > /dev/null
-        if [[ -f $DEPLOY_DIR/release.env ]]; then
-            read_pairs "$DEPLOY_DIR/release.env" "${RELEASE[@]}"
-            for key in RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE; do
-                [[ -z ${!key} ]] || docker image rm "${!key}" > /dev/null 2>&1 || warn "The image ${!key} stays"
-            done
-        fi
+        for image in "${images[@]}"; do
+            ! have_image "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
+        done
         rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports"
-        for file in subjects last-refresh rp-service.env "$IDENTITY"; do rm -f -- "${DEPLOY_DIR:?}/${file:?}"; done
+        for file in subjects last-refresh images rp-service.env "$IDENTITY"; do rm -f -- "${DEPLOY_DIR:?}/${file:?}"; done
     fi
     for file in "${GENERATION[@]}"; do
         [[ $file == rp-service.env ]] || rm -f -- "${DEPLOY_DIR:?}/${file:?}"
@@ -681,7 +689,7 @@ for name in "$DEPLOY_DIR" "$UNIT_DIR"; do
 done
 DEPLOY_DIR=$(realpath -m -- "$DEPLOY_DIR") UNIT_DIR=$(realpath -m -- "$UNIT_DIR")
 [[ $DEPLOY_DIR == /*/* && $UNIT_DIR != / ]] || usage_error '--dir must be a folder below another folder, such as /opt/perodua-rp'
-[[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ ]] || usage_error 'PERODUA_RP_WAIT must be a number of seconds'
+[[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ ]] || usage_error 'PERODUA_RP_WAIT and PERODUA_RP_UP must be a number of seconds'
 CHECKS=$SOURCE_DIR/checks.py
 [[ -f $CHECKS ]] || CHECKS=$SCRIPT_DIR/checks.py
 command -v python3 > /dev/null || die 'python3 is required: sudo apt-get install python3'
