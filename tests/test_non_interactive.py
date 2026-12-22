@@ -58,7 +58,7 @@ import test_uninstall_app as uninstall_tests
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 # Runs on the Mac, never on a server, and asks nothing: no option replaces an answer.
-MAC_ONLY = {"oracle-view-stream.sh"}
+MAC_ONLY = {"oracle-view-stream.sh", "rp-image.sh"}
 ALL = sorted(SCRIPTS.glob("*.sh"))
 KIT = [path for path in ALL if path.name not in MAC_ONLY]
 LINUX = Path("/proc/self/fd").is_dir()
