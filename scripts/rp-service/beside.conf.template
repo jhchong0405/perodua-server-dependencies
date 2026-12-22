@@ -1,0 +1,25 @@
+client_max_body_size 64k;
+
+location = ${PUBLIC_ROOT}/uiux/api/session/me {
+    proxy_pass http://odoo_http/uiux/api/session/me;
+}
+location = ${PUBLIC_ROOT}/uiux/api/session/logout {
+    proxy_pass http://odoo_http/uiux/api/session/logout;
+}
+location = ${PUBLIC_ROOT}/uiux/api/handover/callback {
+    proxy_pass http://odoo_http/uiux/api/handover/callback;
+}
+location = ${PUBLIC_ROOT}/uiux/api/handover/backchannel-logout {
+    proxy_pass http://odoo_http/uiux/api/handover/backchannel-logout;
+}
+location ${PUBLIC_ROOT}/uiux/api/session/ {
+    default_type application/json;
+    return 404 '{"code":"unavailable","message":"RP takes no password. Use the sign-in page of the hub.","data":null}';
+}
+location ${PUBLIC_ROOT}/uiux/api/ {
+    default_type application/json;
+    if ($request_method !~ ^(GET|HEAD)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    proxy_pass http://odoo_http/uiux/api/;
+}
