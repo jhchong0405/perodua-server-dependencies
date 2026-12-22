@@ -1,0 +1,129 @@
+name: rp-beside
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rp
+      POSTGRES_USER: rp_owner
+    entrypoint: ["bash", "-euc"]
+    command:
+      - |
+        for name in owner app; do
+          file="/run/rp/$$name/pgpass"
+          if [ ! -s "$$file" ]; then
+            if [ -s "$$PGDATA/PG_VERSION" ]; then
+              echo "The database exists, but the password file $$file is missing." >&2
+              exit 1
+            fi
+            password="$$(od -An -v -N32 -tx1 /dev/urandom | tr -d ' \n')"
+            (umask 077; printf '*:*:*:rp_%s:%s\n' "$$name" "$$password" > "$$file.new")
+            chown 10001 "$$file.new"
+            chmod 0400 "$$file.new"
+            mv "$$file.new" "$$file"
+          fi
+        done
+        POSTGRES_PASSWORD="$$(cut -d: -f5 /run/rp/owner/pgpass)"
+        RP_APP_PASSWORD="$$(cut -d: -f5 /run/rp/app/pgpass)"
+        export POSTGRES_PASSWORD RP_APP_PASSWORD
+        exec docker-entrypoint.sh postgres
+    volumes:
+      - data:/var/lib/postgresql/data
+      - owner:/run/rp/owner
+      - app:/run/rp/app
+      - type: bind
+        source: ./bootstrap.sql
+        target: /docker-entrypoint-initdb.d/01-rp.sql
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data]
+    mem_limit: ${RP_DB_MEMORY:-1g}
+  migrate:
+    image: ${RP_SERVICE_IMAGE:-rp-beside:local}
+    build:
+      context: ..
+      dockerfile: rp/Dockerfile
+    depends_on: [db]
+    environment:
+      RP_ADMIN_DSN: host=db dbname=rp user=rp_owner passfile=/run/rp/pgpass
+      RP_HUB_ISSUER: ${RP_HUB_ISSUER:?Set the issuer of the hub}
+      RP_HUB_SUBJECTS: ${RP_HUB_SUBJECTS:?List the hub users who may sign in}
+    command: ["python", "-m", "rp.beside", "migrate"]
+    volumes:
+      - owner:/run/rp:ro
+    networks: [data]
+    mem_limit: ${RP_MIGRATE_MEMORY:-512m}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  api:
+    image: ${RP_SERVICE_IMAGE:-rp-beside:local}
+    build:
+      context: ..
+      dockerfile: rp/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+        restart: true
+    environment:
+      RP_DSN: host=db dbname=rp user=rp_app passfile=/run/rp/pgpass
+      RP_WEB_ORIGIN: ${RP_WEB_ORIGIN:?Supply the HTTPS origin}
+      RP_WEB_ROOT: /rp
+      RP_HUB_ISSUER: ${RP_HUB_ISSUER:?Set the issuer of the hub}
+      RP_HUB_CLIENT: ${RP_HUB_CLIENT:-rp}
+      RP_HUB_KEYS: /hub/jwks.json
+    command: ["python", "-m", "rp.beside", "serve"]
+    volumes:
+      - app:/run/rp:ro
+      - type: bind
+        source: ${RP_HUB_KEYS_DIR:?Select the folder with the public keys of the hub}
+        target: /hub
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data, web]
+    mem_limit: ${RP_API_MEMORY:-768m}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  web:
+    image: ${RP_WEB_IMAGE:?Supply the client-stable web image}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+        restart: true
+    environment:
+      PUBLIC_ROOT: /rp
+      ENVIRONMENT_LABEL: ${RP_WEB_LABEL:-RP}
+      ODOO_UPSTREAM: api:8080
+      ODOO_WS_UPSTREAM: api:8080
+    volumes:
+      - type: bind
+        source: ./beside.conf.template
+        target: /etc/nginx/templates/perodua-public.d/demo-uiux-grey.conf.template
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${RP_WEB_PORT:-18762}:80"
+    networks: [web, edge]
+    mem_limit: ${RP_WEB_MEMORY:-128m}
+volumes:
+  data:
+  owner:
+  app:
+networks:
+  data:
+    internal: true
+  web:
+    internal: true
+  edge:

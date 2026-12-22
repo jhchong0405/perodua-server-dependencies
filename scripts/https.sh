@@ -14,13 +14,16 @@ STATE_DIR=/etc/perodua-https
 NGINX_CONF=/etc/nginx/conf.d/perodua-https.conf
 DEFAULT_NGINX_CONF=$NGINX_CONF
 API_RATE=10r/s API_BURST=20
+DEFAULT_TIMEOUT=720 RP_BODY=64k SIGN_OUT=uiux/api/oidc/end_session
 SCRIPT_PATH=$(realpath -- "${BASH_SOURCE[0]}")
 SCRIPT_DIR=${SCRIPT_PATH%/*}
+SNIPPET_SOURCE=$SCRIPT_DIR/nginx-snippets
 # The subject GICT asks for in its certificate requests; the CN is the first host of the table.
 DEFAULT_SUBJECT='/C=MY/ST=Selangor/L=Rawang/O=Perusahaan Otomobil Kedua Sdn Bhd/OU=GICT'
 COMMAND='' ROUTES='' ROUTES_FILE='' SUBJECT=$DEFAULT_SUBJECT NEW_KEY=0 KEY_FILE='' CONFIRM='' PURGE=0 TEMP_DIR='' RELOADED=0
-KEY_PASS_FILE='' NON_INTERACTIVE=0
-ARGS=() HOSTS=() R_HOST=() R_PATH=() R_PORT=() R_STRIP=() R_HTTP=() R_API=() SAVED=()
+KEY_PASS_FILE='' NON_INTERACTIVE=0 DISCARD=0
+ARGS=() HOSTS=() R_HOST=() R_PATH=() R_PORT=() R_STRIP=() R_HTTP=() R_API=() R_RP=() R_SNIPPET=() SAVED=()
+declare -A TIMEOUT=()
 # In STATE_DIR: routes.conf (the table), key.pem (the private key nginx uses),
 # key.new.pem (a new key waiting for its certificate), request.csr, fullchain.pem,
 # and letsencrypt/ (see LE_DIR).
@@ -74,7 +77,7 @@ Usage: sudo bash https.sh csr [--new-key | --key FILE] [--subject /C=MY/O=NAME]
                           [--server URL] [--acme-dns URL]
                           [--dns-resolvers HOST[:PORT],...] [--extra-root FILE]
                           [--acme-ca FILE]
-       sudo bash https.sh apply
+       sudo bash https.sh apply [--discard-changes]
        sudo bash https.sh status
        sudo bash https.sh diagnose [--front ADDRESS[:PORT]] [--access-log FILE]
                           [--error-log FILE]
@@ -85,7 +88,19 @@ and --dir DIR (default /etc/perodua-https).
 The routes table has one line per host name and path: HOST PATH PORT [OPTION],
 with OPTION strip, http, api or a comma-separated list of them, like
 strip,http,api. The first run creates it from https-routes.conf.example and
-stops, so that it can be filled in.
+stops, so that it can be filled in. Two more options:
+  rp            the RP service (rp-service.sh), without strip and api: the path
+                stays unchanged and a request body has at most $RP_BODY. nginx then
+                also writes no access log, and only critical errors, for the
+                sign-out address PATH$SIGN_OUT of each App
+                route (without strip, api and rp) of the table: its query holds
+                the token of the user.
+  snippet=NAME  puts include .../snippets/NAME.conf before the route. apply
+                installs the file from nginx-snippets/NAME.conf of the scripts
+                folder. perodua-dev-close sends the /dev web pages to /uat.
+A line HOST timeout SECONDS, or * timeout SECONDS for each host name without a
+line of its own, sets the time that nginx waits for a service between two reads
+or two writes. Without such a line it is $DEFAULT_TIMEOUT seconds.
 
 csr           Makes the private key (RSA 2048, kept in --dir, never sent) and a
               certificate request for every host name of the table: the first
@@ -154,6 +169,11 @@ apply         Writes the nginx configuration: port 80 redirects to HTTPS, and on
               and no other nginx file may be the default server of port 443.
               The change is kept only if nginx -t accepts it and nginx then runs
               it. Every PORT must be known and the certificate installed.
+              When somebody added, changed or removed lines of the nginx file or
+              of an installed snippet by hand, and the new file is different,
+              apply prints the lines and stops. Put the change into the table and
+              run apply. Then change the table for other work and run apply
+              again. --discard-changes drops the change.
               Also updates the Let's Encrypt timer's copy of this script, if
               there is one, so that it reads the same table.
 status        The certificate, Let's Encrypt, nginx and every route.
@@ -247,9 +267,10 @@ lock() {   # one for every command, outside --dir, so --purge cannot race with i
 
 # ---------------------------------------------------------------- routes
 load_routes() {   # HOST PATH PORT [OPTION] per line; '#' starts a comment
-    local line host path port option extra n=0 i token seen tokens=()
+    local line host path port option extra n=0 i token seen snippet tokens=()
     local fqdn='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' prefix='^/([A-Za-z0-9._~-]+/)*$' number='^[1-9][0-9]{0,4}$'
-    local options='^(strip|http|api)(,(strip|http|api))*$'
+    local word='(strip|http|api|rp|snippet=[a-z0-9]([a-z0-9-]*[a-z0-9])?)'
+    local options="^$word(,$word)*\$"
     ROUTES_FILE=${ROUTES:-$STATE_DIR/routes.conf}
     if [[ ! -f $ROUTES_FILE ]]; then
         [[ -z $ROUTES ]] || die "No routes file $ROUTES_FILE"
@@ -266,17 +287,29 @@ load_routes() {   # HOST PATH PORT [OPTION] per line; '#' starts a comment
         read -r host path port option extra <<< "$line" || true
         [[ -n $host ]] || continue
         host=${host,,}
+        if [[ $path == timeout ]]; then
+            [[ $host != '*' ]] || host=all
+            [[ $host == all || $host =~ $fqdn ]] || die "$ROUTES_FILE:$n: $host is not a full host name"
+            [[ $port =~ $number && -z $option ]] \
+                || die "$ROUTES_FILE:$n: a timeout line is HOST timeout SECONDS, like * timeout 2520"
+            [[ -z ${TIMEOUT[$host]:-} ]] || die "$ROUTES_FILE:$n: the timeout of $host is listed twice"
+            TIMEOUT[$host]=$port
+            continue
+        fi
         [[ $host =~ $fqdn ]] || die "$ROUTES_FILE:$n: $host is not a full host name"
         [[ $path =~ $prefix ]] || die "$ROUTES_FILE:$n: PATH must start and end with /, like /dev/"
         [[ $port == - ]] || { [[ $port =~ $number ]] && ((10#$port <= 65535)); } \
             || die "$ROUTES_FILE:$n: PORT must be 1-65535, or - while it is not known"
         IFS=, read -ra tokens <<< "$option"
-        seen=' '
+        seen=' ' snippet=''
         for token in "${tokens[@]}"; do
-            [[ $option =~ $options && $seen != *" $token "* ]] \
-                || die "$ROUTES_FILE:$n: OPTION must be strip, http, api or a comma-separated list of them, like strip,http,api"
-            seen+="$token "
+            [[ $option =~ $options && $seen != *" ${token%%=*} "* ]] \
+                || die "$ROUTES_FILE:$n: OPTION must be strip, http, api or a comma-separated list of them, like strip,http,api; rp and snippet=NAME can be in the list too"
+            seen+="${token%%=*} "
+            [[ $token != snippet=* ]] || snippet=${token#*=}
         done
+        [[ $seen != *' rp '* || $seen != *' strip '* && $seen != *' api '* ]] \
+            || die "$ROUTES_FILE:$n: rp does not go with strip or api"
         [[ -z $extra ]] || die "$ROUTES_FILE:$n: too many columns"
         for ((i = 0; i < ${#R_HOST[@]}; i++)); do
             [[ ${R_HOST[i]} != "$host" || ${R_PATH[i]} != "$path" ]] || die "$ROUTES_FILE:$n: $host $path is listed twice"
@@ -285,9 +318,14 @@ load_routes() {   # HOST PATH PORT [OPTION] per line; '#' starts a comment
         if [[ ,$option, == *,strip,* ]]; then R_STRIP+=(strip); else R_STRIP+=(''); fi
         if [[ ,$option, == *,http,* ]]; then R_HTTP+=(http); else R_HTTP+=(''); fi
         if [[ ,$option, == *,api,* ]]; then R_API+=(api); else R_API+=(''); fi
+        if [[ ,$option, == *,rp,* ]]; then R_RP+=(rp); else R_RP+=(''); fi
+        R_SNIPPET+=("$snippet")
         [[ " ${HOSTS[*]} " == *" $host "* ]] || HOSTS+=("$host")
     done < "$ROUTES_FILE"
     ((${#HOSTS[@]})) || die "$ROUTES_FILE lists no host name"
+    for host in "${!TIMEOUT[@]}"; do
+        [[ $host == all || " ${HOSTS[*]} " == *" $host "* ]] || die "$ROUTES_FILE: $host has a timeout and no route"
+    done
 }
 
 # ---------------------------------------------------------------- keys and certificates
@@ -573,6 +611,49 @@ api_served() {
     return 1
 }
 
+rp_served() {
+    local i
+    for ((i = 0; i < ${#R_HOST[@]}; i++)); do
+        [[ ${R_PORT[i]} == - || ${R_RP[i]} != rp ]] || return 0
+    done
+    return 1
+}
+
+snippets() {
+    local i
+    for ((i = 0; i < ${#R_HOST[@]}; i++)); do
+        [[ ${R_PORT[i]} == - || -z ${R_SNIPPET[i]} ]] || printf '%s\n' "${R_SNIPPET[i]}"
+    done | sort -u
+}
+snippet_file() { printf '%s/snippets/%s.conf' "$(dirname -- "${NGINX_CONF%/*}")" "$1"; }
+
+hand_changed() {
+    local generation
+    generation=$(conf_generation)
+    [[ -n $generation ]] || return 1
+    [[ $(sed "s/\"generation $generation\"/\"generation @GENERATION@\"/" "$NGINX_CONF" | sha256sum | cut -c1-16) != "$generation" ]]
+}
+lines_only_in() {
+    { diff -d -- "$1" "$2" || true; } | sed -n 's/^< //p' \
+        | { grep -Ev '^[[:space:]]*(#|$)|^[[:space:]]*return 200 "generation [0-9a-f]*";$' || true; }
+}
+check_changes() {
+    local name source target present='' new=''
+    if [[ -f $NGINX_CONF ]] && hand_changed; then
+        present=$(lines_only_in "$NGINX_CONF" "$1") new=$(lines_only_in "$1" "$NGINX_CONF")
+    fi
+    if [[ -n $present$new ]]; then
+        [[ -z $present ]] || present=$'\n'"Only in the present file:"$'\n'"$present"
+        [[ -z $new ]] || new=$'\n'"Only in the new file (new in the table, or removed by hand from the present file):"$'\n'"$new"
+        die "$NGINX_CONF was changed by hand, and the new file is different. Put the change into $ROUTES_FILE (https.sh --help: a timeout line, the option snippet) and run apply. Add other changes of the table after that, and run apply again. Or drop the change with apply --discard-changes. Nothing was changed.$present$new"
+    fi
+    while IFS= read -r name; do
+        source=$SNIPPET_SOURCE/$name.conf target=$(snippet_file "$name")
+        [[ ! -f $target ]] || cmp -s -- "$source" "$target" \
+            || die "$target is not the file $source of this scripts folder. Put the change into the scripts folder, or run apply --discard-changes. Nothing was changed."
+    done < <(snippets)
+}
+
 api_closed() {
     local i
     for ((i = 0; i < ${#R_HOST[@]}; i++)); do
@@ -583,15 +664,15 @@ api_closed() {
 }
 
 proxy_settings() {   # $1 host name: how its server blocks forward to the services
-    local name=$1
+    local name=$1 seconds=${TIMEOUT[$1]:-${TIMEOUT[all]:-$DEFAULT_TIMEOUT}}
     cat <<NGINX
     # Redirects keep the host name and scheme the browser used. Uploads up to
     # 128 MB and requests up to 12 minutes, as in the App's web container.
     absolute_redirect off;
     client_max_body_size 128m;
     proxy_connect_timeout 720s;
-    proxy_send_timeout 720s;
-    proxy_read_timeout 720s;
+    proxy_send_timeout ${seconds}s;
+    proxy_read_timeout ${seconds}s;
     # The services see this host name and the caller's own address, whatever the
     # caller put in these headers.
     proxy_http_version 1.1;
@@ -615,7 +696,8 @@ NGINX
 # out when a route is /. $host below is nginx's.
 # shellcheck disable=SC2016
 locations() {
-    local i limit root=0
+    local i limit before root=0 sign_out=0
+    if rp_served; then sign_out=1; fi
     for ((i = 0; i < ${#R_HOST[@]}; i++)); do
         [[ ${R_HOST[i]} == "$1" && ${R_PORT[i]} != - ]] || continue   # port -: in the certificate, not served yet
         [[ ${R_PATH[i]} != / ]] || root=1
@@ -627,7 +709,9 @@ locations() {
             printf '\n    location %s {\n        return 301 https://$host$request_uri;\n    }\n' "${R_PATH[i]}"
             continue
         fi
-        limit=''
+        limit='' before=''
+        [[ -z ${R_SNIPPET[i]} ]] || before="    include $(snippet_file "${R_SNIPPET[i]}");"$'\n'
+        [[ ${R_RP[i]} != rp ]] || limit="        client_max_body_size $RP_BODY;"$'\n'
         if [[ ${R_API[i]} == api ]]; then
             printf '\n    location = %s%s {\n        return 404;\n    }\n' \
                 "${R_PATH[i]}" docs "${R_PATH[i]}" redoc "${R_PATH[i]}" openapi.json
@@ -635,8 +719,12 @@ locations() {
         fi
         # With a URI part (the trailing /) nginx replaces the matched path: strip.
         # nginx itself redirects the path without its last / (301, query kept).
-        printf '\n    location %s {\n%s        proxy_pass http://127.0.0.1:%s%s;\n    }\n' \
-            "${R_PATH[i]}" "$limit" "${R_PORT[i]}" "$([[ ${R_STRIP[i]} == strip ]] && printf /)"
+        printf '\n%s    location %s {\n%s        proxy_pass http://127.0.0.1:%s%s;\n    }\n' \
+            "$before" "${R_PATH[i]}" "$limit" "${R_PORT[i]}" "$([[ ${R_STRIP[i]} == strip ]] && printf /)"
+        if ((sign_out)) && [[ -z ${R_STRIP[i]}${R_API[i]}${R_RP[i]} ]]; then
+            printf '\n    location = %s%s {\n        access_log off;\n        error_log %s crit;\n        proxy_pass http://127.0.0.1:%s;\n    }\n' \
+                "${R_PATH[i]}" "$SIGN_OUT" "$ERROR_LOG" "${R_PORT[i]}"
+        fi
     done
     ((root)) || printf '\n    # %s\n    location / {\n        %s;\n    }\n' "$3" "$4"
 }
@@ -1593,7 +1681,7 @@ cmd_letsencrypt() {
 }
 
 cmd_apply() {
-    local i unknown='' port80='' missing takers conflicts
+    local i unknown='' port80='' missing takers conflicts name
     lock
     load_routes
     [[ ! -e $NGINX_CONF ]] || applied || die "$NGINX_CONF was not written by apply for $STATE_DIR: it is left alone"
@@ -1619,8 +1707,17 @@ cmd_apply() {
     [[ -z $conflicts ]] \
         || die "Another nginx configuration is already the default server for port 443; remove default_server there first:"$'\n'"$conflicts"
     render > "$TEMP_DIR/perodua-https.conf"
+    while IFS= read -r name; do
+        [[ -f $SNIPPET_SOURCE/$name.conf ]] || die "$ROUTES_FILE names the snippet $name, and this scripts folder has no nginx-snippets/$name.conf"
+    done < <(snippets)
+    ((DISCARD)) || check_changes "$TEMP_DIR/perodua-https.conf"
     mkdir -p -- "${NGINX_CONF%/*}"
     save "$NGINX_CONF"
+    while IFS= read -r name; do
+        install -d -m 0755 -- "$(dirname -- "$(snippet_file "$name")")"
+        save "$(snippet_file "$name")"
+        install -m 0644 -- "$SNIPPET_SOURCE/$name.conf" "$(snippet_file "$name")"
+    done < <(snippets)
     install -m 0644 -- "$TEMP_DIR/perodua-https.conf" "$NGINX_CONF.tmp"
     mv -f -- "$NGINX_CONF.tmp" "$NGINX_CONF"
     activate
@@ -1629,11 +1726,13 @@ cmd_apply() {
     for ((i = 0; i < ${#R_HOST[@]}; i++)); do
         [[ ${R_PORT[i]} != - ]] || continue
         [[ ${R_HTTP[i]} != http ]] || port80=1
-        printf '  https://%s%s -> 127.0.0.1:%s%s%s%s\n' "${R_HOST[i]}" "${R_PATH[i]}" "${R_PORT[i]}" \
+        printf '  https://%s%s -> 127.0.0.1:%s%s%s%s%s%s\n' "${R_HOST[i]}" "${R_PATH[i]}" "${R_PORT[i]}" \
             "$([[ ${R_STRIP[i]} == strip ]] && printf ' (path removed)')" \
             "$([[ ${R_HTTP[i]} == http ]] && printf ' (also on port 80 over HTTP, for a TLS front)')" \
             "$([[ ${R_API[i]} == api ]] && printf ' (API: documentation closed, at most %s requests a second per caller address, bursts of %s)' \
-                "${API_RATE%r/s}" "$API_BURST")"
+                "${API_RATE%r/s}" "$API_BURST")" \
+            "$([[ ${R_RP[i]} == rp ]] && printf ' (RP: request bodies up to %s)' "$RP_BODY")" \
+            "$([[ -n ${R_SNIPPET[i]} ]] && printf ' (after the snippet %s)' "${R_SNIPPET[i]}")"
     done
     [[ -z $unknown ]] || printf 'In the certificate, not served yet (port -, they answer 404 until the port is set in %s):\n  %s\n' \
         "$ROUTES_FILE" "${unknown% }"
@@ -2221,7 +2320,7 @@ cmd_diagnose() {
 }
 
 cmd_uninstall() {
-    local f host generation owner timer=''
+    local f host generation owner timer='' used=()
     lock
     [[ ! -e $NGINX_CONF ]] || applied || die "$NGINX_CONF was not written by apply for $STATE_DIR: it is left alone. Nothing was changed."
     owner=$(renewal_dir)
@@ -2236,6 +2335,9 @@ cmd_uninstall() {
     if [[ -f $NGINX_CONF ]]; then
         host=$(sed -n '/^    server_name /{s/^    server_name \([^ ;]*\).*/\1/p;q}' "$NGINX_CONF")
         generation=$(conf_generation)
+        while IFS= read -r f; do
+            if cmp -s -- "$SNIPPET_SOURCE/${f##*/}" "$f"; then used+=("$f"); fi
+        done < <(sed -n "s|^    include \\($(dirname -- "$(snippet_file x)")/[a-z0-9-]*\\.conf\\);\$|\\1|p" "$NGINX_CONF" | sort -u)
         save "$NGINX_CONF"
         rm -f -- "$NGINX_CONF"
         if command -v nginx > /dev/null; then
@@ -2251,6 +2353,7 @@ cmd_uninstall() {
             fi
         fi
         keep
+        for f in "${used[@]}"; do rm -f -- "$f"; done
     fi
     remove_renewal
     if ((PURGE)); then   # only this script's files: never the whole of --dir
@@ -2298,6 +2401,7 @@ while (($#)); do
         --accept-tos) ACCEPT_TOS=1; shift ;;
         --manual) MANUAL=1; shift ;;
         --no-dns-check) NO_DNS_CHECK=1; shift ;;
+        --discard-changes) DISCARD=1; shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) die "Unknown option: $1 (see: bash https.sh --help)" ;;
         *) ARGS+=("$1"); shift ;;
@@ -2311,6 +2415,7 @@ done
     || die '--renew, --manual, --no-dns-check, --accept-tos, --email, --server, --acme-dns, --dns-resolvers, --extra-root and --acme-ca belong to letsencrypt'
 ((RENEW == 0 || MANUAL == 0)) || die '--manual has no --renew: to renew, run letsencrypt --manual again, and it prints new records'
 ((NO_DNS_CHECK == 0 || MANUAL == 1)) || die '--no-dns-check belongs to --manual'
+((DISCARD == 0)) || [[ $COMMAND == apply ]] || die '--discard-changes belongs to apply'
 ((DIAG_GIVEN == 0)) || [[ $COMMAND == diagnose ]] || die '--front, --access-log and --error-log belong to diagnose'
 [[ $COMMAND == install-cert ]] || ((${#ARGS[@]} == 0)) || die "Unexpected argument: ${ARGS[0]}"
 ((${#ARGS[@]} <= 2)) || die 'install-cert takes a certificate file and, optionally, a chain file'

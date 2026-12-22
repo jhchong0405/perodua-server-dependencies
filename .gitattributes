@@ -5,3 +5,6 @@
 *.env.example text eol=lf
 Dockerfile text eol=lf
 *.example.conf text eol=lf
+scripts/rp-service/* text eol=lf
+scripts/nginx-snippets/* text eol=lf
+tests/fixtures/grey-* text eol=lf

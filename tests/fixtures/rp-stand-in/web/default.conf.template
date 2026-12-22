@@ -1,0 +1,18 @@
+upstream odoo_http {
+    server ${ODOO_UPSTREAM};
+}
+server {
+    listen 80;
+    proxy_set_header Host $http_host;
+    location = ${PUBLIC_ROOT}/ {
+        return 302 ${PUBLIC_ROOT}/app/;
+    }
+    location ${PUBLIC_ROOT}/app/ {
+        default_type text/plain;
+        return 200 "stand-in of the RP pages\n";
+    }
+    include /etc/nginx/conf.d/perodua-public.d/*.conf;
+    location / {
+        return 404;
+    }
+}

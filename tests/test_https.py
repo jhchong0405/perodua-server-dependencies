@@ -1220,6 +1220,193 @@ def days_left(path):
     return (end - datetime.datetime.now(datetime.timezone.utc)).days
 
 
+GREY_DATE = "1222"
+GREY_LIVE = Path(__file__).resolve().parent / "fixtures" / f"grey-https-{GREY_DATE}.conf"
+GREY_TABLE = GREY_LIVE.with_name(f"grey-routes-{GREY_DATE}.conf")
+GREY_BYTES = 19538
+GREY_GENERATION = "74c8689a3014c7c0"
+RP_LINE = "stgiss.perodua.com.my /rp/ 18762 http,rp\n"
+SNIPPET = "perodua-dev-close"
+
+
+def sign_out(path, port):
+    return (f"\n    location = {path}uiux/api/oidc/end_session {{\n        access_log off;\n"
+            f"        error_log /var/log/nginx/error.log crit;\n        proxy_pass http://127.0.0.1:{port};\n    }}\n")
+
+
+@needs_root
+class GreyTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.table = GREY_TABLE.read_text()
+        self.routes.write_text(self.table)
+        self.snippet = self.conf.parent.parent / "snippets" / f"{SNIPPET}.conf"
+        self.installed()
+
+    def live(self):
+        text, cert = GREY_LIVE.read_text(), "    ssl_certificate /etc/perodua-https/fullchain.pem;\n"
+        self.assertEqual(text.count(cert), 7)
+        full = text.replace(cert, cert + "    ssl_certificate_key /etc/perodua-https/key.pem;\n")
+        self.assertEqual(len(full), GREY_BYTES)
+        return full
+
+    def as_on_grey(self, text):
+        return (text.replace(str(self.dir), "/etc/perodua-https").replace(str(self.conf.parent.parent), "/etc/nginx"))
+
+    def as_here(self, text):
+        return (text.replace("/etc/perodua-https/", f"{self.dir}/").replace("/etc/nginx/snippets", str(self.snippet.parent)))
+
+    def lines(self, text):
+        return re.sub(r"generation [0-9a-f]{16}", "generation", text).splitlines()
+
+    def old_table(self):
+        return self.table.replace("* timeout 2520\n", "").replace(f",snippet={SNIPPET}", "")
+
+    def test_the_table_of_grey_gives_the_live_file_line_by_line(self):
+        self.ok("apply")
+        made = self.as_on_grey(self.conf.read_text())
+        self.assertEqual(self.lines(made), self.lines(self.live()))
+        self.assertEqual(len(made), GREY_BYTES)
+        self.assertEqual(self.snippet.read_text(), (SCRIPT.parent / "nginx-snippets" / f"{SNIPPET}.conf").read_text())
+
+    def test_the_earlier_table_gives_the_file_of_the_last_apply_on_grey(self):
+        self.routes.write_text(self.old_table())
+        self.ok("apply")
+        text = re.sub(r"generation [0-9a-f]{16}", "generation @GENERATION@", self.as_on_grey(self.conf.read_text()))
+        self.assertEqual(hashlib.sha256(text.encode()).hexdigest()[:16], GREY_GENERATION)
+
+    def test_the_rp_line_adds_only_its_block_and_the_sign_out_rule(self):
+        self.routes.write_text(self.table + RP_LINE)
+        result = self.ok("apply")
+        text = self.as_on_grey(self.conf.read_text())
+        block = ("\n    location /rp/ {\n        client_max_body_size 64k;\n"
+                 "        proxy_pass http://127.0.0.1:18762;\n    }\n")
+        self.assertEqual(text.count(block), 2)
+        text = text.replace(block, "")
+        for path, port in (("/dev/", 8110), ("/uat/", 8111)):
+            self.assertEqual(text.count(sign_out(path, port)), 8)
+            text = text.replace(sign_out(path, port), "")
+        self.assertEqual(self.lines(text), self.lines(self.live()))
+        self.assertIn("https://stgiss.perodua.com.my/rp/ -> 127.0.0.1:18762 (also on port 80 over HTTP, for a TLS front)"
+                      " (RP: request bodies up to 64k)\n", result.stdout)
+        self.assertNotIn("changed since", self.ok("status").stdout)
+
+    def test_an_rp_route_without_a_port_adds_nothing(self):
+        self.ok("apply")
+        before = self.conf.read_text()
+        self.routes.write_text(self.table + RP_LINE.replace("18762", "-"))
+        self.ok("apply")
+        self.assertEqual(self.conf.read_text(), before)
+
+    def test_apply_keeps_the_hand_made_changes_of_the_live_file(self):
+        self.conf.parent.mkdir(parents=True)
+        self.snippet.parent.mkdir(parents=True)
+        shutil.copy(SCRIPT.parent / "nginx-snippets" / f"{SNIPPET}.conf", self.snippet)
+        live = self.as_here(self.live())
+        self.conf.write_text(live)
+        self.routes.write_text(self.old_table() + RP_LINE)
+        message = self.refused("apply")
+        self.assertIn("was changed by hand", message)
+        self.assertEqual(message.count("    proxy_read_timeout 2520s;\n"), 10)
+        self.assertEqual(message.count("    proxy_send_timeout 2520s;\n"), 10)
+        self.assertEqual(message.count(f"    include {self.snippet};\n"), 8)
+        self.assertEqual(self.conf.read_text(), live)
+        self.assertEqual(self.reloads(), 0)
+        self.routes.write_text(self.table + RP_LINE)
+        message = self.refused("apply")
+        self.assertNotIn("Only in the present file", message)
+        self.assertEqual(message.split("Only in the new file")[1].count("    location /rp/ {\n"), 2)
+        self.assertEqual(self.conf.read_text(), live)
+        self.assertEqual(self.reloads(), 0)
+        self.routes.write_text(self.table)
+        self.ok("apply")
+        self.assertEqual(self.lines(self.conf.read_text()), self.lines(live))
+        self.routes.write_text(self.table + RP_LINE)
+        self.ok("apply")
+        self.assertIn("location /rp/ {", self.conf.read_text())
+        self.conf.write_text(live)
+        self.routes.write_text(self.old_table())
+        self.ok("apply", "--discard-changes")
+        self.assertNotIn("2520s", self.conf.read_text())
+
+    def test_apply_does_not_bring_back_what_a_person_removed(self):
+        self.ok("apply")
+        block = re.search(r"\n    location /api/ \{\n(?:        .*\n)+    \}\n", self.conf.read_text()).group()
+        whole = self.conf.read_text()
+        self.assertEqual(whole.count(block), 2)
+        closed = {"removed": whole.replace(block, ""), "a comment": whole.replace(block, re.sub(r"(?m)^(?=.)", "#", block))}
+        for way, text in closed.items():
+            for table in (self.table, self.table + RP_LINE):
+                with self.subTest(way=way, rp=table != self.table):
+                    self.conf.write_text(text)
+                    self.routes.write_text(table)
+                    message = self.refused("apply")
+                    self.assertNotIn("Only in the present file", message)
+                    self.assertEqual(message.split("Only in the new file")[1].count("    location /api/ {\n"), 2)
+                    self.assertEqual(self.conf.read_text(), text)
+        self.routes.write_text(self.table.replace("stgiss.perodua.com.my /api/ 8000 strip,http,api\n", ""))
+        self.conf.write_text(re.sub(r"\n    location = /api/\w+(\.json)? \{\n        return 404;\n    \}\n", "", closed["removed"])
+                             .replace("\nlimit_req_zone $binary_remote_addr zone=perodua_https_api:10m rate=10r/s;\n", ""))
+        self.ok("apply")
+        self.assertNotIn("/api/ {", self.conf.read_text())
+        self.routes.write_text(self.table)
+        self.conf.write_text(closed["removed"])
+        self.ok("apply", "--discard-changes")
+        self.assertEqual(self.conf.read_text().count(block), 2)
+
+    def test_apply_keeps_a_changed_snippet(self):
+        self.ok("apply")
+        self.snippet.write_text("location = /dev { return 404; }\n")
+        self.assertIn("is not the file", self.refused("apply"))
+        self.assertEqual(self.snippet.read_text(), "location = /dev { return 404; }\n")
+        self.ok("apply", "--discard-changes")
+        self.assertIn("return 302 /uat/app/;", self.snippet.read_text())
+
+    def test_a_snippet_comes_back_when_nginx_refuses_the_change(self):
+        self.set_state(t_status=1)
+        self.assertIn("nginx -t refused the change", self.refused("apply"))
+        self.assertFalse(self.snippet.exists())
+        self.assertFalse(self.conf.exists())
+
+    def test_uninstall_removes_the_snippet_it_installed_and_no_other(self):
+        self.ok("apply")
+        self.ok("uninstall", "--confirm", "yes")
+        self.assertFalse(self.snippet.exists())
+        self.ok("apply")
+        self.snippet.write_text("location = /dev { return 404; }\n")
+        self.ok("uninstall", "--confirm", "yes")
+        self.assertTrue(self.snippet.exists())
+
+    def test_the_new_options_and_the_timeout_line_are_checked(self):
+        host = "stgiss.perodua.com.my"
+        cases = [(f"{host} /rp/ 18762 rp,strip", "rp does not go with strip or api"),
+                 (f"{host} /rp/ 18762 api,rp", "rp does not go with strip or api"),
+                 (f"{host} /dev/ 8110 snippet=", "OPTION must be"),
+                 (f"{host} /dev/ 8110 snippet=../x", "OPTION must be"),
+                 (f"{host} /dev/ 8110 snippet=a,snippet=b", "OPTION must be"),
+                 (f"{host} /dev/ 8110\n* timeout", "a timeout line is HOST timeout SECONDS"),
+                 (f"{host} /dev/ 8110\n* timeout 0", "a timeout line is HOST timeout SECONDS"),
+                 (f"{host} /dev/ 8110\n* timeout 2520 http", "a timeout line is HOST timeout SECONDS"),
+                 (f"{host} /dev/ 8110\n* timeout 2520\n* timeout 720", "is listed twice"),
+                 (f"{host} /dev/ 8110\nother.perodua.com.my timeout 2520", "has a timeout and no route"),
+                 ("* timeout 2520", "lists no host name")]
+        for table, message in cases:
+            with self.subTest(table=table):
+                self.routes.write_text(table + "\n")
+                self.assertIn(message, self.refused("status"))
+        self.routes.write_text(f"{host} /dev/ 8110 snippet=no-such-file\n")
+        self.assertIn("has no nginx-snippets/no-such-file.conf", self.refused("apply"))
+        self.assertIn("--discard-changes belongs to apply", self.refused("status", "--discard-changes"))
+
+    def test_a_timeout_line_of_a_host_name_wins_over_the_line_for_all(self):
+        self.routes.write_text(self.table + "stgisscp.perodua.com.my timeout 900\n")
+        self.ok("apply")
+        blocks = servers(self.conf.read_text())
+        self.assertIn("proxy_read_timeout 900s;", blocks["443", "stgisscp.perodua.com.my"])
+        self.assertIn("proxy_read_timeout 900s;", blocks["80", "stgisscp.perodua.com.my"])
+        self.assertIn("proxy_read_timeout 2520s;", blocks["443", "stgisstms.perodua.com.my"])
+
+
 @needs_root
 class LetsEncryptTest(Base):
     def le(self, *args, **options):
@@ -1571,7 +1758,7 @@ class LetsEncryptTest(Base):
     def test_apply_updates_the_copy_that_the_timer_runs(self):
         self.le_installed()
         copy = self.lib / "https.sh"
-        older = SCRIPT.read_text().replace("(strip|http|api)", "(strip)")  # before http
+        older = SCRIPT.read_text().replace("(strip|http|api|", "(strip|")  # before http
         self.assertNotEqual(older, SCRIPT.read_text())
         copy.write_text(older)
         command = re.search(r"^ExecStart=(.*)$", self.unit("service"), re.M).group(1).split()

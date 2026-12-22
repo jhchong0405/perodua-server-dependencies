@@ -1632,6 +1632,46 @@ table without `http`, and the fake front is stopped and removed. Then it
 uninstalls, and `apply` then refuses another nginx file that is the default
 server for port 443. It refuses to run outside a container.
 
+`GreyTest` in `test_https.py` holds the live nginx file of grey (read on
+2026-12-22, in `fixtures/grey-https-1222.conf` without its lines about the key)
+against the file that `apply` makes from `fixtures/grey-routes-1222.conf`: each
+line is equal. The RP line adds only its block and the sign-out rule. `apply`
+stops when the live file or a snippet has a change by hand that would be lost, also
+when a person removed a block and the new file has it again.
+
+`check-https-rp.sh` runs the same table on a real nginx with echo servers:
+
+```bash
+docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 bash /src/tests/check-https-rp.sh
+```
+
+`/dev/app/` still redirects to `/uat/app/`, `/rp/` answers, `/rp/v1/` gives 404,
+a body of 65 KB on `/rp/` gives 413, and no log holds the token of a sign-out
+request, also when the App does not answer. Two controls show that the checks can
+fail: without the RP route the token is in a log, and without the snippet
+`/dev/app/` opens.
+
+`test_rp_service.py` runs `rp-service.sh` with fakes of Docker, curl, ss and
+systemctl (root on Linux: the test image), and `checks.py` and `launch.py` on any
+host. `test_rp_image.py` runs `rp-image.sh` with a small git repository and a fake
+Docker (the Mac).
+
+`check-rp-service.sh` runs `rp-service.sh` on a real engine. Run it on the Mac,
+from the kit repository:
+
+```bash
+bash tests/check-rp-service.sh
+```
+
+The server is a throwaway `docker:29-dind` engine, with a `postgres:16` container
+outside it as the database of the App and the stand-in images of
+`fixtures/rp-stand-in`. It checks the install, the published port, the way to the
+database host, the memory limits, a good, a failed and a stopped refresh, the
+locks, the limit of the free disk space, the user list, the keys, an update that does not start, a database that does not start,
+`allow` on a stopped service, the secrets in `docker inspect`, logs (of a refresh container too) and files, and
+the uninstall with its images. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and
+`RP_CHECK_WEB`, name real images in place of the stand-ins.
+
 `test_client_check.py` checks `scripts/client-check.ps1`, the check of each host
 name from a Windows PC. Its static checks always run and need no PowerShell: a
 small tokenizer separates code, strings and comments, and the checks find in
@@ -1985,7 +2025,8 @@ Static checks, on any host:
   (1, 0 or empty), and passes the mode on to a kit script that it starts.
   `oracle-view-stream.sh` runs on the Mac and asks nothing: it has neither, but
   the checks of the reads and of the external commands cover it (it runs
-  `stream-image.sh`, which accepts both and never asks).
+  `stream-image.sh`, which accepts both and never asks). The same is true of
+  `rp-image.sh`.
 - No external command can ask: no `curl --user`, no `openssl pkey` without
   `-passin`, no `docker login` without `--password-stdin`, no `apt-get install`
   without `-y` and `--force-confold`, no `sudo` without `-n`, no `ssh` without

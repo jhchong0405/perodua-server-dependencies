@@ -1,0 +1,98 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+services:
+  db:
+    image: ${RP_DB_IMAGE:?}
+    pull_policy: never
+    environment:
+      PGOPTIONS: -c log_min_error_statement=panic
+    cpus: 2
+    pids_limit: 200
+    oom_score_adj: 1000
+    logging: *logging
+  migrate:
+    pull_policy: never
+    oom_score_adj: 1000
+    logging: *logging
+  api:
+    pull_policy: never
+    environment:
+      RP_WEB_ROOT: ${RP_PREFIX:?}
+      RP_ARCHIVE_ROOT: /archives
+    volumes:
+      - type: bind
+        source: ./archives
+        target: /archives
+        read_only: true
+        bind:
+          create_host_path: false
+    oom_score_adj: 1000
+    logging: *logging
+  web:
+    pull_policy: never
+    environment:
+      PUBLIC_ROOT: ${RP_PREFIX:?}
+    oom_score_adj: 1000
+    logging: *logging
+  refresh:
+    image: ${RP_REFRESH_IMAGE:?}
+    pull_policy: never
+    profiles: [refresh]
+    init: true
+    entrypoint: ["python", "/run/rp/launch.py"]
+    environment:
+      RP_ADMIN_DSN: host=db dbname=rp user=rp_owner passfile=/run/rp/owner/pgpass
+      RP_DSN: host=db dbname=rp user=rp_app passfile=/run/rp/app/pgpass
+      RP_ARCHIVE_ROOT: /archives
+      SQLITE_TMPDIR: /archives
+      RP_HUB_ISSUER: ${RP_HUB_ISSUER:?}
+      RP_HUB_SUBJECTS: ${RP_HUB_SUBJECTS:?}
+      SOURCE_HOST: ${RP_SOURCE_HOST:?}
+      SOURCE_PORT: ${RP_SOURCE_PORT:?}
+      SOURCE_USER: ${RP_SOURCE_USER:?}
+      SOURCE_DATABASE: ${RP_SOURCE_DATABASE:?}
+      SOURCE_PASSWORD_FILE: /run/source/db_password
+    volumes:
+      - owner:/run/rp/owner:ro
+      - app:/run/rp/app:ro
+      - type: bind
+        source: ./launch.py
+        target: /run/rp/launch.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RP_SOURCE_PASSWORD_FILE:?}
+        target: /run/source/db_password
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./archives
+        target: /archives
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./reports
+        target: /reports
+        bind:
+          create_host_path: false
+    networks: [data, source]
+    mem_limit: ${RP_REFRESH_MEMORY:?}
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+networks:
+  edge:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  source:

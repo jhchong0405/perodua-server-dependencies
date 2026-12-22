@@ -58,7 +58,7 @@ import test_uninstall_app as uninstall_tests
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 # Runs on the Mac, never on a server, and asks nothing: no option replaces an answer.
-MAC_ONLY = {"oracle-view-stream.sh"}
+MAC_ONLY = {"oracle-view-stream.sh", "rp-image.sh"}
 ALL = sorted(SCRIPTS.glob("*.sh"))
 KIT = [path for path in ALL if path.name not in MAC_ONLY]
 LINUX = Path("/proc/self/fd").is_dir()
@@ -450,7 +450,8 @@ class CheckedBeforeAnyChange(NoWait, unittest.TestCase):
                              ("uninstall.sh", ["--role", "app"]), ("deploy-app.sh", ["--dir", self.tmp / "app"]),
                              ("iss-api.sh", ["status"]), ("rp-adapter.sh", ["status"]), ("https.sh", ["status"]),
                              ("install-dependencies.sh", ["--role", "app"]),
-                             ("oracle-view.sh", ["status", "--dir", self.tmp / "ov"])):
+                             ("oracle-view.sh", ["status", "--dir", self.tmp / "ov"]),
+                             ("rp-service.sh", ["status", "--dir", self.tmp / "rp"])):
             for value in ("yes", "true", "2"):
                 with self.subTest(script=script, value=value):
                     code, output = self.run_on_terminal(script, *args, value=value)

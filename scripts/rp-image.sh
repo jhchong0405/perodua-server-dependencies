@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set +x
+set -euo pipefail
+export LC_ALL=C
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+KIT_DIR=$SCRIPT_DIR/rp-service
+REPO=$HOME/Desktop/perodua
+REPOSITORY=perodua-deploy.novutal.com/rp-service
+DATABASE=postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+PLATFORM=linux/amd64
+APP_FILES="beside.yml beside.conf.template bootstrap.sql"
+COMMAND='' COMMIT='' SHA='' DRY_RUN=0 WORK=''
+
+usage() {
+    cat <<HELP
+Usage, on the Mac:
+       bash rp-image.sh build COMMIT [--repo DIR] [--dry-run]
+       bash rp-image.sh files COMMIT [--repo DIR] [--dry-run]
+
+build      Builds the images of the RP service for $PLATFORM from a commit of the
+           application that is on origin/master: the stages application and refresh
+           of rp/Dockerfile, and the database image (PostgreSQL 16 by digest). It
+           pushes them to $REPOSITORY with the
+           saved Docker login of this Mac, reads the digests back and prints the
+           lines for rp-service/release.env. It stops when the files of the
+           application in rp-service/ are not those of the commit.
+files      Copies rp/beside.yml, rp/beside.conf.template and rp/bootstrap.sql of
+           the commit into rp-service/, writes their hashes to files.sha256 and
+           the commit without images to release.env. Commit the result, then run
+           build.
+--repo     The clone of the application (default ~/Desktop/perodua). Only git
+           objects are read from it, never its working files.
+--dry-run  Makes all checks and prints what the command would do. It builds,
+           pushes and writes nothing.
+This script asks no question. Exit codes: 0 done; 1 error; 2 usage.
+HELP
+}
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+usage_error() { printf 'ERROR: %s (see: bash rp-image.sh --help)\n' "$*" >&2; exit 2; }
+cleanup() { [ -z "$WORK" ] || rm -rf -- "${WORK:?}"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+app() { git -C "$REPO" "$@"; }
+hash_of() { shasum -a 256 | cut -c1-64; }
+
+take_lock() {
+    exec 8>> "${TMPDIR:-/tmp}/rp-image.lock"
+    python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2> /dev/null \
+        || die 'Another run of rp-image.sh works on this Mac. Nothing was changed'
+}
+
+check_commit() {
+    app fetch --quiet origin master < /dev/null || die "Cannot read origin/master of $REPO"
+    SHA=$(app rev-parse --verify --quiet "$COMMIT^{commit}") || die "$COMMIT is not a commit of $REPO"
+    app merge-base --is-ancestor "$SHA" origin/master || die "The commit $SHA is not on origin/master"
+    local file stage
+    for file in $APP_FILES Dockerfile Dockerfile.dockerignore; do
+        app cat-file -e "$SHA:rp/$file" 2> /dev/null || die "The commit $SHA has no rp/$file"
+    done
+    for stage in application refresh; do
+        app show "$SHA:rp/Dockerfile" | grep -E "^FROM .* AS $stage\$" > /dev/null || die "rp/Dockerfile of $SHA has no stage $stage"
+    done
+}
+
+different_files() {
+    local file
+    for file in $APP_FILES; do
+        [ "$(app show "$SHA:rp/$file" | hash_of)" = "$(hash_of < "$KIT_DIR/$file")" ] || printf '%s ' "$file"
+    done
+}
+
+cmd_files() {
+    local file changed
+    changed=$(different_files)
+    changed=${changed% }
+    if [ "$DRY_RUN" = 1 ]; then
+        printf 'DRY-RUN: files would write the commit %s to %s and change these files: %s\n' "$SHA" "$KIT_DIR/release.env" "${changed:-none}"
+        return 0
+    fi
+    for file in $APP_FILES; do app show "$SHA:rp/$file" > "$WORK/$file"; done
+    (cd -- "$WORK" && for file in $APP_FILES; do printf '%s  %s\n' "$(hash_of < "$file")" "$file"; done > files.sha256)
+    printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=\nRP_REFRESH_IMAGE=\nRP_DB_IMAGE=\n' "$SHA" > "$WORK/release.env"
+    for file in $APP_FILES files.sha256 release.env; do cp -- "$WORK/$file" "$KIT_DIR/$file"; done
+    printf 'The files of %s are in %s. Changed: %s\n' "$SHA" "$KIT_DIR" "${changed:-none}"
+}
+
+build() {
+    local tag=$1 log=$WORK/build.log
+    shift
+    printf 'Building %s\n' "$tag" >&2
+    docker buildx build --platform "$PLATFORM" --provenance=false --sbom=false --output type=docker,oci-mediatypes=true \
+        --label "org.opencontainers.image.revision=$SHA" --tag "$tag" --progress=plain "$@" > "$log" 2>&1 < /dev/null \
+        || { tail -n 25 "$log" >&2; die "The build of $tag failed"; }
+}
+check_module() {
+    docker run --rm --pull never --network none --platform "$PLATFORM" --entrypoint python "$1" -m "$2" --help > /dev/null 2> "$WORK/run.log" < /dev/null \
+        || { tail -n 5 "$WORK/run.log" >&2; die "The image $1 does not start $2"; }
+}
+push() {
+    local tag=$1 log=$WORK/push.log pushed read_back
+    printf 'Pushing %s\n' "$tag" >&2
+    docker push "$tag" > "$log" 2>&1 < /dev/null \
+        || { tail -n 5 "$log" >&2; die "The push of $tag failed. When the registry refuses the login, the owner runs docker login ${REPOSITORY%%/*} on this Mac"; }
+    pushed=$(sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' "$log" | tail -n 1)
+    read_back=sha256:$(docker buildx imagetools inspect --raw "$tag" < /dev/null | hash_of)
+    [ -n "$pushed" ] && [ "$pushed" = "$read_back" ] || die "The registry gives $read_back for $tag, and the push gave ${pushed:-no digest}"
+    printf '%s@%s' "$tag" "$pushed"
+}
+
+cmd_build() {
+    local changed tag=$REPOSITORY:${SHA:0:12} service refresh database
+    changed=$(different_files)
+    changed=${changed% }
+    [ -z "$changed" ] || die "These files in $KIT_DIR are not those of $SHA: $changed. Run: bash rp-image.sh files $SHA"
+    if [ "$DRY_RUN" = 1 ]; then
+        printf 'DRY-RUN: build would build for %s from %s and push:\n' "$PLATFORM" "$SHA"
+        printf '  %s\n' "$tag (rp/Dockerfile, stage application)" "$tag-refresh (rp/Dockerfile, stage refresh)" "$tag-db ($DATABASE)"
+        printf 'Nothing was built or pushed.\n'
+        return 0
+    fi
+    docker info > /dev/null 2>&1 < /dev/null || die 'Docker does not answer on this Mac'
+    mkdir "$WORK/source" "$WORK/database"
+    app archive --format=tar "$SHA" | tar -x -C "$WORK/source"
+    printf 'FROM %s\n' "$DATABASE" > "$WORK/database/Dockerfile"
+    build "$tag" --file "$WORK/source/rp/Dockerfile" --target application "$WORK/source"
+    build "$tag-refresh" --file "$WORK/source/rp/Dockerfile" --target refresh "$WORK/source"
+    build "$tag-db" "$WORK/database"
+    check_module "$tag" rp.beside
+    check_module "$tag-refresh" rp.refresh
+    service=$(push "$tag")
+    refresh=$(push "$tag-refresh")
+    database=$(push "$tag-db")
+    printf 'Put these lines into %s:\n' "$KIT_DIR/release.env" >&2
+    printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=%s\nRP_REFRESH_IMAGE=%s\nRP_DB_IMAGE=%s\n' "$SHA" "$service" "$refresh" "$database"
+}
+
+COMMAND=${1:-}
+[ -n "$COMMAND" ] || { usage >&2; exit 2; }
+shift
+case $COMMAND in
+    -h|--help|help) usage; exit 0 ;;
+    build|files) ;;
+    *) usage_error "Unknown command: $COMMAND" ;;
+esac
+while [ $# -gt 0 ]; do
+    case $1 in
+        --repo) [ $# -ge 2 ] || usage_error 'Missing value for --repo'; REPO=$2; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -*) usage_error "Unknown option: $1" ;;
+        *) [ -z "$COMMIT" ] || usage_error "Unknown argument: $1"; COMMIT=$1; shift ;;
+    esac
+done
+[ -n "$COMMIT" ] || usage_error "$COMMAND needs a commit"
+app rev-parse --git-dir > /dev/null 2>&1 || die "$REPO is not a git clone"
+take_lock
+WORK=$(mktemp -d)
+check_commit
+case $COMMAND in
+    build) cmd_build ;;
+    files) cmd_files ;;
+esac
