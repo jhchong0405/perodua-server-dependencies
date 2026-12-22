@@ -35,6 +35,7 @@ services:
     image: ${RP_REFRESH_IMAGE:?}
     pull_policy: never
     profiles: [refresh]
+    init: true
     entrypoint: ["python", "/run/rp/launch.py"]
     environment:
       RP_ADMIN_DSN: host=db dbname=rp user=rp_owner passfile=/run/rp/owner/pgpass

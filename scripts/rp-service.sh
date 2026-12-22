@@ -22,6 +22,7 @@ WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
 WITHOUT_REPORT=4
+UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
@@ -107,6 +108,7 @@ cleanup() {
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -151,13 +153,20 @@ remove_runs() {
     docker rm --force "${ids[@]}" > /dev/null 2>&1 || true
 }
 run_once() {
-    local code=0
+    local code=1 id
     remove_runs
     ONCE=1
-    compose run --rm --no-deps -T "$@" < /dev/null || code=$?
+    if id=$(compose run --detach --no-deps -T "$@" < /dev/null); then
+        id=${id##*$'\n'}
+        if "${LIMIT[@]}" docker logs --follow "$id"; then code=$(docker wait "$id") || code=1; fi
+    fi
     remove_runs
     ONCE=0
     return "$code"
+}
+drop_unfinished() {
+    compose exec -T db psql --username rp_owner --dbname postgres --no-psqlrc --quiet --set ON_ERROR_STOP=1 <<< "$UNFINISHED" \
+        || warn 'The database did not remove what a stopped refresh left'
 }
 database_runs() { [[ -n $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; }
 
@@ -489,6 +498,7 @@ cmd_refresh() {
         die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
     fi
     ((DRY_RUN)) || record running "$started" ''
+    drop_unfinished
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
     if ((code == WITHOUT_REPORT)); then

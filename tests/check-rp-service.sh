@@ -28,6 +28,7 @@ COMMIT_A=$(printf 'a%.0s' {1..40}) COMMIT_B=$(printf 'b%.0s' {1..40}) COMMIT_C=$
 HOST=stgiss.perodua.com.my
 ROWS="SELECT coalesce(string_agg(id::text,',' ORDER BY id),'') FROM kit_check.part"
 if [[ -n ${RP_CHECK_SERVICE:-} ]]; then ROWS="SELECT oid FROM pg_database WHERE datname='rp'"; fi
+NOT_VALID='SELECT datname FROM pg_database WHERE datconnlimit=-2'
 LAB='' PASSED=0 FAILED=0 OUT='' CODE=0 ALL_OUTPUT='' BUILT=()
 
 cleanup() {
@@ -61,6 +62,7 @@ run() {
 service() { run env PERODUA_RP_WAIT=120 PERODUA_RP_UP=240 timeout 900 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
 container() { server docker ps -q --filter label=com.docker.compose.project=perodua-rp --filter "label=com.docker.compose.service=$1"; }
 rows() { server docker exec "$(container db)" psql -U rp_owner -d rp -Atc "$ROWS"; }
+maintain() { server docker exec "$(container db)" psql -U rp_owner -d postgres -qAtc "$1"; }
 source_sql() { docker exec "$SOURCE" psql -U postgres -d demo -qAtc "$1" < /dev/null; }
 answers() { server curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "$@"; }
 reaches() { server nsenter -t "$(server docker inspect -f '{{.State.Pid}}' "$1")" -n nc -z -w 3 "$SOURCE_IP" 5432 > /dev/null 2>&1; }
@@ -209,8 +211,12 @@ if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
     check 'refresh ends with 0 and the new data is there' eval '[[ $CODE == 0 ]] && equal "$(rows)" 1,2,3'
     check 'the report is in the folder of the service' server test -s /opt/perodua-rp/reports/last.json
     source_sql 'INSERT INTO part VALUES (4)' > /dev/null
+    maintain 'CREATE DATABASE rp_scratch'
+    maintain "UPDATE pg_database SET datconnlimit=-2 WHERE datname='rp_scratch'"
+    check 'control: the database of a stopped refresh is not valid' equal "$(maintain "$NOT_VALID")" rp_scratch
     service refresh
     check 'a second refresh takes the new row' equal "$(rows)" 1,2,3,4
+    check 'a refresh removes the database that a stopped one left' equal "$(maintain "$NOT_VALID")" ''
 fi
 BEFORE=$(rows)
 source_sql 'ALTER TABLE part RENAME TO gone' > /dev/null

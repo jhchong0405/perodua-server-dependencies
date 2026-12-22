@@ -1665,8 +1665,8 @@ bash tests/check-rp-service.sh
 The server is a throwaway `docker:29-dind` engine, with a `postgres:16` container
 outside it as the database of the App and the stand-in images of
 `fixtures/rp-stand-in`. It checks the install, the published port, the way to the
-database host, the memory limits, a good and a failed refresh, the locks, the user
-list, the keys, an update that does not start, a database that does not start,
+database host, the memory limits, a good, a failed and a stopped refresh, the
+locks, the user list, the keys, an update that does not start, a database that does not start,
 `allow` on a stopped service, the secrets in `docker inspect`, logs and files, and
 the uninstall with its images. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and
 `RP_CHECK_WEB`, name real images in place of the stand-ins.

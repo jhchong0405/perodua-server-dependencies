@@ -30,7 +30,7 @@ WEB_IMAGE = f"registry.example/web:v1@sha256:{'4' * 64}"
 PASSWORD = "made-up-source-password"
 ISSUER = "https://stgiss.perodua.com.my/dev/uiux/api/oidc"
 UP = ["up", "--detach", "--no-build", "--force-recreate", "--remove-orphans"]
-RUN = ["run", "--rm", "--no-deps", "-T"]
+RUN = ["run", "--detach", "--no-deps", "-T"]
 IN_CONTAINER = Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 ROLL_LOCKS = [Path("/root/grey-oracle.lock"), Path("/root/uat.lock")]
 SYSTEMD = Path("/run/systemd/system")
@@ -77,17 +77,13 @@ elif args[:1] == ["compose"]:
             time.sleep(50)
         if status == 0:
             state["running"] = ["db1", "api1", "web1"]
-    elif action[:5] == ["run", "--rm", "--no-deps", "-T", "refresh"]:
-        out, status = "copy done tables=48\n", state["refresh"]
-        if status == "stopped":
-            state["once"] = ["refresh1"]
-            json.dump(state, open(path, "w"))
-            os.kill(os.getppid(), 15)
-            sys.exit(130)
+    elif action[:4] == ["run", "--detach", "--no-deps", "-T"]:
+        out, state["once"] = "run1\n", ["run1"]
+        state["result"] = state["refresh"] if action[4] == "refresh" else state["access"]
         if state["during_refresh"]:
             entry["last_refresh"] = open(state["during_refresh"]).read()
-    elif action[:5] == ["run", "--rm", "--no-deps", "-T", "migrate"]:
-        status = state["access"]
+    elif action[:4] == ["exec", "-T", "db", "psql"]:
+        entry["sql"], status = sys.stdin.read(), state["psql"]
     elif action[:1] == ["logs"]:
         out = "the log of the stack\n"
     elif action[:1] == ["ps"]:
@@ -114,6 +110,13 @@ elif args[:1] == ["pull"]:
         status = 1
     else:
         state["images"].append(args[-1])
+elif args == ["logs", "--follow", "run1"]:
+    out = "copy done tables=48\n"
+    if state["result"] == "stopped":
+        os.kill(os.getppid(), 15)
+        sys.exit(143)
+elif args == ["wait", "run1"]:
+    out = f"{state['result']}\n"
 elif args[:1] in (["stop"], ["rm"]) and state["once"] and args[-1] == state["once"][-1]:
     state["once"] = [] if args[:1] == ["rm"] else state["once"]
 elif args[:1] in (["stop"], ["rm"]):
@@ -324,7 +327,7 @@ class Service(unittest.TestCase):
         self.state.write_text(json.dumps({
             "config": 0, "up": [], "refresh": 0, "access": 0, "running": [], "owners": [], "app": ["appweb1"], "web_image": WEB_IMAGE,
             "images": [WEB_IMAGE], "revision": COMMIT, "pull_error": "", "answer": "401", "port_used": False,
-            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": []}))
+            "jwks": json.dumps({"keys": [JWK]}), "during_refresh": "", "once": [], "psql": 0}))
         fakes = self.tmp / "bin"
         fakes.mkdir()
         for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("systemctl", FAKE_SYSTEMCTL)):
@@ -582,7 +585,7 @@ class Service(unittest.TestCase):
         good = self.last_refresh()["GOOD"]
         self.set_state(refresh=1)
         self.assertIn("The refresh failed with exit 1 (above). The running data stays.", self.refused(1, "refresh"))
-        self.assertEqual({name for call in self.calls() for name in call.get("args", [])[:1]}, {"compose", "ps"})
+        self.assertEqual([call["action"][0] for call in self.calls() if "action" in call], ["exec", "run"])
         found = self.last_refresh()
         self.assertEqual((found["RESULT"], found["EXIT"], found["GOOD"]), ("failed", "1", good))
         self.assertIn(f"; the last good one ended {good}\n", self.ok("status"))
@@ -598,13 +601,23 @@ class Service(unittest.TestCase):
         self.set_state(refresh="stopped")
         self.assertEqual(self.run_script("refresh").returncode, 143)
         calls = [call for call in self.calls() if call.get("args", [None])[0] in ("stop", "rm")]
-        self.assertEqual([call["args"] for call in calls], [["stop", "-t", "60", "refresh1"], ["rm", "--force", "refresh1"]])
+        self.assertEqual([call["args"] for call in calls], [["stop", "-t", "60", "run1"], ["rm", "--force", "run1"]])
         self.assertEqual({call["lock"] for call in calls}, {"held"})
         self.assertIn("stopped before its end", self.ok("status"))
         self.set_state(refresh=0, once=["refresh0"])
         self.ok("refresh")
-        self.assertEqual([call["args"][0] for call in self.calls() if "args" in call and call["args"][0] in ("stop", "rm", "compose")][:4],
-                         ["compose", "stop", "rm", "compose"])
+        self.assertEqual([(call.get("action") or call["args"])[0] for call in self.calls() if call.get("args", ["ps"])[0] != "ps"],
+                         ["compose", "exec","stop", "rm", "run", "logs", "wait", "stop", "rm"])
+
+    def test_a_refresh_first_removes_a_database_that_a_stopped_one_left(self):
+        self.deploy()
+        self.ok("refresh")
+        call = self.actions("exec")[0]
+        self.assertIn("datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec", call["sql"])
+        self.assertEqual(call["lock"], "held")
+        self.set_state(psql=2)
+        self.ok("refresh")
+        self.assertIn("The database did not remove what a stopped refresh left", self.outputs[-1])
 
     def test_a_refresh_that_cannot_write_its_report_is_done(self):
         self.deploy()
