@@ -74,6 +74,7 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads. The database must be the `DB_NAME` of the App in `RP_APP_DIR` |
 | `RP_DB_MEMORY` and the other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
+| `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped |
 | `RP_FREE_DISK` | The free space that the disk must have before a refresh and before a pull. Below it the command stops |
 
 When the server has no memory left, the kernel stops the containers of this
@@ -99,9 +100,10 @@ database are both on the disk. A refresh holds two more databases while it runs.
 Set `RP_FREE_DISK` to more than the space that these two need.
 
 The dry run loads and checks the data and then removes it. `status` must show
-`Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`. When a step
-fails, the pages keep the data of the last good refresh. A warning about the report
-file means that the refresh is complete and only its report is missing.
+`Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`, and the report of
+the last good refresh before it is `last.good.json`. When a step fails before the swap, the pages keep the data of the last good refresh. A warning about the report
+file means that the refresh is complete and only its report is missing. A warning about
+a stop after the swap means that the new data is live.
 
 ## 4. Publish the pages
 
@@ -210,13 +212,29 @@ sudo bash rp-service.sh update
 run it after a roll that changes the web image. When the new release does not
 start, the last good one runs again with its timers, and the command ends with 1.
 When a refresh was missed while the service was stopped, the timer starts it
-immediately after `update`. The containers
+immediately after `update`, but not after `timer off`. The containers
 have 900 seconds to start (`PERODUA_RP_UP` in the environment) and then 180
 seconds to give the first answer (`PERODUA_RP_WAIT`).
 
 A release that changed the RP database cannot go back to an older image on the
 same data. In that case run `uninstall --purge --confirm perodua-rp`, `install`
 with the old `release.env`, `refresh` and `allow`.
+
+## Switch the refresh timer off and on
+
+```bash
+sudo bash rp-service.sh timer off
+sudo bash rp-service.sh timer on
+```
+
+`timer off` stops only `perodua-rp-refresh.timer`. `install` and `update` keep this
+choice until `timer on`, and `status` shows `off by choice`. The keys timer runs, and
+`refresh` by hand works. When the timer missed a refresh, it starts one immediately
+after `timer on`. When the service is stopped, `timer on` removes only the choice, and
+`update` starts the timer.
+
+Before a night roll, run `timer off` or `sudo systemctl stop perodua-rp-refresh.timer`.
+After the roll, run `timer on`.
 
 ## Way back
 
@@ -233,6 +251,16 @@ Do the steps from the outside to the inside.
    | Remove it with its data | `sudo bash rp-service.sh uninstall --purge --confirm perodua-rp` |
 
 The App and its database do not change in any of these steps.
+
+An older kit does not know `RP_REFRESH_LIMIT` and stops with `has an unknown key`.
+Delete this line before you run `update` from an older kit:
+
+```bash
+sudo sed -i '/^RP_REFRESH_LIMIT=/d' /opt/perodua-rp/rp-service.env /opt/perodua-rp/.last-good/rp-service.env
+```
+
+An older kit also does not know the choice of `timer off`: its `update` starts the
+refresh timer again.
 
 ## Change from the hub on /dev to the hub on /uat
 
@@ -259,7 +287,11 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Answer: 000` or `502` | `sudo docker logs` of the `api` container, then `update` |
 | `Keys: none` or an old time | `sudo bash rp-service.sh keys`. The App must run |
 | `Refresh: failed` | `sudo journalctl -u perodua-rp-refresh.service`, correct the cause, then `refresh` |
+| `Refresh: failed`, and the journal has `The refresh ran longer than N minutes and was stopped.` | Read the last line in the message: it is the last step that ended. Correct the cause of the slow step, or set a higher `RP_REFRESH_LIMIT` with `update --config FILE`. Then run `refresh` |
+| `Refresh: failed`, and the message has `Run refresh again` | The refresh ended without a final report. Run `refresh`. After a good refresh, `status` shows the time of the data |
+| The message has `could not be stopped` or `Docker does not answer` | Docker has a fault. Examine it with `sudo docker ps --all` and `sudo journalctl -u docker`, and correct it. Then run `refresh`: it removes the old container first |
 | `Refresh: skipped` | A roll or another command ran at that time. The timer starts again 2 hours after `RP_REFRESH_TIME`. When it is `skipped` again, run `refresh` |
 | `Disk: The disk has ... MB free` | Free some space on the server. No refresh starts below `RP_FREE_DISK` |
 | `Refresh: stopped before its end` | The server or the command stopped. Run `refresh` |
+| `off by choice` at the refresh timer | Run `sudo bash rp-service.sh timer on` when the refresh must run each night again |
 | `Users: 0` after a change of the hub | Run `allow` with the numbers of the new hub |

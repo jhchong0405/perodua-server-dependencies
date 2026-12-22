@@ -21,18 +21,20 @@ PULL_SECONDS=900
 WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
-WITHOUT_REPORT=4
+WITHOUT_REPORT=4 TOO_LONG=124 NO_ANSWER=2
+MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LAST_STEP='' LEFT=''
 TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
-          RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_FREE_DISK)
+          RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
+          RP_FREE_DISK)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
 RP_DB_MEMORY=1g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
-RP_REFRESH_TIME=02:30 RP_FREE_DISK=10g
+RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
 RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE=''
 SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER=''
@@ -40,6 +42,7 @@ APP_FILES=(beside.yml beside.conf.template bootstrap.sql)
 GENERATION=("${APP_FILES[@]}" service.yml launch.py checks.py release.env rp-service.sh rp-service.env compose.env)
 UNITS=(perodua-rp-refresh.service perodua-rp-refresh.timer perodua-rp-keys.service perodua-rp-keys.timer)
 TIMERS=(perodua-rp-refresh.timer perodua-rp-keys.timer)
+CHOICE=refresh-timer-off
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
 TEMP_DIR='' STAGE='' ONCE=0 UNDO=0 ARGS=() GIVEN=()
@@ -51,6 +54,7 @@ Usage, on the App server:
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
        sudo bash rp-service.sh refresh [--timer] [--dry-run]
+       sudo bash rp-service.sh timer on|off [--dry-run]
        sudo bash rp-service.sh keys [--dry-run]
        sudo bash rp-service.sh allow FILE [--dry-run]
        sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
@@ -68,7 +72,8 @@ install    Runs the RP service beside the App: the Compose project $PROJECT with
            the pages have no data, and until allow nobody can sign in.
 update     The same on an installed service, with new images, settings or files. It
            also starts a stopped service. When the new release does not start, the
-           last good one runs again. After a change of RP_ISSUER nobody can sign in
+           last good one runs again. After timer off, install and update start only
+           the timer of the keys. After a change of RP_ISSUER nobody can sign in
            until allow: the numbers of the users are other persons on another hub.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
@@ -77,12 +82,17 @@ status     The release, the address, the keys, the number of users, the last
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
            while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, or
-           when the disk has less free space than RP_FREE_DISK.
+           when the disk has less free space than RP_FREE_DISK. A refresh that runs
+           longer than RP_REFRESH_LIMIT minutes is stopped and counts as failed.
            --dry-run loads and checks the new database and then removes it: the
            pages do not change.
            --timer is for the nightly timer: it waits up to 15 minutes for another
            command, and it does nothing when the last good refresh ended less than
            $((TIMER_FRESH / 3600)) hours ago. The timer starts at RP_REFRESH_TIME and again $TIMER_AGAIN hours later.
+timer      off stops the nightly timer of the refresh and keeps this choice until
+           timer on. The timer of the keys does not change. After on, the timer
+           starts immediately when it missed a refresh. When the service is
+           stopped, on removes only the choice, and update starts the timer.
 keys       Reads the public keys of the hub from the App on this server. A
            failure keeps the present file.
 allow      Reads the numbers of the Odoo users who may sign in, separated by line
@@ -110,7 +120,7 @@ busy() { printf 'BUSY: %s\n' "$*" >&2; exit 3; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 now() { date '+%Y-%m-%d %H:%M:%S %z'; }
 cleanup() {
-    ((ONCE == 0)) || remove_runs
+    ((ONCE == 0)) || remove_runs || warn 'A container of the RP service could not be stopped'
     ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
@@ -154,22 +164,65 @@ compose_in() {
 }
 compose() { compose_in "$DEPLOY_DIR" "$@"; }
 project_items() { docker "$@" --filter "label=com.docker.compose.project=$PROJECT"; }
+quick() {
+    local code=0
+    timeout -k 10 "$CALL_SECONDS" "$@" || code=$?
+    ((code != 124 && code != 137)) || warn "Docker did not answer in $CALL_SECONDS seconds ($1 $2)"
+    return "$code"
+}
+runs() { quick docker ps --all --quiet --filter label=com.docker.compose.oneoff=True --filter "label=com.docker.compose.project=$PROJECT"; }
 remove_runs() {
-    local ids=()
-    mapfile -t ids < <(project_items ps --all --quiet --filter label=com.docker.compose.oneoff=True)
-    ((${#ids[@]})) || return 0
-    docker stop -t 60 "${ids[@]}" > /dev/null 2>&1 || true
-    docker rm --force "${ids[@]}" > /dev/null 2>&1 || true
+    local found ids=()
+    found=$(runs) || return 1
+    [[ -n $found ]] || return 0
+    mapfile -t ids <<< "$found"
+    quick docker stop -t 60 "${ids[@]}" > /dev/null || true
+    quick docker rm --force "${ids[@]}" > /dev/null || true
+    found=$(runs) && [[ -z $found ]]
+}
+over() { ((END && SECONDS >= END)); }
+until_end() {
+    local left=$((END - SECONDS))
+    if [[ $2 == compose ]] && ((left > CALL_SECONDS)); then
+        quick "$@"
+        return
+    fi
+    ((left > 0)) || left=1
+    timeout --foreground -k 30 "$left" "$@"
+}
+run_state() { quick docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1" || true; }
+stop_late() {
+    local state
+    state=$(run_state "$1")
+    if [[ $state != "false "* ]]; then
+        [[ -z $state ]] || LAST_STEP=$(quick docker logs --tail 1 "$1" 2>&1) || LAST_STEP=''
+        quick docker stop -t 60 "$1" > /dev/null || true
+        state=$(run_state "$1")
+        [[ $state == "false 0" || $state == "false $WITHOUT_REPORT" ]] || return "$TOO_LONG"
+    fi
+    return "${state#false }"
 }
 run_once() {
     local code=1 id
-    remove_runs
+    LEFT=''
+    if ! remove_runs; then
+        LEFT=before
+        return 1
+    fi
     ONCE=1
     if id=$(compose run --detach --no-deps -T "$@" < /dev/null); then
         id=${id##*$'\n'}
-        if "${LIMIT[@]}" docker logs --follow "$id"; then code=$(docker wait "$id") || code=1; fi
+        if ! "${LIMIT[@]}" docker logs --follow "$id" || ! code=$("${LIMIT[@]}" docker wait "$id"); then
+            code=1
+            if over; then
+                code=0
+                stop_late "$id" || code=$?
+            fi
+        fi
+    elif over; then
+        code=$TOO_LONG
     fi
-    remove_runs
+    remove_runs || LEFT=after
     ONCE=0
     return "$code"
 }
@@ -177,7 +230,11 @@ drop_unfinished() {
     compose exec -T db psql --username rp_owner --dbname postgres --no-psqlrc --quiet --set ON_ERROR_STOP=1 <<< "$UNFINISHED" \
         || warn 'The database did not remove what a stopped refresh left'
 }
-database_runs() { [[ -n $(project_items ps --quiet --filter label=com.docker.compose.service=db) ]]; }
+database_runs() {
+    local found
+    found=$(quick docker ps --quiet --filter label=com.docker.compose.service=db --filter "label=com.docker.compose.project=$PROJECT") || return "$NO_ANSWER"
+    [[ -n $found ]]
+}
 
 is_ours() { [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" ]]; }
 installed() { is_ours && [[ -f $DEPLOY_DIR/compose.env && -f $DEPLOY_DIR/rp-service.env ]]; }
@@ -234,6 +291,7 @@ problem() {
                 echo 'at least 64m'
             fi ;;
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
+        RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
         RP_REFRESH_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
     esac
 }
@@ -292,7 +350,7 @@ pull_image() {
 disk_problem() {
     local root free need=${RP_FREE_DISK%[mg]}
     [[ $RP_FREE_DISK == *m ]] || need=$((need * 1024))
-    root=$(docker info --format '{{.DockerRootDir}}') || root=''
+    root=$(quick docker info --format '{{.DockerRootDir}}') || root=''
     free=$(df -Pk -- "${root:-/}" "$@" | awk 'NR > 1 && $4 !~ /^[0-9]+$/ { bad = 1 } NR > 1 && (least == "" || $4 < least) { least = $4 } END { print bad ? "" : least }') || free=''
     if [[ ! $free =~ ^[0-9]+$ ]]; then
         printf 'Cannot read the free space of the disk'
@@ -433,8 +491,10 @@ unit_text() {
                 'OnCalendar=*:0/5' AccuracySec=10s '' '[Install]' WantedBy=timers.target ;;
     esac
 }
+refresh_off() { [[ -e $DEPLOY_DIR/$CHOICE ]]; }
 install_units() {
-    local unit
+    local unit timers=("${TIMERS[@]}")
+    ! refresh_off || timers=("${TIMERS[1]}")
     install -d -m 0755 -- "$UNIT_DIR"
     for unit in "${UNITS[@]}"; do
         unit_text "$unit" > "$TEMP_DIR/$unit"
@@ -442,11 +502,12 @@ install_units() {
     done
     if has_systemd; then
         systemctl daemon-reload
-        systemctl enable --quiet "${TIMERS[@]}"
-        systemctl restart "${TIMERS[@]}"
+        systemctl enable --quiet "${timers[@]}"
+        systemctl restart "${timers[@]}"
     else
         warn "systemd does not run here: the timers are in $UNIT_DIR and do not start"
     fi
+    ! refresh_off || printf 'The timer %s stays off by choice. To start it: sudo bash rp-service.sh timer on\n' "${TIMERS[0]}"
 }
 stop_timers() { ! has_systemd || systemctl disable --now --quiet "${TIMERS[@]}" 2> /dev/null || true; }
 
@@ -486,6 +547,7 @@ plan() {
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
     printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
         "$RP_REFRESH_TIME" "$(again_time)"
+    ! refresh_off || printf '  keep the timer %s off, by choice\n' "${TIMERS[0]}"
     printf 'Nothing was changed.\n'
 }
 
@@ -546,8 +608,24 @@ fresh() {
     good=$(last GOOD)
     [[ -n $good ]] && good=$(date -d "$good" +%s 2> /dev/null) && (($(date +%s) - good < TIMER_FRESH))
 }
+report_state() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["state"])' "$DEPLOY_DIR/reports/last.json" 2> /dev/null || true; }
+put_report_away() {
+    local folder=$DEPLOY_DIR/reports
+    if [[ $(report_state) == swapped ]]; then
+        mv -f -- "$folder/last.json" "$folder/last.good.json"
+    else
+        rm -f -- "$folder/last.json"
+    fi
+}
+data_text() {
+    if ((DRY_RUN)) || [[ $2 == failed || $2 == busy || ( -z $2 && -z $LEFT && $1 =~ ^[13]$ ) ]]; then
+        printf 'The running data stays.'
+    else
+        printf 'Run refresh again. After a good refresh, status shows the time of the data.'
+    fi
+}
 cmd_refresh() {
-    local code=0 started file reason report=last.json extra=()
+    local code=0 started file reason report=last.json extra=() LIMIT=(until_end) state='' cause
     started=$(now)
     if ((TIMER)) && ! open_lock "$TIMER_WAIT"; then
         if installed && ((DRY_RUN == 0)) && [[ $(last RESULT) != running ]]; then record skipped "$started" 3; fi
@@ -565,34 +643,81 @@ cmd_refresh() {
         ((DRY_RUN)) || record skipped "$started" 3
         busy "A roll holds $file. The refresh did not start, and the running data stays."
     fi
-    if ! database_runs; then
+    database_runs || code=$?
+    if ((code)); then
         ((DRY_RUN)) || record failed "$started" 1
+        ((code != NO_ANSWER)) || die 'Docker does not answer: the refresh did not start. Correct Docker, then run refresh again.'
         die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
     fi
     ((DRY_RUN)) || record running "$started" ''
+    END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     drop_unfinished
     reason=$(disk_problem "$DEPLOY_DIR")
     if [[ -n $reason ]]; then
         ((DRY_RUN)) || record failed "$started" 1
         die "$reason. The refresh did not start, and the running data stays. Free some space, or change RP_FREE_DISK"
     fi
+    ((DRY_RUN)) || put_report_away
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
     if ((code == WITHOUT_REPORT)); then
         warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
         code=0
     fi
+    if [[ $LEFT == before ]]; then
+        ((DRY_RUN)) || record failed "$started" 1
+        die 'The refresh did not start: the container of an earlier run could not be stopped. Correct Docker, then run refresh again.'
+    fi
+    ((DRY_RUN)) || state=$(report_state)
+    if ((code)) && [[ $state != swapped ]]; then
+        ((DRY_RUN)) || record failed "$started" "$code"
+        if ((code != TOO_LONG)); then
+            cause="$(if ((DRY_RUN)); then echo 'The check of a refresh'; else echo 'The refresh'; fi) failed with exit $code (above)"
+        else
+            cause="The refresh ran longer than $RP_REFRESH_LIMIT minutes"
+            [[ -n $LEFT ]] || cause+=' and was stopped'
+        fi
+        [[ -z $LEFT ]] || cause+=', and its container could not be stopped. Correct Docker'
+        die "$cause. $(data_text "$code" "$state")${LAST_STEP:+ Its last line was: $LAST_STEP}"
+    fi
     if ((DRY_RUN)); then
-        ((code == 0)) || die "The check of a refresh failed with exit $code (above). The running data did not change."
+        [[ -z $LEFT ]] || die 'The new database is correct, and the container of the check could not be stopped. The running data stays. Correct Docker.'
         printf 'DRY-RUN: the new database is correct, and it is removed again. The running data did not change.\n'
         return 0
     fi
-    if ((code)); then
-        record failed "$started" "$code"
-        die "The refresh failed with exit $code (above). The running data stays."
-    fi
-    record "done" "$started" 0
+    record "done" "$started" "$code"
+    [[ -z $LEFT ]] || die 'The new data is live, and the container of the refresh could not be stopped. Correct Docker.'
+    ((code == 0)) || warn "The refresh was stopped after its swap with exit $code$( ((code != TOO_LONG)) || printf ', the limit of %s minutes' "$RP_REFRESH_LIMIT"): the new data is live"
     printf 'The RP service shows the data of %s.\n' "$started"
+}
+
+cmd_timer() {
+    local timer=${TIMERS[0]} known=0 service=0
+    lock
+    open_deployment
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: timer %s would switch the timer %s %s. Nothing was changed.\n' "${ARGS[0]}" "$timer" "${ARGS[0]}"
+        return 0
+    fi
+    if [[ ${ARGS[0]} == on ]]; then
+        database_runs || service=$?
+        ((service != NO_ANSWER)) || die 'Docker does not answer. The choice did not change.'
+        if ((service)); then
+            rm -f -- "${DEPLOY_DIR:?}/${CHOICE:?}"
+            printf 'The RP service is stopped. The choice is removed, and update starts the timer %s.\n' "$timer"
+            return 0
+        fi
+    fi
+    if has_systemd && [[ -f $UNIT_DIR/$timer ]]; then known=1; else warn "systemd does not run the timer $timer here: only the choice is saved"; fi
+    if [[ ${ARGS[0]} == off ]]; then
+        ((known == 0)) || systemctl disable --now --quiet "$timer" || die "The timer $timer did not stop. The choice was not saved."
+        : > "$DEPLOY_DIR/$CHOICE"
+        printf 'The timer %s is off by choice, also after an update. To start it: sudo bash rp-service.sh timer on\n' "$timer"
+        return 0
+    fi
+    ((known == 0)) || systemctl enable --now --quiet "$timer" || die "The timer $timer did not start. The choice did not change."
+    rm -f -- "${DEPLOY_DIR:?}/${CHOICE:?}"
+    printf 'The timer %s is on. When it missed a refresh, it starts one immediately.\n' "$timer"
 }
 
 cmd_allow() {
@@ -614,7 +739,11 @@ cmd_allow() {
     printf 'RP_HUB_ISSUER=%s\nRP_HUB_SUBJECTS=%s\n' "$RP_ISSUER" "$list" > "$STAGE/subjects"
     UNDO=1
     mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env"
-    run_once migrate python -m rp.beside access || die 'The RP service refused the list (above). The present list stays.'
+    if ! run_once migrate python -m rp.beside access; then
+        [[ $LEFT != before ]] || die 'The container of an earlier run could not be stopped. The present list stays. Correct Docker.'
+        die 'The RP service refused the list (above). The present list stays.'
+    fi
+    [[ -z $LEFT ]] || warn 'The container that loaded the list could not be stopped. Correct Docker'
     trap '' HUP INT TERM
     mv -f -- "$STAGE/subjects" "$DEPLOY_DIR/subjects"
     UNDO=0
@@ -656,6 +785,10 @@ refresh_text() {
     [[ $result == "done" ]] || printf '; the last good one ended %s' "${good:-never}"
 }
 timer_text() {
+    if [[ $1 == "${TIMERS[0]}" ]] && refresh_off; then
+        printf 'off by choice (%s)' "$(if has_systemd; then systemctl is-active "$1" 2> /dev/null || true; else echo 'systemd does not run here'; fi)"
+        return 0
+    fi
     has_systemd || { printf 'systemd does not run here'; return 0; }
     printf '%s, next run %s' "$(systemctl is-active "$1" 2> /dev/null || true)" \
         "$(systemctl show -p NextElapseUSecRealtime --value "$1" 2> /dev/null || true)"
@@ -738,7 +871,7 @@ cmd_uninstall() {
             ! have_image "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
         done
         rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports"
-        for file in subjects last-refresh images rp-service.env "$IDENTITY"; do rm -f -- "${DEPLOY_DIR:?}/${file:?}"; done
+        for file in subjects last-refresh images rp-service.env "$CHOICE" "$IDENTITY"; do rm -f -- "${DEPLOY_DIR:?}/${file:?}"; done
     fi
     for file in "${GENERATION[@]}"; do
         [[ $file == rp-service.env ]] || rm -f -- "${DEPLOY_DIR:?}/${file:?}"
@@ -795,7 +928,7 @@ allowed() {
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
     refresh) allowed --dry-run --timer ;;
-    keys|stop|allow) allowed --dry-run ;;
+    keys|stop|allow|timer) allowed --dry-run ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
     uninstall) allowed --confirm --purge --dry-run ;;
@@ -803,6 +936,8 @@ case $COMMAND in
 esac
 if [[ $COMMAND == allow ]]; then
     ((${#ARGS[@]} == 1)) || usage_error 'allow needs one file with the numbers of the users'
+elif [[ $COMMAND == timer ]]; then
+    [[ ${#ARGS[@]} -eq 1 && ${ARGS[0]} =~ ^(on|off)$ ]] || usage_error 'timer needs on or off'
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
 fi
@@ -813,6 +948,8 @@ DEPLOY_DIR=$(realpath -m -- "$DEPLOY_DIR") UNIT_DIR=$(realpath -m -- "$UNIT_DIR"
 [[ $DEPLOY_DIR == /*/* && $UNIT_DIR != / ]] || usage_error '--dir must be a folder below another folder, such as /opt/perodua-rp'
 [[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ && $TIMER_WAIT =~ ^[0-9]{1,4}$ ]] \
     || usage_error 'PERODUA_RP_WAIT, PERODUA_RP_UP and PERODUA_RP_TIMER_WAIT must be a number of seconds'
+[[ $MINUTE =~ ^[1-9][0-9]{0,3}$ && $CALL_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] \
+    || usage_error 'PERODUA_RP_MINUTE and PERODUA_RP_CALL must be a number of seconds, 1 or more'
 CHECKS=$SOURCE_DIR/checks.py
 [[ -f $CHECKS ]] || CHECKS=$SCRIPT_DIR/checks.py
 command -v python3 > /dev/null || die 'python3 is required: sudo apt-get install python3'
@@ -821,7 +958,7 @@ if [[ $COMMAND == hub-entry ]]; then
     exit 0
 fi
 [[ $EUID -eq 0 ]] || die 'Run with sudo or as root.'
-if ! command -v docker > /dev/null || ! docker compose version > /dev/null 2>&1; then
+if ! command -v docker > /dev/null || ! quick docker compose version > /dev/null 2>&1; then
     die 'Docker with the Compose plugin is required: sudo bash install-dependencies.sh --role app'
 fi
 command -v curl > /dev/null || die 'curl is required: sudo apt-get install curl'
@@ -830,6 +967,7 @@ case $COMMAND in
     install|update) cmd_deploy ;;
     status) cmd_status ;;
     refresh) cmd_refresh ;;
+    timer) cmd_timer ;;
     keys) cmd_keys ;;
     allow) cmd_allow ;;
     stop) cmd_stop ;;
