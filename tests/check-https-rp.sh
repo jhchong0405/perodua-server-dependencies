@@ -32,7 +32,7 @@ get() { curl --silent --cacert /ca/root.pem "${RESOLVE[@]}" --max-time 10 --outp
 expect() {
     local want=$1 got
     shift
-    got="$(get "$@") $(head -c 120 /tmp/body | tr -d '\n')"
+    got="$(get "$@") $(head -c 300 /tmp/body | tr -d '\n')"
     if [[ $got == "$want"* ]]; then pass "${*: -1} -> ${got:0:140}"; else fail "${*: -1} -> $got (expected $want...)"; fi
 }
 in_logs() { grep -q -- "$1" "${LOGS[@]}"; }
@@ -77,9 +77,12 @@ cp /src/tests/fixtures/grey-routes-1222.conf "$STATE/routes.conf"
 bash https.sh csr > /dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -keyout /ca/root.key -out /ca/root.pem -subj '/CN=Check Root' -days 30 \
     -addext basicConstraints=critical,CA:TRUE 2> /dev/null
-openssl x509 -req -in "$STATE/request.csr" -CA /ca/root.pem -CAkey /ca/root.key -CAcreateserial -days 60 -copy_extensions copyall \
+printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' > /ca/int.ext
+openssl req -new -newkey rsa:2048 -nodes -keyout /ca/int.key -out /ca/int.csr -subj '/CN=Check Intermediate' 2> /dev/null
+openssl x509 -req -in /ca/int.csr -CA /ca/root.pem -CAkey /ca/root.key -CAcreateserial -days 30 -extfile /ca/int.ext -out /ca/int.pem 2> /dev/null
+openssl x509 -req -in "$STATE/request.csr" -CA /ca/int.pem -CAkey /ca/int.key -CAcreateserial -days 60 -copy_extensions copyall \
     -out /ca/leaf.pem 2> /dev/null
-bash https.sh install-cert /ca/leaf.pem /ca/root.pem | tail -n 1
+bash https.sh install-cert /ca/leaf.pem /ca/int.pem | tail -n 1
 bash https.sh apply > /dev/null
 nginx -t 2> /dev/null && pass 'nginx -t accepts the file of the live table' || fail 'nginx -t refuses the file of the live table'
 cp "$CONF" /tmp/live.conf

@@ -1,0 +1,153 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+REPOSITORY = "perodua-deploy.novutal.com/rp-service"
+APP_FILES = ("beside.yml", "beside.conf.template", "bootstrap.sql")
+DOCKERFILE = "FROM python:3.12-alpine AS base\nFROM base AS refresh\nFROM base AS application\n"
+FAKE_DOCKER = r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+manifest = lambda tag: "manifest of " + tag
+if args[:2] == ["buildx", "build"]:
+    context = args[-1]
+    assert os.path.isdir(context), context
+    sys.exit(1 if os.environ.get("FAKE_FAIL") == "build" else 0)
+if args[:1] == ["push"]:
+    if os.environ.get("FAKE_FAIL") == "push":
+        sys.exit("unauthorized: authentication required")
+    print("tag: digest: sha256:" + hashlib.sha256(manifest(args[1]).encode()).hexdigest() + " size: 1")
+elif args[:4] == ["buildx", "imagetools", "inspect", "--raw"]:
+    print(manifest(args[4]) + (" of another build" if os.environ.get("FAKE_FAIL") == "digest" else ""), end="")
+elif args[:1] not in (["info"], ["run"]):
+    sys.exit(f"fake docker: {args}")
+'''
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("shasum"), "needs git and shasum (the Mac)")
+class ImageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.kit = self.tmp / "kit"
+        self.kit.mkdir()
+        shutil.copy(SCRIPTS / "rp-image.sh", self.kit)
+        shutil.copytree(SCRIPTS / "rp-service", self.kit / "rp-service", ignore=shutil.ignore_patterns("__pycache__"))
+        self.log = self.tmp / "log"
+        fakes = self.tmp / "bin"
+        fakes.mkdir()
+        (fakes / "docker").write_text(FAKE_DOCKER)
+        (fakes / "docker").chmod(0o755)
+        self.env = dict(os.environ, PATH=f"{fakes}:{os.environ['PATH']}", TMPDIR=str(self.tmp), FAKE_LOG=str(self.log), GIT_CONFIG_GLOBAL="/dev/null",
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.origin, self.repo = self.tmp / "origin", self.tmp / "app"
+        self.git(self.tmp, "init", "-q", "-b", "master", str(self.origin))
+        (self.origin / "rp").mkdir()
+        for name in APP_FILES:
+            shutil.copy(self.kit / "rp-service" / name, self.origin / "rp" / name)
+        (self.origin / "rp" / "Dockerfile").write_text(DOCKERFILE)
+        (self.origin / "rp" / "Dockerfile.dockerignore").write_text("**\n")
+        self.first = self.commit("first")
+        self.git(self.tmp, "clone", "-q", str(self.origin), str(self.repo))
+
+    def git(self, folder, *args):
+        return subprocess.run(["git", "-C", str(folder), *args], env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, message):
+        self.git(self.origin, "add", "-A", "-f")
+        self.git(self.origin, "commit", "-q", "--allow-empty", "-m", message)
+        return self.git(self.origin, "rev-parse", "HEAD")
+
+    def run_script(self, *args, fail=""):
+        self.log.unlink(missing_ok=True)
+        return subprocess.run(["bash", str(self.kit / "rp-image.sh"), *args, "--repo", str(self.repo)], env=dict(self.env, FAKE_FAIL=fail),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def ok(self, *args):
+        result = self.run_script(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def refused(self, *args, **options):
+        result = self.run_script(*args, **options)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        return result.stderr
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def digest(self, tag):
+        return f"{tag}@sha256:" + hashlib.sha256(f"manifest of {tag}".encode()).hexdigest()
+
+    def test_build_pushes_three_images_and_prints_the_release_file(self):
+        self.commit("second")
+        tag = f"{REPOSITORY}:{self.first[:12]}"
+        self.assertEqual(self.ok("build", self.first),
+                         f"RP_COMMIT={self.first}\nRP_SERVICE_IMAGE={self.digest(tag)}\nRP_REFRESH_IMAGE={self.digest(tag + '-refresh')}\n"
+                         f"RP_DB_IMAGE={self.digest(tag + '-db')}\n")
+        builds = [call for call in self.calls() if call[:2] == ["buildx", "build"]]
+        self.assertEqual([call[call.index("--tag") + 1] for call in builds], [tag, f"{tag}-refresh", f"{tag}-db"])
+        self.assertEqual([call[call.index("--target") + 1] for call in builds if "--target" in call], ["application", "refresh"])
+        for call in builds:
+            self.assertEqual(call[call.index("--platform") + 1], "linux/amd64")
+            self.assertIn("--provenance=false", call)
+            self.assertIn(f"org.opencontainers.image.revision={self.first}", call)
+        self.assertEqual([call[1] for call in self.calls() if call[0] == "push"], [tag, f"{tag}-refresh", f"{tag}-db"])
+
+    def test_a_dry_run_builds_and_pushes_nothing(self):
+        output = self.ok("build", self.first, "--dry-run")
+        self.assertIn(f"{REPOSITORY}:{self.first[:12]}-refresh (rp/Dockerfile, stage refresh)", output)
+        self.assertIn("Nothing was built or pushed.", output)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_commit_that_is_not_on_master_is_refused(self):
+        self.git(self.repo, "checkout", "-q", "-b", "other")
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "other")
+        for commit in (self.git(self.repo, "rev-parse", "HEAD"), "other"):
+            self.assertIn("is not on origin/master", self.refused("build", commit))
+        self.assertIn("is not a commit", self.refused("build", "0" * 40))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_new_commit_of_master_is_fetched(self):
+        second = self.commit("second")
+        self.assertIn(second, self.ok("build", second, "--dry-run"))
+
+    def test_files_of_another_commit_are_refused_and_files_copies_them(self):
+        with (self.origin / "rp" / "beside.yml").open("a") as file:
+            file.write("x-new: true\n")
+        second = self.commit("second")
+        before = (self.kit / "rp-service" / "beside.yml").read_bytes()
+        self.assertIn("beside.yml. Run: bash rp-image.sh files", self.refused("build", second))
+        self.assertIn("change these files: beside.yml", self.ok("files", second, "--dry-run"))
+        self.assertEqual((self.kit / "rp-service" / "beside.yml").read_bytes(), before)
+        self.ok("files", second)
+        folder = self.kit / "rp-service"
+        self.assertEqual((folder / "beside.yml").read_bytes(), (self.origin / "rp" / "beside.yml").read_bytes())
+        self.assertEqual((folder / "release.env").read_text(), f"RP_COMMIT={second}\nRP_SERVICE_IMAGE=\nRP_REFRESH_IMAGE=\nRP_DB_IMAGE=\n")
+        self.assertEqual((folder / "files.sha256").read_text(), "".join(
+            f"{hashlib.sha256((folder / name).read_bytes()).hexdigest()}  {name}\n" for name in APP_FILES))
+        self.assertIn("RP_SERVICE_IMAGE=", self.ok("build", second))
+
+    def test_a_dockerfile_without_the_refresh_stage_is_refused(self):
+        (self.origin / "rp" / "Dockerfile").write_text(DOCKERFILE.replace(" AS refresh", " AS other"))
+        self.assertIn("has no stage refresh", self.refused("build", self.commit("second")))
+
+    def test_a_failure_prints_no_release_file(self):
+        for fail, message in (("build", "The build of"), ("push", "docker login perodua-deploy.novutal.com"), ("digest", "The registry gives")):
+            with self.subTest(fail=fail):
+                result = self.run_script("build", self.first, fail=fail)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(message, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -450,7 +450,8 @@ class CheckedBeforeAnyChange(NoWait, unittest.TestCase):
                              ("uninstall.sh", ["--role", "app"]), ("deploy-app.sh", ["--dir", self.tmp / "app"]),
                              ("iss-api.sh", ["status"]), ("rp-adapter.sh", ["status"]), ("https.sh", ["status"]),
                              ("install-dependencies.sh", ["--role", "app"]),
-                             ("oracle-view.sh", ["status", "--dir", self.tmp / "ov"])):
+                             ("oracle-view.sh", ["status", "--dir", self.tmp / "ov"]),
+                             ("rp-service.sh", ["status", "--dir", self.tmp / "rp"])):
             for value in ("yes", "true", "2"):
                 with self.subTest(script=script, value=value):
                     code, output = self.run_on_terminal(script, *args, value=value)
