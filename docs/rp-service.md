@@ -10,12 +10,15 @@ the App into a new database and then puts that database into service.
 | Folder | `/opt/perodua-rp` |
 | Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs |
 | Port | `127.0.0.1:18762`, only for nginx on the same server |
-| Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes) |
-| Locks | One command of `rp-service.sh` at a time. `install`, `update` and `refresh` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
+| Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes). `perodua-rp-backup.timer` is off by default |
+| Locks | One command of `rp-service.sh` for each service at a time. One `refresh`, `backup` or `restore` at a time on the server. `install`, `update`, `refresh`, `backup` and `restore` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
+
+This page names the service of `/dev`. A second service for the App of `/uat` runs
+beside it: see [A second service for /uat](#a-second-service-for-uat).
 
 `rp-service.sh` asks no question and needs no typed secret. Each command that
 changes something takes `--dry-run`. The exit codes are 0 (done), 1 (error),
-2 (usage) and 3 (another command or a roll runs).
+2 (usage) and 3 (another command, a load of the other service or a roll runs).
 
 ## 1. Make the images (on the Mac)
 
@@ -75,7 +78,9 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_DB_MEMORY` and the other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
 | `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped |
-| `RP_FREE_DISK` | The free space that the disk must have before a refresh and before a pull. Below it the command stops |
+| `RP_FREE_DISK` | The free space that the disk must have before a refresh, a backup, a restore and a pull. Below it the command stops |
+| `RP_BACKUP_TIME` | The time of the backup, KL time, when its timer is on (default 01:00). The timer starts again 2 hours later |
+| `RP_BACKUP_KEEP` | The number of backup files that stay, 1 to 365 (default 7) |
 
 When the server has no memory left, the kernel stops the containers of this
 service before the App. The database has at most 2 CPUs and the refresh 1 CPU.
@@ -218,7 +223,8 @@ seconds to give the first answer (`PERODUA_RP_WAIT`).
 
 A release that changed the RP database cannot go back to an older image on the
 same data. In that case run `uninstall --purge --confirm perodua-rp`, `install`
-with the old `release.env`, `refresh` and `allow`.
+with the old `release.env`, `refresh` and `allow`. When RP has data of its own, run
+`restore` with a backup that the old release made in place of `refresh`.
 
 ## Switch the refresh timer off and on
 
@@ -235,6 +241,186 @@ after `timer on`. When the service is stopped, `timer on` removes only the choic
 
 Before a night roll, run `timer off` or `sudo systemctl stop perodua-rp-refresh.timer`.
 After the roll, run `timer on`.
+
+## Backup and restore
+
+```bash
+sudo bash rp-service.sh backup --dry-run
+sudo bash rp-service.sh backup
+sudo bash rp-service.sh restore FILE --dry-run
+sudo bash rp-service.sh restore FILE
+```
+
+`backup` writes one file, `/opt/perodua-rp/backups/perodua-rp-DATE-TIME.tar.gz`. Only
+root can read it. The newest `RP_BACKUP_KEEP` files stay. A failed backup removes no
+older file. The file has:
+
+| Part | Content |
+| --- | --- |
+| `database.dump`, `database.sql` | The RP database, and the statements that make a new one |
+| `roles.sql` | The roles of the database server without their passwords. The passwords stay in the Docker volumes |
+| `rows` | The number of rows of each table |
+| `archives/` | The archives that the database names |
+| `about`, `SHA256SUMS` | The project, the source database, the commit and the time; the hash of each part |
+
+`restore` takes the path of a file, or its name in the folder `backups`. It does these
+steps:
+
+1. It checks the hashes, the project and the source database of the file.
+2. It loads the file into the new database `rp_restore` and compares the number of rows
+   of each table.
+3. It brings this database to the running release and loads the present user list. All
+   users sign in again.
+4. It puts the database into service as a refresh does. The data before the restore stays
+   in the database `rp_previous` until the next refresh.
+
+When a step fails, the pages keep the running data. `--dry-run` stops after step 3 and
+removes the new database. Run it one time after the first backup: this is the proof that
+the file can be used.
+
+While all data of RP comes from Odoo, the next refresh replaces the restored data. To
+keep the restored data for a time, run `timer off` before the restore.
+
+The daily timer of the backup is off until RP has data of its own:
+
+```bash
+sudo bash rp-service.sh timer on backup
+sudo bash rp-service.sh timer off backup
+```
+
+`install` and `update` keep this choice. `status` shows the time of the last good backup
+and the number of files. The files are on the disk of the App server: copy one to another
+server when the data must survive the loss of that disk. `uninstall --purge` keeps them. A
+new `install` in the same folder and then `restore FILE` bring the data back.
+
+## A second service for /uat
+
+`--project perodua-rp-uat` selects the second service in each command. It has nothing in
+common with the first one but the images and the lock of the loads.
+
+| | Service of `/dev` | Service of `/uat` |
+| --- | --- | --- |
+| Option | none | `--project perodua-rp-uat` |
+| Folder, Compose project, networks, volumes, units, locks | `perodua-rp` | `perodua-rp-uat` |
+| `RP_PREFIX` | `/rp` | `/uat-rp` |
+| `RP_PORT` | 18762 | 18763 |
+| `RP_ISSUER` | `https://stgiss.perodua.com.my/dev/uiux/api/oidc` | `https://stgiss.perodua.com.my/uat/uiux/api/oidc` |
+| `RP_HUB_BASE` | `http://127.0.0.1:8110/dev` | `http://127.0.0.1:8111/uat` |
+| `RP_APP_DIR` | `/opt/perodua-app-demo` | `/opt/perodua-app-uat` |
+| `RP_SOURCE_DATABASE` | `perodua_oracle2` | `perodua_uat` |
+| `RP_COMPANY` | 1 | 1 |
+| Refresh | 02:30, again 04:30 | 03:30, again 05:30 |
+| Backup, when it is on | 01:00, again 03:00 | 01:15, again 03:15 |
+| `RP_FREE_DISK` | 10g | 15g |
+
+These values are in the script. Only a different value needs a file with `--config FILE`.
+The path has one segment (`/uat-rp`, not `/uat/rp`), because the application and the web
+image take no other path.
+
+A refresh, a backup or a restore of one service holds `/run/lock/perodua-rp-loads.lock`.
+The other service does not start one in this time: a command ends with 3, and a timer
+waits up to 15 minutes. Each service checks its own `RP_FREE_DISK` under this lock. So
+both services need the correct limit.
+
+### Before the install
+
+1. Read the free disk space and the free memory: `df -h /var/lib/docker` and `free -h`.
+   The second service has the same memory limits as the first one.
+2. Update the first service with this kit. Its names, its data and its settings do not
+   change. Without this step the install of the second service stops, because the older
+   script does not know the lock of the loads.
+
+   ```bash
+   cd scripts
+   sudo bash rp-service.sh update --dry-run
+   sudo bash rp-service.sh update
+   sudo bash rp-service.sh status
+   ```
+
+3. Read the number of the company in the database of `/uat` (`id` of `res.company`).
+   When it is not 1, put `RP_COMPANY=NUMBER` into a file and add `--config FILE` to the
+   install.
+4. Change the check of the roll chain that waits for a free refresh. It must also wait
+   for the lock `/run/lock/perodua-rp-loads.lock`. This one lock covers both services.
+
+### Install
+
+1. Install the service. It starts its two timers.
+
+   ```bash
+   sudo bash rp-service.sh install --project perodua-rp-uat --dry-run
+   sudo bash rp-service.sh install --project perodua-rp-uat
+   sudo bash rp-service.sh timer off --project perodua-rp-uat
+   ```
+
+2. Load the data. Do this at a time without a roll and without a refresh of the first
+   service.
+
+   ```bash
+   sudo bash rp-service.sh refresh --project perodua-rp-uat --dry-run
+   sudo bash rp-service.sh refresh --project perodua-rp-uat
+   df -h /var/lib/docker
+   ```
+
+3. Add this line to `/etc/perodua-https/routes.conf`, then run
+   `sudo bash https.sh apply`. The lines of the other routes do not change.
+
+   ```
+   stgiss.perodua.com.my   /uat-rp/   18763   http,rp
+   ```
+
+4. Write the user numbers of the database of `/uat` into a file and load it. A number of
+   `/dev` is a different person there.
+
+   ```bash
+   sudo bash rp-service.sh allow FILE --project perodua-rp-uat
+   ```
+
+5. Make the client in the hub of `/uat` (next section).
+6. Do the checks of section 7 with `/uat-rp/`, `perodua-rp-uat` and port 18763. Read
+   `status` of the first service again: nothing there changes.
+7. Make a backup and try it:
+
+   ```bash
+   sudo bash rp-service.sh backup --project perodua-rp-uat
+   sudo bash rp-service.sh restore NAME_OF_THE_FILE --project perodua-rp-uat --dry-run
+   ```
+
+8. Run `sudo bash rp-service.sh timer on --project perodua-rp-uat`.
+
+### The client in the hub of /uat
+
+The App of `/uat` has its own hub. Its clients are in the system parameter
+`perodua_client_stable.oidc_clients` of the database `perodua_uat`. The release session
+adds the client there. The parameter of `/dev` does not change.
+
+| Value | Content |
+| --- | --- |
+| Client id | `rp` |
+| `name` | `RP` |
+| `redirect_uri` | `https://stgiss.perodua.com.my/uat-rp/uiux/api/handover/callback` |
+| `post_logout_redirect_uri` | `https://stgiss.perodua.com.my/uat-rp/app/` |
+| `backchannel_logout_uri` | `https://stgiss.perodua.com.my/uat-rp/uiux/api/handover/backchannel-logout` |
+
+The client has no secret. Do the steps of section 6 with the parameter of `perodua_uat`
+and this command:
+
+```bash
+sudo bash rp-service.sh hub-entry --project perodua-rp-uat < oidc_clients.before > oidc_clients.after
+```
+
+When it stops with `would be lost or changed: rp`, the parameter has the client of `/dev`,
+for example because the database is a copy. Remove the entry `rp` from a copy of
+`oidc_clients.before` and use this copy as the input.
+
+### Way back of the second service
+
+1. Write the saved `oidc_clients.before` into the parameter of `perodua_uat`.
+2. Remove the `/uat-rp/` line from the table and run `sudo bash https.sh apply`.
+3. Run `sudo bash rp-service.sh uninstall --project perodua-rp-uat --confirm perodua-rp-uat`.
+   Add `--purge` to remove its data too. The images that the first service uses stay.
+
+The first service does not change in these steps.
 
 ## Way back
 
@@ -262,9 +448,15 @@ sudo sed -i '/^RP_REFRESH_LIMIT=/d' /opt/perodua-rp/rp-service.env /opt/perodua-
 An older kit also does not know the choice of `timer off`: its `update` starts the
 refresh timer again.
 
+`RP_BACKUP_TIME` and `RP_BACKUP_KEEP` are in the saved settings only when they are not the
+default. Delete these two lines too before you run `update` from an older kit. When the
+first service goes back to an older kit, no load of the second service starts, because the
+older script does not know the lock of the loads.
+
 ## Change from the hub on /dev to the hub on /uat
 
-Only the settings change. Write a file with these lines:
+Do this only when one service must move. For a service on each App, use the second
+service. Only the settings change. Write a file with these lines:
 
 ```
 RP_ISSUER=https://stgiss.perodua.com.my/uat/uiux/api/oidc
@@ -295,3 +487,8 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Refresh: stopped before its end` | The server or the command stopped. Run `refresh` |
 | `off by choice` at the refresh timer | Run `sudo bash rp-service.sh timer on` when the refresh must run each night again |
 | `Users: 0` after a change of the hub | Run `allow` with the numbers of the new hub |
+| The message has `of the other RP service runs` | Wait for the refresh, the backup or the restore of the other service. A timer starts again 2 hours after its first time |
+| The message has `the script of an older kit` | Run `update` of the service in the named folder with this kit |
+| The message has `belongs to the project` | Give the `--project` and the `--dir` of one service |
+| `Backup: failed` | Read the message, or `sudo journalctl -u perodua-rp-backup.service`. Correct the cause, then run `backup`. The older files stay |
+| `Restore: failed` | The pages keep the data. The message names the step: a changed file, different rows, or a release that is older than the backup |

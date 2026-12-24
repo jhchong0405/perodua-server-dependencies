@@ -1653,8 +1653,12 @@ fail: without the RP route the token is in a log, and without the snippet
 
 `test_rp_service.py` runs `rp-service.sh` with fakes of Docker, curl, ss and
 systemctl (root on Linux: the test image), and `checks.py` and `launch.py` on any
-host. `test_rp_image.py` runs `rp-image.sh` with a small git repository and a fake
-Docker (the Mac).
+host. The class `Projects` runs two services on one server: own names and files, one
+load at a time, an older script of the other service, and shared images at a purge.
+Its `UNITS` and `SETTINGS` are the texts of the first service, which must not change.
+The class `Backups` runs `backup`, `restore` and the timer of the backup with a small
+model of the databases in the fake Docker. `test_rp_image.py` runs `rp-image.sh` with a
+small git repository and a fake Docker (the Mac).
 
 `check-rp-service.sh` runs `rp-service.sh` on a real engine. Run it on the Mac,
 from the kit repository:
@@ -1669,8 +1673,12 @@ outside it as the database of the App and the stand-in images of
 database host, the memory limits, a good, a failed and a stopped refresh, the
 locks, the limit of the free disk space, the user list, the keys, an update that does not start, a database that does not start,
 `allow` on a stopped service, the secrets in `docker inspect`, logs (of a refresh container too) and files, and
-the uninstall with its images. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and
-`RP_CHECK_WEB`, name real images in place of the stand-ins.
+the uninstall with its images. A second service with its own App runs beside the first
+one: the check refuses two loads at one time, makes a backup, restores it into the
+running service and into a new database server, refuses a damaged file and a file of the
+other service, and compares the containers, units and files of the first service before
+and after. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and `RP_CHECK_WEB`, name real
+images in place of the stand-ins.
 
 `test_client_check.py` checks `scripts/client-check.ps1`, the check of each host
 name from a Windows PC. Its static checks always run and need no PowerShell: a
