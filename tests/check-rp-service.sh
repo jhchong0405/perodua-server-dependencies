@@ -71,7 +71,7 @@ rows() { server docker exec "$(container db "${1:-perodua-rp}")" psql -U rp_owne
 maintain() { server docker exec "$(container db)" psql -U rp_owner -d postgres -qAtc "$1"; }
 source_sql() { docker exec "$SOURCE" psql -U postgres -d "${2:-demo}" -qAtc "$1" < /dev/null; }
 uat_sql() { server docker exec "$(container db "$UAT")" psql -U rp_owner -d "$1" -qAtc "$2"; }
-uat_schema() { server docker exec "$(container db "$UAT")" pg_dump -U rp_owner -d rp --schema-only | grep -v "^\\\\"; }
+uat_schema() { server docker exec "$(container db "$UAT")" pg_dump -U rp_owner -d rp --schema-only | grep -v "^\\\\" | sed -E 's/(\(\) [a-z_]+)\([a-z_, ]*\)/\1/g' | tr -d '()'; }
 later_table() { uat_sql "$1" "SELECT to_regclass('public.kit_after_backup') IS NOT NULL"; }
 first_state() {
     server docker ps --no-trunc --filter label=com.docker.compose.project=perodua-rp --format '{{.ID}} {{.Names}}' | sort
