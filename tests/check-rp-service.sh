@@ -13,6 +13,8 @@ of tests/fixtures/rp-stand-in. RP_CHECK_WEB names a real local linux/amd64 web i
 environment; RP_CHECK_SERVICE and RP_CHECK_REFRESH, always together, name real images of the
 stages application and refresh. With them the good refresh is left out, because the database of
 the App is not real, and the failed refresh must keep the same database.
+RP_CHECK_WAIT, RP_CHECK_UP and RP_CHECK_LIMIT give the seconds for an answer, for a start and
+for one command (120, 240, 900). A server uses 180 and 900: use them on a busy Mac.
 A second service (--project perodua-rp-uat) with an App of its own runs beside the first one.
 The backup and the restore run on it, and the first one must not change.
 Each Docker resource has the name kit-rp-check-* and is removed at the end.
@@ -62,7 +64,7 @@ run() {
     OUT=$(server "$@" 2>&1) || CODE=$?
     ALL_OUTPUT+=$OUT$'\n'
 }
-service() { run env PERODUA_RP_WAIT=120 PERODUA_RP_UP=240 timeout 900 bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
+service() { run env PERODUA_RP_WAIT="${RP_CHECK_WAIT:-120}" PERODUA_RP_UP="${RP_CHECK_UP:-240}" timeout "${RP_CHECK_LIMIT:-900}" bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
 uat() { service "$@" --project "$UAT"; }
 container() { server docker ps -q --filter "label=com.docker.compose.project=${2:-perodua-rp}" --filter "label=com.docker.compose.service=$1"; }
 rows() { server docker exec "$(container db "${1:-perodua-rp}")" psql -U rp_owner -d rp -Atc "$ROWS"; }
