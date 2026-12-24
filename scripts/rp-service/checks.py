@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 USAGE = """checks.py keys FILE
 checks.py subjects FILE
 checks.py hub-entry HOST PREFIX   (the present value on the standard input)
+checks.py rows                    (the data of pg_restore on the standard input)
+checks.py roles FILE [ROLE]...    (the roles that the server has)
 """
 KEY_FILE_LIMIT = 64 * 1024
 KEY_BITS = 2048
@@ -21,6 +23,11 @@ LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 HOST_NAME = re.compile(rf"{LABEL}(\.{LABEL})+")
 URI = re.compile(r"[A-Za-z0-9._~:/?=&%+-]{1,512}")
 URI_KEYS = ("redirect_uri", "post_logout_redirect_uri", "backchannel_logout_uri")
+COPY = re.compile(rb"COPY (.+?) (?:\(.*\))? ?FROM stdin;\n")
+COPY_END = b"\\.\n"
+ROLE = r"[a-z_][a-z0-9_]*"
+ROLE_LINE = re.compile(rf"(?:CREATE|ALTER) ROLE ({ROLE})(?: .*)?;")
+MEMBER_LINE = re.compile(rf"GRANT ({ROLE}) TO ({ROLE})(?: .*)?;")
 EMPTY = (
     "The input is empty. Without a value the hub uses the clients in its code (WOM and TMS),"
     " and a value with only rp removes them. Give the full present value,"
@@ -154,6 +161,36 @@ def hub_entry(host, prefix, text):
     return result
 
 
+def rows(stream):
+    found = {}
+    name = None
+    for line in stream:
+        if name is None:
+            if match := COPY.fullmatch(line):
+                name = match[1].decode()
+                found[name] = 0
+        elif line == COPY_END:
+            name = None
+        else:
+            found[name] += 1
+    if name is not None:
+        raise ValueError(f"The dump ends inside the table {name}.")
+    if not found:
+        raise ValueError("The dump has no table.")
+    return "\n".join(f"{table} {found[table]}" for table in sorted(found))
+
+
+def roles(path, present):
+    wanted = []
+    for line in Path(path).read_text().splitlines():
+        match = ROLE_LINE.fullmatch(line) or MEMBER_LINE.fullmatch(line)
+        if match and not set(match.groups()) <= set(present):
+            wanted.append(line)
+    if any("PASSWORD" in line for line in wanted):
+        raise ValueError("The file of the roles holds a password.")
+    return "\n".join(wanted)
+
+
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "keys":
         return keys(arguments[1])
@@ -161,6 +198,10 @@ def main(arguments):
         return subjects(arguments[1])
     if len(arguments) == 3 and arguments[0] == "hub-entry":
         return hub_entry(arguments[1], arguments[2], sys.stdin.read())
+    if arguments == ["rows"]:
+        return rows(sys.stdin.buffer)
+    if len(arguments) >= 2 and arguments[0] == "roles":
+        return roles(arguments[1], arguments[2:])
     sys.stderr.write(USAGE)
     raise SystemExit(2)
 

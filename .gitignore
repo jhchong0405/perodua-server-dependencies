@@ -7,6 +7,7 @@ oracle-view.env
 rp-service.env
 routes.conf
 filestore*.tar.gz
+perodua-rp-*.tar.gz
 *.dump
 *.zip
 *.sql
