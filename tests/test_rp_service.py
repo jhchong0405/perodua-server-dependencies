@@ -1793,9 +1793,10 @@ class Backups(ServiceCase):
         self.assertEqual(run["action"], [*RUN, "--env", RESTORE_DSN, "migrate"])
         self.assertEqual((run["lock"], run["loads"]), ("held", "held"))
         steps = [(call["action"][call["action"].index("--dbname") + 1], call.get("sql", "")) for call in self.actions("exec") if "--dbname" in call["action"]]
-        order = [next(number for number, (name, sql) in enumerate(steps) if (name, text in sql) == (database, True)) for database, text in (
+        order = [next((number for number, (name, sql) in enumerate(steps) if (name, text in sql) == (database, True)), None) for database, text in (
             ("postgres", "CREATE DATABASE rp_restore"), ("rp_restore", "count(*) FROM %I.%I"), ("rp_restore", "UPDATE rp.credential"),
             ("postgres", "ALTER DATABASE rp_restore RENAME TO rp"))]
+        self.assertNotIn(None, order)
         self.assertEqual(order, sorted(order))
         found = self.databases()
         self.assertEqual({key: value["rows"] for key, value in found.items()}, {"rp": {"rp.empty": 0, "rp.part": 3}, "rp_previous": {"rp.part": 9}})
@@ -1876,7 +1877,7 @@ class Backups(ServiceCase):
         text = f"The backups stay in {self.dir}/backups."
         self.assertIn(text, self.ok("uninstall", "--purge", "--dry-run"))
         self.assertIn(text, self.ok("uninstall", "--purge", "--confirm", PROJECT))
-        self.assertEqual(sorted(path.name for path in self.dir.iterdir()), [".rp-service", "backups", "last-backup"])
+        self.assertEqual(sorted(path.name for path in self.dir.glob("*")), [".rp-service", "backups", "last-backup"])
         self.deploy()
         self.ok("restore", name)
         found = self.databases()
