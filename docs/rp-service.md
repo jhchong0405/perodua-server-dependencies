@@ -290,8 +290,9 @@ sudo bash rp-service.sh timer off backup
 
 `install` and `update` keep this choice. `status` shows the time of the last good backup
 and the number of files. The files are on the disk of the App server: copy one to another
-server when the data must survive the loss of that disk. `uninstall --purge` keeps them. A
-new `install` in the same folder and then `restore FILE` bring the data back.
+server when the data must survive the loss of that disk. `uninstall --purge` keeps each
+file in the folder `backups`, also a file with a name of your own. A new `install` in the
+same folder and then `restore FILE` bring the data back.
 
 ## A second service for /uat
 

@@ -1918,6 +1918,24 @@ class Backups(ServiceCase):
         self.assertEqual(found["rp_previous"]["mark"], found["rp"]["mark"])
         self.assertTrue((self.dir / "archives" / f"{ARCHIVE}.sqlite").exists())
 
+    def test_a_purge_keeps_each_file_in_the_folder_of_the_backups(self):
+        self.loaded()
+        folder, other = self.dir / "backups", "before-the-change.tar.gz"
+        (folder / self.backup()).rename(folder / other)
+        (folder / ".new").mkdir()
+        text = f"The backups stay in {folder}."
+        self.assertIn(text, self.ok("uninstall", "--purge", "--dry-run"))
+        self.assertIn(text, self.ok("uninstall", "--purge", "--confirm", PROJECT))
+        self.assertEqual((sorted(path.name for path in self.dir.glob("*")), [path.name for path in folder.glob("*")]),
+                         ([".rp-service", "backups", "last-backup"], [other]))
+        self.deploy()
+        self.ok("restore", other)
+        self.assertEqual(self.databases()["rp"]["rows"], {"rp.empty": 0, "rp.part": 3})
+        (folder / other).unlink()
+        (folder / ".new").mkdir()
+        self.assertNotIn("The backups stay", self.ok("uninstall", "--purge", "--confirm", PROJECT))
+        self.assertFalse(self.dir.exists())
+
     def test_the_timer_of_the_backup_repeats_only_a_missing_one(self):
         self.loaded()
         self.ok("backup", "--timer")

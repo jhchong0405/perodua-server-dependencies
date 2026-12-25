@@ -892,6 +892,7 @@ backup_names() {
     [[ ! -d $DEPLOY_DIR/$BACKUPS ]] \
         || find "$DEPLOY_DIR/$BACKUPS" -maxdepth 1 -type f -name "$PROJECT-[0-9]*.tar.gz" -printf '%f\n' | sort -r
 }
+has_backups() { [[ -d $DEPLOY_DIR/$BACKUPS && -n $(find "$DEPLOY_DIR/$BACKUPS/" -mindepth 1 -maxdepth 1 ! -name .new -print -quit) ]]; }
 
 write_backup() {
     local target=$1 name names
@@ -1266,7 +1267,7 @@ cmd_uninstall() {
     [[ ! -f $DEPLOY_DIR/images ]] || mapfile -t images < "$DEPLOY_DIR/images"
     kept="The data volumes, the archives, the user list and the settings stay in Docker and in $DEPLOY_DIR."
     ((PURGE == 0)) || kept="It also removes ${#volumes[@]} data volumes, the archives, the user list, the settings and the images of this service."
-    [[ -z $(backup_names) ]] || safe=" The backups stay in $DEPLOY_DIR/$BACKUPS."
+    ! has_backups || safe=" The backups stay in $DEPLOY_DIR/$BACKUPS."
     if ((DRY_RUN)); then
         printf 'DRY-RUN: uninstall would remove %s containers, %s networks, the timers and the program files. %s%s Nothing was changed.\n' \
             "${#ids[@]}" "${#networks[@]}" "$kept" "$safe"
@@ -1291,11 +1292,12 @@ cmd_uninstall() {
         for image in "${images[@]}"; do
             ! have_image "$image" || neighbour_has "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
         done
-        rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports"
+        rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports" "${DEPLOY_DIR:?}/${BACKUPS:?}/.new"
         for file in subjects last-refresh last-restore images rp-service.env "$CHOICE" "$BACKUP_CHOICE"; do
             rm -f -- "${DEPLOY_DIR:?}/${file:?}"
         done
-        [[ -n $safe ]] || rm -rf -- "${DEPLOY_DIR:?}/${BACKUPS:?}" "${DEPLOY_DIR:?}/last-backup" "${DEPLOY_DIR:?}/${IDENTITY:?}"
+        rmdir -- "$DEPLOY_DIR/$BACKUPS" 2> /dev/null || true
+        [[ -e $DEPLOY_DIR/$BACKUPS ]] || rm -f -- "${DEPLOY_DIR:?}/last-backup" "${DEPLOY_DIR:?}/${IDENTITY:?}"
     fi
     for file in "${GENERATION[@]}"; do
         [[ $file == rp-service.env ]] || rm -f -- "${DEPLOY_DIR:?}/${file:?}"
