@@ -1936,6 +1936,21 @@ class Backups(ServiceCase):
         self.assertNotIn("The backups stay", self.ok("uninstall", "--purge", "--confirm", PROJECT))
         self.assertFalse(self.dir.exists())
 
+    def test_a_failed_update_keeps_the_time_of_the_backup_timer(self):
+        self.deploy()
+        self.ok("timer", "on", "backup")
+        settings, unit = self.config.read_text(), self.units / "perodua-rp-backup.timer"
+        for saved in ("01:00", "04:10"):
+            with self.subTest(saved=saved):
+                self.config.write_text(settings + f"RP_BACKUP_TIME={saved}\n")
+                self.deploy("update")
+                before = unit.read_text()
+                self.assertIn(f"OnCalendar=*-*-* {saved}:00 Asia/Kuala_Lumpur\n", before)
+                self.config.write_text(settings + "RP_BACKUP_TIME=03:30\n")
+                self.set_state(up=[1, 0])
+                self.assertIn("The last good release runs again", self.refused(1, "update", "--config", self.config, "--release", self.release))
+                self.assertEqual(unit.read_text(), before)
+
     def test_the_timer_of_the_backup_repeats_only_a_missing_one(self):
         self.loaded()
         self.ok("backup", "--timer")

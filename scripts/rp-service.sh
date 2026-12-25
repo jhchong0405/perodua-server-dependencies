@@ -574,6 +574,8 @@ switch_back() {
     new_stage
     for file in "${GENERATION[@]}"; do cp -p -- "$good/$file" "$STAGE/$file"; done
     publish
+    printf '%s\n' "$UNSAVED" > "$TEMP_DIR/defaults.env"
+    read_pairs "$TEMP_DIR/defaults.env" "${SETTINGS[@]}"
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
     read_keys
     start || die 'The new release does not start, and the last good one does not start again (logs above). See docs/rp-service.md, Way back.'
