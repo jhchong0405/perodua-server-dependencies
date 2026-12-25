@@ -1960,10 +1960,13 @@ class Backups(ServiceCase):
         self.assertEqual(self.systemctl(), [])
         self.deploy("update")
         self.assertIn(f"The timer {backup} is off, also after an update", self.ok("timer", "off", "backup"))
-        self.assertEqual(self.systemctl(), [["disable", "--now", "--quiet", backup], ["daemon-reload"]])
+        self.assertEqual(self.systemctl(), [["disable", "--now", "--quiet", backup], ["clean", "--what=state", backup], ["daemon-reload"]])
         self.assertEqual(sorted(path.name for path in self.units.iterdir()), sorted(UNITS))
         self.deploy("update")
         self.assertEqual(self.systemctl(), [["daemon-reload"], ["enable", "--quiet", keys], ["restart", keys]])
+        self.ok("timer", "on", "backup")
+        self.ok("uninstall", "--confirm", PROJECT)
+        self.assertIn(["clean", "--what=state", refresh, backup], self.systemctl())
 
     def test_the_settings_of_the_backup(self):
         self.config.write_text(self.config.read_text() + "RP_BACKUP_KEEP=30\n")

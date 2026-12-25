@@ -1066,6 +1066,7 @@ cmd_backup_timer() {
     if [[ ${ARGS[0]} == off ]]; then
         if has_systemd && [[ -f $UNIT_DIR/$timer ]]; then
             systemctl disable --now --quiet "$timer" || die "The timer $timer did not stop. The choice did not change."
+            systemctl clean --what=state "$timer" 2> /dev/null || true
         fi
         rm -f -- "${DEPLOY_DIR:?}/${BACKUP_CHOICE:?}" "${UNIT_DIR:?}/${timer:?}" "${UNIT_DIR:?}/${PROJECT:?}-backup.service"
         ! has_systemd || systemctl daemon-reload
@@ -1274,7 +1275,7 @@ cmd_uninstall() {
     [[ $CONFIRM == "$PROJECT" ]] || usage_error "uninstall needs --confirm $PROJECT. Nothing was changed"
     if [[ -f $DEPLOY_DIR/rp-service.env ]]; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     stop_timers
-    ! has_systemd || systemctl clean --what=state "${TIMERS[0]}" 2> /dev/null || true
+    ! has_systemd || systemctl clean --what=state "${TIMERS[0]}" "${TIMERS[@]:2}" 2> /dev/null || true
     for file in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/${file:?}"; done
     if has_systemd; then
         systemctl daemon-reload
