@@ -24,7 +24,7 @@ WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
 WITHOUT_REPORT=4 TOO_LONG=124 NO_ANSWER=2
-MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LAST_STEP='' LEFT=''
+MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LEAST=1 LAST_STEP='' LEFT=''
 TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 LEFTOVER="SELECT 'DROP DATABASE rp_restore WITH (FORCE)' FROM pg_database WHERE datname = 'rp_restore' \\gexec"
@@ -259,7 +259,7 @@ remove_runs() {
 over() { ((END && SECONDS >= END)); }
 till_end() {
     local left=$((END - SECONDS))
-    ((left > 0)) || left=1
+    ((left >= LEAST)) || left=$LEAST
     timeout --foreground -k 30 "$left" "$@"
 }
 until_end() {
@@ -1048,6 +1048,7 @@ cmd_restore() {
         printf 'DRY-RUN: the backup %s is correct in a new database, and that database is removed again. The running data did not change.\n' "$file"
         return 0
     fi
+    LEAST=$CALL_SECONDS
     if ! swap_in; then
         record failed "$started" 1 "$name"
         die "$work failed in its last step (above). $stays"

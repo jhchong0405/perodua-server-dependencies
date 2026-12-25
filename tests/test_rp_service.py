@@ -169,6 +169,7 @@ def query(name, text):
     elif text.startswith("CREATE DATABASE rp_restore"):
         found["rp_restore"] = {"mark": text.split(" IS '")[1].split("'")[0], "rows": {}, "archives": []}
     elif text.startswith("SELECT datname"):
+        time.sleep(state["slow_list"])
         out = "".join(key + "\n" for key in found)
     elif text.startswith("SELECT rolname"):
         out = "".join(role + "\n" for role in state["roles"])
@@ -182,6 +183,10 @@ def query(name, text):
         return "", 3
     elif "RENAME TO rp_previous" in text:
         swap(found)
+        if state["swap_hangs"]:
+            state["swap_hangs"] = False
+            json.dump(state, open(path, "w"))
+            time.sleep(50)
     elif text.startswith("DROP DATABASE rp_retired"):
         found.pop("rp_retired")
     for line in text.splitlines():
@@ -558,7 +563,7 @@ class ServiceCase(unittest.TestCase):
             "result": 0, "log_ends": False, "log_hangs": False, "starts_late": False, "after_stop": 143,
             "report_state": "", "asked": [], "runs": 0, "reports": "", "silent": "", "stays": False, "running of the second": [],
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
-            "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0}))
+            "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0}))
         fakes = self.tmp / "bin"
         fakes.mkdir()
         for name, text in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL), ("ss", FAKE_SS), ("df", FAKE_DF), ("systemctl", FAKE_SYSTEMCTL)):
@@ -1845,6 +1850,34 @@ class Backups(ServiceCase):
         self.set_state(swap_errors=2)
         self.ok("restore", name)
         self.assertEqual(self.databases()["rp"]["rows"], {"rp.empty": 0, "rp.part": 3})
+
+    def slow_end(self, **state):
+        self.change_setting("RP_REFRESH_LIMIT=5")
+        self.env.update(PERODUA_RP_MINUTE="3", PERODUA_RP_CALL="10")
+        self.set_state(slow_list=2, **state)
+
+    def test_a_swap_that_ends_at_the_limit_is_a_good_restore(self):
+        self.loaded()
+        name = self.backup()
+        self.ok("restore", name)
+        self.change_data(**{"rp.part": 9})
+        self.slow_end(swap_hangs=True)
+        self.assertIn("The RP service shows the data of the backup of", self.ok("restore", name))
+        self.assertNotIn("An old database stays", self.outputs[-1])
+        self.assertEqual({key: value["rows"] for key, value in self.databases().items()},
+                         {"rp": {"rp.empty": 0, "rp.part": 3}, "rp_previous": {"rp.part": 9}})
+        self.assertEqual(self.record("last-restore")["RESULT"], "done")
+
+    def test_a_swap_that_fails_until_the_limit_leaves_no_archive(self):
+        self.loaded()
+        name = self.backup()
+        self.change_data(**{"rp.part": 9})
+        archive = self.dir / "archives" / f"{ARCHIVE}.sqlite"
+        archive.unlink()
+        found = self.databases()
+        self.slow_end(swap_errors=99)
+        self.assertIn("The restore failed in its last step (above). The running data stays.", self.refused(1, "restore", name))
+        self.assertEqual((self.databases(), archive.exists()), (found, False))
 
     def test_a_file_that_is_not_a_backup_of_this_service_is_refused(self):
         self.loaded()
