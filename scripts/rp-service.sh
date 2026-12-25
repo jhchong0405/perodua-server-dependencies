@@ -29,6 +29,7 @@ TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
 LEFTOVER="SELECT 'DROP DATABASE rp_restore WITH (FORCE)' FROM pg_database WHERE datname = 'rp_restore' \\gexec"
 NOBODY=999999999999
+DB_NEEDS=4
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
@@ -36,7 +37,7 @@ SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_D
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
-RP_DB_MEMORY=1g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
+RP_DB_MEMORY=4g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
 RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
 RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
@@ -413,6 +414,13 @@ check_settings() {
     done
 }
 
+name_low_memory() {
+    local size=${RP_DB_MEMORY%[mg]}
+    [[ $RP_DB_MEMORY == *g ]] || size=$((size / 1024))
+    ((size >= DB_NEEDS)) \
+        || warn "RP_DB_MEMORY=$RP_DB_MEMORY is below ${DB_NEEDS}g. A refresh and some pages need more: the kernel then stops the database and the refresh fails. Put RP_DB_MEMORY=${DB_NEEDS}g into a file and run $(how "$COMMAND") --config FILE"
+}
+
 read_release() {
     local key
     [[ -d $SOURCE_DIR ]] || die "Run $COMMAND from the scripts folder of the kit: $SCRIPT_DIR has no folder rp-service"
@@ -701,6 +709,7 @@ cmd_deploy() {
     read_app
     check_place
     check_disk_for_pulls
+    name_low_memory
     name_other_list
     if ((DRY_RUN)); then
         plan

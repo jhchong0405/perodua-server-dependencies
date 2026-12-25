@@ -1400,6 +1400,17 @@ class Service(ServiceCase):
         self.deploy("update")
         self.assertEqual(self.values()["RP_API_MEMORY"], "1g")
 
+    def test_a_limit_below_the_need_of_the_database_is_named(self):
+        self.assertNotIn("is below", self.deploy_output())
+        self.assertEqual(self.values()["RP_DB_MEMORY"], "4g")
+        limit = self.tmp / "limit"
+        for value, named in (("1g", True), ("4095m", True), ("4096m", False), ("6g", False)):
+            limit.write_text(f"RP_DB_MEMORY={value}\n")
+            for command in (("--config", limit), ("--dry-run",)):
+                self.ok("update", "--release", self.release, *command)
+                self.assertEqual(f"RP_DB_MEMORY={value} is below 4g" in self.outputs[-1], named, self.outputs[-1])
+            self.assertEqual(self.values()["RP_DB_MEMORY"], value)
+
     def test_a_start_that_waits_for_the_database_ends(self):
         self.deploy()
         self.write_release(RP_COMMIT="b2" * 20)
