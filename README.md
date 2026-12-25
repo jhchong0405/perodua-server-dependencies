@@ -1021,7 +1021,7 @@ pseudo-terminals. Thus an agent always sets the variable or the option.
 | `oracle-view.sh` | `install`: registry login | `--no-pull` after a stream from the Mac, or `docker login` first |
 | `oracle-view.sh` | `uninstall`: type the project name | `--confirm oracle-view` |
 | `oracle-view.sh` | `drop-role`: type the role name | `--confirm oracle_view_rp` (and `--drop-staging` when `ovb_stage` holds tables) |
-| `rp-service.sh` | None: it never asks | `uninstall` needs `--confirm perodua-rp`. A pull uses the saved Docker login of root; without it the pull fails. `KIT_NO_PULL=1` uses only images that are on the server |
+| `rp-service.sh` | None: it never asks | `uninstall` needs `--confirm perodua-rp`, or `--confirm perodua-rp-uat` for the second service. A pull uses the saved Docker login of root; without it the pull fails. `KIT_NO_PULL=1` uses only images that are on the server |
 
 `oracle-view-stream.sh` runs on the Mac and asks nothing: ssh runs in batch
 mode and sudo with `-n`. It has no `--non-interactive`. `rp-image.sh` also runs
@@ -2419,7 +2419,8 @@ first puts the previous settings and secrets back.
 ## RP service
 
 `rp-service.sh` runs the read-only RP pages beside the App, with their own
-database, a refresh each night and the sign-in of the hub. The steps are in
+database, a refresh each night and the sign-in of the hub. `--project
+perodua-rp-uat` runs a second service for the App of `/uat`. The steps are in
 [docs/rp-service.md](docs/rp-service.md).
 
 ## Oracle Field Browser

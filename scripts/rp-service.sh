@@ -8,11 +8,13 @@ for name in "${!RP_@}"; do unset "$name"; done
 SCRIPT_PATH=$(realpath -- "${BASH_SOURCE[0]}")
 SCRIPT_DIR=${SCRIPT_PATH%/*}
 SOURCE_DIR=$SCRIPT_DIR/rp-service
-PROJECT=perodua-rp
-DEPLOY_DIR=/opt/perodua-rp
+PROJECTS=(perodua-rp perodua-rp-uat)
+PROJECT=${PROJECTS[0]}
+DEPLOY_DIR='' SELECT='' SERVICE='the RP service'
 UNIT_DIR=/etc/systemd/system
 ROUTES_FILE=/etc/perodua-https/routes.conf
 ROLL_LOCKS=(/root/grey-oracle.lock /root/uat.lock)
+LOADS=perodua-rp-loads
 IDENTITY=.rp-service
 LAST_GOOD=.last-good
 IMAGE_UID=10001
@@ -22,30 +24,34 @@ WAIT_SECONDS=${PERODUA_RP_WAIT:-180}
 UP_SECONDS=${PERODUA_RP_UP:-900}
 LIMIT=()
 WITHOUT_REPORT=4 TOO_LONG=124 NO_ANSWER=2
-MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LAST_STEP='' LEFT=''
+MINUTE=${PERODUA_RP_MINUTE:-60} CALL_SECONDS=${PERODUA_RP_CALL:-90} END=0 LEAST=1 LAST_STEP='' LEFT=''
 TIMER_WAIT=${PERODUA_RP_TIMER_WAIT:-900} TIMER_FRESH=10800 TIMER_AGAIN=2
 UNFINISHED="SELECT format('DROP DATABASE %I', datname) FROM pg_database WHERE datconnlimit = -2 AND datname IN ('rp_scratch', 'rp_next', 'rp_retired') \\gexec"
+LEFTOVER="SELECT 'DROP DATABASE rp_restore WITH (FORCE)' FROM pg_database WHERE datname = 'rp_restore' \\gexec"
 NOBODY=999999999999
 API=/uiux/api
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
-          RP_FREE_DISK)
+          RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
 RP_DB_MEMORY=1g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
 RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
+RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
 RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE=''
 SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER=''
 APP_FILES=(beside.yml beside.conf.template bootstrap.sql)
 GENERATION=("${APP_FILES[@]}" service.yml launch.py checks.py release.env rp-service.sh rp-service.env compose.env)
-UNITS=(perodua-rp-refresh.service perodua-rp-refresh.timer perodua-rp-keys.service perodua-rp-keys.timer)
-TIMERS=(perodua-rp-refresh.timer perodua-rp-keys.timer)
-CHOICE=refresh-timer-off
+UNITS=() TIMERS=()
+CHOICE=refresh-timer-off BACKUP_CHOICE=backup-timer-on
+RECORD=last-refresh BACKUPS=backups
+BACKUP_FILES=(about database.dump database.sql roles.sql rows)
+SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-TEMP_DIR='' STAGE='' ONCE=0 UNDO=0 ARGS=() GIVEN=()
+TEMP_DIR='' STAGE='' COPY='' ONCE=0 UNDO=0 MADE=0 NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -54,14 +60,16 @@ Usage, on the App server:
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
        sudo bash rp-service.sh refresh [--timer] [--dry-run]
-       sudo bash rp-service.sh timer on|off [--dry-run]
+       sudo bash rp-service.sh backup [--timer] [--dry-run]
+       sudo bash rp-service.sh restore FILE [--dry-run]
+       sudo bash rp-service.sh timer on|off [refresh|backup] [--dry-run]
        sudo bash rp-service.sh keys [--dry-run]
        sudo bash rp-service.sh allow FILE [--dry-run]
        sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
-Every command also takes --dir DIR (default $DEPLOY_DIR) and --unit-dir DIR
-(default $UNIT_DIR).
+Every command also takes --project NAME (default $PROJECT), --dir DIR (default
+/opt/NAME) and --unit-dir DIR (default $UNIT_DIR).
 
 install    Runs the RP service beside the App: the Compose project $PROJECT with
            a database, the API and a web container, on 127.0.0.1:$RP_PORT only. The
@@ -75,24 +83,44 @@ update     The same on an installed service, with new images, settings or files.
            last good one runs again. After timer off, install and update start only
            the timer of the keys. After a change of RP_ISSUER nobody can sign in
            until allow: the numbers of the users are other persons on another hub.
+--project  The service: ${PROJECTS[0]} (the App of /dev) or ${PROJECTS[1]} (the App of
+           /uat). Each one has its own folder, containers, networks, volumes, database,
+           port, timers, locks, users and settings. Without --config, an install takes
+           the values of its App. Two services on one server need folders beside each
+           other, such as the default ones.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
 status     The release, the address, the keys, the number of users, the last
-           refresh, the timers, the memory limits and the containers.
+           refresh, the last good backup, the timers, the memory limits and the
+           containers.
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
-           while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, or
-           when the disk has less free space than RP_FREE_DISK. A refresh that runs
-           longer than RP_REFRESH_LIMIT minutes is stopped and counts as failed.
+           while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, while
+           a refresh, a backup or a restore of the other project runs, or when the
+           disk has less free space than RP_FREE_DISK. A refresh that runs longer
+           than RP_REFRESH_LIMIT minutes is stopped and counts as failed.
            --dry-run loads and checks the new database and then removes it: the
            pages do not change.
            --timer is for the nightly timer: it waits up to 15 minutes for another
            command, and it does nothing when the last good refresh ended less than
            $((TIMER_FRESH / 3600)) hours ago. The timer starts at RP_REFRESH_TIME and again $TIMER_AGAIN hours later.
+backup     Writes one file with the RP database, its roles without their passwords, and
+           its archives into the folder $BACKUPS (mode 0700) of the service. It keeps
+           the newest RP_BACKUP_KEEP files. It starts only when a refresh can start,
+           and it has the same time limit. --timer is for the daily timer, which is
+           off by default.
+restore    Takes one of these files, by its path or by its name in the folder $BACKUPS.
+           It loads the file into a new database, compares the number of rows of each
+           table, brings that database to the running release with the present user
+           list, and then puts it into service as a refresh does. All users sign in
+           again. The running data stays when a step fails. --dry-run stops before
+           the swap and removes the new database. The next refresh replaces the
+           restored data again.
 timer      off stops the nightly timer of the refresh and keeps this choice until
            timer on. The timer of the keys does not change. After on, the timer
            starts immediately when it missed a refresh. When the service is
            stopped, on removes only the choice, and update starts the timer.
+           With backup, the command switches the daily timer of the backup.
 keys       Reads the public keys of the hub from the App on this server. A
            failure keeps the present file.
 allow      Reads the numbers of the Odoo users who may sign in, separated by line
@@ -104,13 +132,15 @@ hub-entry  Prints the new value of perodua_client_stable.oidc_clients: the prese
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
-           with the images of this service.
+           with the images that the other project does not use. The backups stay in
+           each case.
 --dry-run  Prints what the command would do, and changes nothing.
 --non-interactive, or KIT_NON_INTERACTIVE=1 in the environment: accepted by every
            command. This script never asks a question.
 KIT_NO_PULL=1 in the environment: install and update use only images that are on
            this server.
-Exit codes: 0 done; 1 error; 2 usage; 3 another command or a roll runs.
+Exit codes: 0 done; 1 error; 2 usage; 3 another command, a load of the other
+project or a roll runs.
 HELP
 }
 
@@ -119,8 +149,11 @@ usage_error() { printf 'ERROR: %s (see: bash rp-service.sh --help)\n' "$*" >&2; 
 busy() { printf 'BUSY: %s\n' "$*" >&2; exit 3; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 now() { date '+%Y-%m-%d %H:%M:%S %z'; }
+how() { printf 'sudo bash rp-service.sh %s%s' "$1" "$SELECT"; }
 cleanup() {
     ((ONCE == 0)) || remove_runs || warn 'A container of the RP service could not be stopped'
+    ((MADE == 0)) || drop_restored || warn 'The database rp_restore stays on the disk. The next refresh or restore removes it'
+    [[ -z $COPY ]] || rm -rf -- "${COPY:?}"
     ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
@@ -154,6 +187,49 @@ no_roll() {
     local file
     if file=$(roll_lock); then busy "A roll holds $file. Nothing was changed."; fi
 }
+old_neighbour() {
+    local name script
+    for name in "${PROJECTS[@]}"; do
+        script=${DEPLOY_DIR%/*}/$name/rp-service.sh
+        if [[ $name != "$PROJECT" && -f $script ]] && ! grep -qF -- "$LOADS" "$script"; then
+            printf 'The RP service in %s has the script of an older kit, and its refresh does not wait for this service. First update that service with this kit.' \
+                "${script%/*}"
+            return 0
+        fi
+    done
+    return 1
+}
+neighbour_has() {
+    local name
+    for name in "${PROJECTS[@]}"; do
+        [[ $name == "$PROJECT" ]] || ! grep -qsxF -- "$1" "${DEPLOY_DIR%/*}/$name/images" || return 0
+    done
+    return 1
+}
+give_up() {
+    ((DRY_RUN)) || record "$1" "$2" "$3"
+    (($3 != 3)) || busy "$4"
+    die "$4"
+}
+take_lock() {
+    local started
+    if ((TIMER == 0)); then
+        lock
+        return 0
+    fi
+    started=$(now)
+    ! open_lock "$TIMER_WAIT" || return 0
+    if installed && ((DRY_RUN == 0)) && [[ $(last RESULT) != running ]]; then record skipped "$started" 3; fi
+    busy "Another rp-service.sh command runs for a long time. $1"
+}
+hold_loads() {
+    local text seconds=0
+    ((TIMER == 0)) || seconds=$TIMER_WAIT
+    if text=$(old_neighbour); then give_up failed "$1" 1 "$text $2"; fi
+    exec 7>> "$(lock_file "$LOADS")"
+    flock -w "$seconds" 7 || give_up skipped "$1" 3 "A refresh, a backup or a restore of the other RP service runs. $2"
+    if text=$(roll_lock); then give_up skipped "$1" 3 "A roll holds $text. $2"; fi
+}
 has_systemd() { [[ -d /run/systemd/system ]]; }
 
 compose_in() {
@@ -181,14 +257,17 @@ remove_runs() {
     found=$(runs) && [[ -z $found ]]
 }
 over() { ((END && SECONDS >= END)); }
-until_end() {
+till_end() {
     local left=$((END - SECONDS))
-    if [[ $2 == compose ]] && ((left > CALL_SECONDS)); then
+    ((left >= LEAST)) || left=$LEAST
+    timeout --foreground -k 30 "$left" "$@"
+}
+until_end() {
+    if [[ $2 == compose ]] && ((END - SECONDS > CALL_SECONDS)); then
         quick "$@"
         return
     fi
-    ((left > 0)) || left=1
-    timeout --foreground -k 30 "$left" "$@"
+    till_end "$@"
 }
 run_state() { quick docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$1" || true; }
 stop_late() {
@@ -227,7 +306,7 @@ run_once() {
     return "$code"
 }
 drop_unfinished() {
-    compose exec -T db psql --username rp_owner --dbname postgres --no-psqlrc --quiet --set ON_ERROR_STOP=1 <<< "$UNFINISHED" \
+    compose exec -T db psql --username rp_owner --dbname postgres --no-psqlrc --quiet --set ON_ERROR_STOP=1 <<< "$UNFINISHED"$'\n'"$LEFTOVER" \
         || warn 'The database did not remove what a stopped refresh left'
 }
 database_runs() {
@@ -235,11 +314,41 @@ database_runs() {
     found=$(quick docker ps --quiet --filter label=com.docker.compose.service=db --filter "label=com.docker.compose.project=$PROJECT") || return "$NO_ANSWER"
     [[ -n $found ]]
 }
+need_database() {
+    local code=0
+    database_runs || code=$?
+    ((code)) || return 0
+    ((code != NO_ANSWER)) || give_up failed "$1" 1 "Docker does not answer: the $2 did not start. Correct Docker, then run $2 again."
+    give_up failed "$1" 1 "The database of the RP service does not run: the $2 did not start. Run: $(how update)"
+}
 
-is_ours() { [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" ]]; }
+choose_project() {
+    [[ $PROJECT != *' '* && " ${PROJECTS[*]} " == *" $PROJECT "* ]] || usage_error "--project must be one of these: ${PROJECTS[*]}"
+    DEPLOY_DIR=${DEPLOY_DIR:-/opt/$PROJECT}
+    if [[ $PROJECT != "${PROJECTS[0]}" ]]; then
+        SELECT=" --project $PROJECT" SERVICE="the RP service $PROJECT"
+        RP_PREFIX=/uat-rp RP_PORT=18763
+        RP_ISSUER=https://stgiss.perodua.com.my/uat/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8111/uat
+        RP_APP_DIR=/opt/perodua-app-uat RP_SOURCE_DATABASE=perodua_uat
+        RP_REFRESH_TIME=03:30 RP_FREE_DISK=15g RP_BACKUP_TIME=01:15
+    fi
+    UNSAVED=$(pairs RP_BACKUP_TIME RP_BACKUP_KEEP)
+}
+folder_project() {
+    local name
+    name=$(sed -n 's/^PROJECT=//p' "$DEPLOY_DIR/$IDENTITY")
+    printf '%s' "${name:-${PROJECTS[0]}}"
+}
+identity() {
+    printf 'DIR=%s\n' "$DEPLOY_DIR"
+    [[ $PROJECT == "${PROJECTS[0]}" ]] || printf 'PROJECT=%s\n' "$PROJECT"
+}
+is_ours() {
+    [[ -f $DEPLOY_DIR/$IDENTITY && $(sed -n 's/^DIR=//p' "$DEPLOY_DIR/$IDENTITY") == "$DEPLOY_DIR" && $(folder_project) == "$PROJECT" ]]
+}
 installed() { is_ours && [[ -f $DEPLOY_DIR/compose.env && -f $DEPLOY_DIR/rp-service.env ]]; }
 open_deployment() {
-    installed || die "There is no RP service in $DEPLOY_DIR. Run: sudo bash rp-service.sh install"
+    installed || die "There is no RP service in $DEPLOY_DIR. Run: $(how install)"
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
     read_pairs "$DEPLOY_DIR/release.env" "${RELEASE[@]}"
     check_settings
@@ -292,7 +401,8 @@ problem() {
             fi ;;
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
-        RP_REFRESH_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
+        RP_BACKUP_KEEP) [[ $value =~ $number ]] && ((value <= 365)) || echo 'a number of files, 1-365' ;;
+        RP_REFRESH_TIME|RP_BACKUP_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
     esac
 }
 check_settings() {
@@ -425,7 +535,7 @@ stage() {
     done
     install -m 0444 -- "$RELEASE_FILE" "$STAGE/release.env"
     install -m 0755 -- "$SCRIPT_PATH" "$STAGE/rp-service.sh"
-    pairs "${SETTINGS[@]}" > "$STAGE/rp-service.env"
+    pairs "${SETTINGS[@]}" | grep -vxF -- "$UNSAVED" > "$STAGE/rp-service.env"
     compose_values > "$STAGE/compose.env"
     compose_in "$STAGE" --profile refresh config --quiet || die 'Docker Compose refuses the files of this release. The running service did not change.'
 }
@@ -464,6 +574,8 @@ switch_back() {
     new_stage
     for file in "${GENERATION[@]}"; do cp -p -- "$good/$file" "$STAGE/$file"; done
     publish
+    printf '%s\n' "$UNSAVED" > "$TEMP_DIR/defaults.env"
+    read_pairs "$TEMP_DIR/defaults.env" "${SETTINGS[@]}"
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
     read_keys
     start || die 'The new release does not start, and the last good one does not start again (logs above). See docs/rp-service.md, Way back.'
@@ -471,35 +583,53 @@ switch_back() {
     die 'The new release does not start (log above). The last good release runs again.'
 }
 
-again_time() { printf '%02d:%s' "$(((10#${RP_REFRESH_TIME%:*} + TIMER_AGAIN) % 24))" "${RP_REFRESH_TIME#*:}"; }
+again_time() { printf '%02d:%s' "$(((10#${1%:*} + TIMER_AGAIN) % 24))" "${1#*:}"; }
+night_timer() {
+    printf '%s\n' '[Unit]' "Description=$1" '' '[Timer]' \
+        "OnCalendar=*-*-* $2:00 Asia/Kuala_Lumpur" "OnCalendar=*-*-* $(again_time "$2"):00 Asia/Kuala_Lumpur" \
+        Persistent=true AccuracySec=1min '' '[Install]' WantedBy=timers.target
+}
 unit_text() {
-    local run="ExecStart=/bin/bash $DEPLOY_DIR/rp-service.sh"
-    case $1 in
-        perodua-rp-refresh.service)
-            printf '%s\n' '[Unit]' 'Description=Load the data of the RP service from the App' 'Wants=network-online.target' \
-                'After=network-online.target docker.service' '' '[Service]' Type=oneshot "$run refresh --timer --dir $DEPLOY_DIR" \
+    local run="ExecStart=/bin/bash $DEPLOY_DIR/rp-service.sh" options="$SELECT --dir $DEPLOY_DIR"
+    case ${1#"$PROJECT-"} in
+        refresh.service)
+            printf '%s\n' '[Unit]' "Description=Load the data of $SERVICE from the App" 'Wants=network-online.target' \
+                'After=network-online.target docker.service' '' '[Service]' Type=oneshot "$run refresh --timer$options" \
                 SuccessExitStatus=3 ;;
-        perodua-rp-refresh.timer)
-            printf '%s\n' '[Unit]' 'Description=Load the data of the RP service each night' '' '[Timer]' \
-                "OnCalendar=*-*-* $RP_REFRESH_TIME:00 Asia/Kuala_Lumpur" "OnCalendar=*-*-* $(again_time):00 Asia/Kuala_Lumpur" \
-                Persistent=true AccuracySec=1min '' '[Install]' WantedBy=timers.target ;;
-        perodua-rp-keys.service)
-            printf '%s\n' '[Unit]' 'Description=Read the public keys of the sign-in hub for the RP service' \
-                'After=docker.service' '' '[Service]' Type=oneshot "$run keys --dir $DEPLOY_DIR" ;;
-        perodua-rp-keys.timer)
+        refresh.timer) night_timer "Load the data of $SERVICE each night" "$RP_REFRESH_TIME" ;;
+        keys.service)
+            printf '%s\n' '[Unit]' "Description=Read the public keys of the sign-in hub for $SERVICE" \
+                'After=docker.service' '' '[Service]' Type=oneshot "$run keys$options" ;;
+        keys.timer)
             printf '%s\n' '[Unit]' 'Description=Read the public keys of the sign-in hub each 5 minutes' '' '[Timer]' \
                 'OnCalendar=*:0/5' AccuracySec=10s '' '[Install]' WantedBy=timers.target ;;
+        backup.service)
+            printf '%s\n' '[Unit]' "Description=Back up the data of $SERVICE" 'After=docker.service' '' '[Service]' Type=oneshot \
+                "$run backup --timer$options" SuccessExitStatus=3 ;;
+        backup.timer) night_timer "Back up the data of $SERVICE each night" "$RP_BACKUP_TIME" ;;
     esac
 }
 refresh_off() { [[ -e $DEPLOY_DIR/$CHOICE ]]; }
-install_units() {
-    local unit timers=("${TIMERS[@]}")
-    ! refresh_off || timers=("${TIMERS[1]}")
+backup_on() { [[ -e $DEPLOY_DIR/$BACKUP_CHOICE ]]; }
+choose_units() {
+    UNITS=("$PROJECT-refresh.service" "$PROJECT-refresh.timer" "$PROJECT-keys.service" "$PROJECT-keys.timer")
+    TIMERS=("$PROJECT-refresh.timer" "$PROJECT-keys.timer")
+    backup_on || return 0
+    UNITS+=("$PROJECT-backup.service" "$PROJECT-backup.timer")
+    TIMERS+=("$PROJECT-backup.timer")
+}
+write_units() {
+    local unit
     install -d -m 0755 -- "$UNIT_DIR"
-    for unit in "${UNITS[@]}"; do
+    for unit; do
         unit_text "$unit" > "$TEMP_DIR/$unit"
         install -m 0644 -- "$TEMP_DIR/$unit" "$UNIT_DIR/$unit"
     done
+}
+install_units() {
+    local timers=("${TIMERS[@]}")
+    ! refresh_off || timers=("${TIMERS[@]:1}")
+    write_units "${UNITS[@]}"
     if has_systemd; then
         systemctl daemon-reload
         systemctl enable --quiet "${timers[@]}"
@@ -507,7 +637,7 @@ install_units() {
     else
         warn "systemd does not run here: the timers are in $UNIT_DIR and do not start"
     fi
-    ! refresh_off || printf 'The timer %s stays off by choice. To start it: sudo bash rp-service.sh timer on\n' "${TIMERS[0]}"
+    ! refresh_off || printf 'The timer %s stays off by choice. To start it: %s\n' "${TIMERS[0]}" "$(how 'timer on')"
 }
 stop_timers() { ! has_systemd || systemctl disable --now --quiet "${TIMERS[@]}" 2> /dev/null || true; }
 
@@ -532,7 +662,7 @@ fetch_keys() (
     mv -f -- "$DEPLOY_DIR/keys/.jwks.new" "$DEPLOY_DIR/keys/jwks.json" || return 1
     printf 'Public keys of the hub: %s\n' "$count"
 )
-read_keys() { fetch_keys || warn 'Nobody can sign in until the timer perodua-rp-keys.timer or the command keys reads the keys'; }
+read_keys() { fetch_keys || warn "Nobody can sign in until the timer $PROJECT-keys.timer or the command keys reads the keys"; }
 
 route_line() { printf '%s   %s/   %s   http,rp' "$RP_HOST" "$RP_PREFIX" "$RP_PORT"; }
 route_listed() { grep -qsE "^[[:space:]]*${RP_HOST//./\\.}[[:space:]]+$RP_PREFIX/[[:space:]]+$RP_PORT([[:space:]]|\$)" "$ROUTES_FILE"; }
@@ -546,19 +676,21 @@ plan() {
     done
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
     printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
-        "$RP_REFRESH_TIME" "$(again_time)"
+        "$RP_REFRESH_TIME" "$(again_time "$RP_REFRESH_TIME")"
     ! refresh_off || printf '  keep the timer %s off, by choice\n' "${TIMERS[0]}"
+    ! backup_on || printf '  back up at %s KL, and at %s KL when the backup is still missing\n' "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
     printf 'Nothing was changed.\n'
 }
 
 cmd_deploy() {
-    local image
+    local image old
     lock
     no_roll
+    if old=$(old_neighbour); then die "$old Nothing was changed."; fi
     if [[ $COMMAND == update ]]; then
-        installed || die "There is no RP service in $DEPLOY_DIR. Run: sudo bash rp-service.sh install"
+        installed || die "There is no RP service in $DEPLOY_DIR. Run: $(how install)"
     elif installed; then
-        die "There is an RP service in $DEPLOY_DIR. Run: sudo bash rp-service.sh update"
+        die "There is an RP service in $DEPLOY_DIR. Run: $(how update)"
     elif ! is_ours && [[ -e $DEPLOY_DIR ]] && [[ ! -d $DEPLOY_DIR || -n $(ls -A -- "$DEPLOY_DIR") ]]; then
         die "$DEPLOY_DIR is not empty and not a folder of this script"
     fi
@@ -575,7 +707,7 @@ cmd_deploy() {
         return 0
     fi
     install -d -m 0700 -- "$DEPLOY_DIR"
-    is_ours || printf 'DIR=%s\n' "$DEPLOY_DIR" > "$DEPLOY_DIR/$IDENTITY"
+    is_ours || identity > "$DEPLOY_DIR/$IDENTITY"
     install -d -m 0755 -- "$DEPLOY_DIR/keys"
     install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$DEPLOY_DIR/archives" "$DEPLOY_DIR/reports"
     list_images
@@ -589,18 +721,19 @@ cmd_deploy() {
     save_good
     install_units
     printf 'The RP service of commit %s runs on http://127.0.0.1:%s%s/ (this server only).\n' "${RP_COMMIT:0:12}" "$RP_PORT" "$RP_PREFIX"
-    [[ -f $DEPLOY_DIR/last-refresh ]] || printf 'Next: sudo bash rp-service.sh refresh (the pages have no data yet)\n'
-    (($(user_count))) || printf 'Next: sudo bash rp-service.sh allow FILE (nobody can sign in yet)\n'
+    [[ -f $DEPLOY_DIR/last-refresh ]] || printf 'Next: %s (the pages have no data yet)\n' "$(how refresh)"
+    (($(user_count))) || printf 'Next: %s (nobody can sign in yet)\n' "$(how 'allow FILE')"
     route_listed || printf 'Next: add this line to %s, then run: sudo bash https.sh apply\n  %s\n' "$ROUTES_FILE" "$(route_line)"
 }
 
-last() { [[ ! -f $DEPLOY_DIR/last-refresh ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/last-refresh"; }
+last() { [[ ! -f $DEPLOY_DIR/$RECORD ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/$RECORD"; }
 record() {
-    local file=$DEPLOY_DIR/last-refresh good ended
+    local file=$DEPLOY_DIR/$RECORD good ended
     ended=$(now)
     good=$(last GOOD)
     [[ $1 != "done" ]] || good=$ended
     printf 'RESULT=%s\nSTARTED=%s\nENDED=%s\nEXIT=%s\nGOOD=%s\n' "$1" "$2" "$ended" "$3" "$good" > "$file.$$"
+    [[ -z ${4:-} ]] || printf 'FILE=%s\n' "$4" >> "$file.$$"
     mv -f -- "$file.$$" "$file"
 }
 fresh() {
@@ -625,13 +758,8 @@ data_text() {
     fi
 }
 cmd_refresh() {
-    local code=0 started file reason report=last.json extra=() LIMIT=(until_end) state='' cause
-    started=$(now)
-    if ((TIMER)) && ! open_lock "$TIMER_WAIT"; then
-        if installed && ((DRY_RUN == 0)) && [[ $(last RESULT) != running ]]; then record skipped "$started" 3; fi
-        busy 'Another rp-service.sh command runs for a long time. The refresh did not start, and the running data stays.'
-    fi
-    ((TIMER)) || lock
+    local code=0 started reason report=last.json extra=() LIMIT=(until_end) state='' cause
+    take_lock 'The refresh did not start, and the running data stays.'
     started=$(now)
     open_deployment
     if ((TIMER)) && fresh; then
@@ -639,16 +767,8 @@ cmd_refresh() {
         return 0
     fi
     if ((DRY_RUN)); then report=check.json extra=(--dry-run); fi
-    if file=$(roll_lock); then
-        ((DRY_RUN)) || record skipped "$started" 3
-        busy "A roll holds $file. The refresh did not start, and the running data stays."
-    fi
-    database_runs || code=$?
-    if ((code)); then
-        ((DRY_RUN)) || record failed "$started" 1
-        ((code != NO_ANSWER)) || die 'Docker does not answer: the refresh did not start. Correct Docker, then run refresh again.'
-        die 'The database of the RP service does not run: the refresh did not start. Run: sudo bash rp-service.sh update'
-    fi
+    hold_loads "$started" 'The refresh did not start, and the running data stays.'
+    need_database "$started" refresh
     ((DRY_RUN)) || record running "$started" ''
     END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     drop_unfinished
@@ -691,12 +811,301 @@ cmd_refresh() {
     printf 'The RP service shows the data of %s.\n' "$started"
 }
 
+in_db() { compose exec -T db "$@"; }
+rp_sql() {
+    in_db psql --username rp_owner --dbname "$1" --no-psqlrc --quiet --tuples-only --no-align --field-separator ' ' --set ON_ERROR_STOP=1
+}
+mark_text() { printf '%s\n' "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'rp'"; }
+new_database_text() {
+    cat <<'SQL'
+SELECT format('CREATE DATABASE rp_restore TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L;',
+    pg_encoding_to_char(encoding), datcollate, datctype) FROM pg_database WHERE datname = 'rp';
+SELECT format('COMMENT ON DATABASE rp_restore IS %L;', shobj_description(oid, 'pg_database')) FROM pg_database WHERE datname = 'rp';
+SQL
+}
+rows_text() {
+    cat <<'SQL'
+SELECT format('SELECT %L, count(*) FROM %I.%I', format('%I.%I', n.nspname, c.relname), n.nspname, c.relname)
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind = 'r' AND n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' \gexec
+SQL
+}
+swap_text() {
+    cat <<'SQL'
+BEGIN;
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+WHERE datname IN ('rp', 'rp_previous', 'rp_restore') AND pid <> pg_backend_pid();
+SELECT format('COMMENT ON DATABASE rp IS %L', shobj_description(n.oid, 'pg_database'))
+FROM pg_database n, pg_database o
+WHERE n.datname = 'rp_restore' AND o.datname = 'rp' AND shobj_description(o.oid, 'pg_database') IS NULL \gexec
+SELECT 'ALTER DATABASE rp_previous RENAME TO rp_retired' FROM pg_database WHERE datname = 'rp_previous' \gexec
+SELECT 'ALTER DATABASE rp RENAME TO rp_previous' FROM pg_database WHERE datname = 'rp' \gexec
+ALTER DATABASE rp_restore RENAME TO rp;
+COMMIT;
+SQL
+}
+archives_text() {
+    cat <<'SQL'
+SELECT 'SELECT DISTINCT hash FROM rp.archive WHERE hash ~ ''^[0-9a-f]{64}$''' WHERE to_regclass('rp.archive') IS NOT NULL \gexec
+SQL
+}
+sign_out_text() {
+    cat <<'SQL'
+SELECT 'UPDATE rp.credential c SET revoked_at = clock_timestamp() FROM rp.hub_account a
+    WHERE (c.workspace_id, c.principal_id) = (a.workspace_id, a.actor_id) AND c.revoked_at IS NULL'
+WHERE to_regclass('rp.hub_account') IS NOT NULL \gexec
+SQL
+}
+databases() { rp_sql postgres <<<"SELECT datname FROM pg_database WHERE datname IN ('rp', 'rp_previous', 'rp_retired', 'rp_restore')"; }
+archive_names() { archives_text | rp_sql "$1"; }
+drop_archives() {
+    local found used='' name
+    found=$(databases) || return 1
+    for name in rp rp_previous; do
+        grep -qxF -- "$name" <<< "$found" || continue
+        used+=$(archive_names "$name")$'\n' || return 1
+    done
+    for name; do
+        grep -qxF -- "$name" <<< "$used" || rm -f -- "${DEPLOY_DIR:?}/archives/${name:?}.sqlite"
+    done
+}
+drop_restored() {
+    local role LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    {
+        printf '%s\n' "$LEFTOVER"
+        for role in "${NEW_ROLES[@]}"; do printf 'DROP ROLE IF EXISTS %s;\n' "$role"; done
+    } | rp_sql postgres
+}
+retire() {
+    local found names=()
+    found=$(databases) || return 1
+    grep -qxF rp_retired <<< "$found" || return 0
+    found=$(archive_names rp_retired) || return 1
+    [[ -z $found ]] || mapfile -t names <<< "$found"
+    rp_sql postgres <<< 'DROP DATABASE rp_retired WITH (FORCE)' || return 1
+    ((${#names[@]} == 0)) || drop_archives "${names[@]}"
+}
+new_copy() {
+    COPY=$1
+    rm -rf -- "${COPY:?}"
+    install -d -m 0700 -- "$COPY"
+}
+backup_names() {
+    [[ ! -d $DEPLOY_DIR/$BACKUPS ]] \
+        || find "$DEPLOY_DIR/$BACKUPS" -maxdepth 1 -type f -name "$PROJECT-[0-9]*.tar.gz" -printf '%f\n' | sort -r
+}
+has_backups() { [[ -d $DEPLOY_DIR/$BACKUPS && -n $(find "$DEPLOY_DIR/$BACKUPS/" -mindepth 1 -maxdepth 1 ! -name .new -print -quit) ]]; }
+
+write_backup() {
+    local target=$1 name names
+    in_db pg_dump --username rp_owner --no-password --dbname rp --format custom > "$COPY/database.dump" < /dev/null || return 1
+    in_db pg_dumpall --username rp_owner --no-password --roles-only --no-role-passwords > "$COPY/roles.sql" < /dev/null || return 1
+    new_database_text | rp_sql postgres > "$COPY/database.sql" || return 1
+    in_db pg_restore --data-only --file=- < "$COPY/database.dump" | python3 "$CHECKS" rows > "$COPY/rows" || return 1
+    names=$(archive_names rp) || return 1
+    install -d -m 0700 -- "$COPY/archives" || return 1
+    for name in $names; do
+        if [[ -f $DEPLOY_DIR/archives/$name.sqlite ]]; then
+            ln -- "$DEPLOY_DIR/archives/$name.sqlite" "$COPY/archives/$name.sqlite" || return 1
+        else
+            warn "The archive $name.sqlite is not in $DEPLOY_DIR/archives. The backup does not have it"
+        fi
+    done
+    printf 'PROJECT=%s\nSOURCE=%s\nCOMMIT=%s\nTAKEN=%s\n' "$PROJECT" "$RP_SOURCE_DATABASE" "$RP_COMMIT" "$(now)" > "$COPY/about" || return 1
+    (cd -- "$COPY" && find "${BACKUP_FILES[@]}" archives -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS) || return 1
+    tar -czf "$COPY/file" -C "$COPY" "${BACKUP_FILES[@]}" archives SHA256SUMS || return 1
+    mv -- "$COPY/file" "$target"
+}
+prune_backups() {
+    local name
+    while IFS= read -r name; do
+        rm -f -- "${DEPLOY_DIR:?}/${BACKUPS:?}/${name:?}"
+    done < <(backup_names | tail -n "+$((RP_BACKUP_KEEP + 1))")
+}
+cmd_backup() {
+    local started reason mark name folder=$DEPLOY_DIR/$BACKUPS RECORD=last-backup LIMIT=(till_end)
+    take_lock 'The backup did not start.'
+    started=$(now)
+    open_deployment
+    if ((TIMER)) && fresh; then
+        printf 'The last good backup ended %s. The timer has nothing to do.\n' "$(last GOOD)"
+        return 0
+    fi
+    hold_loads "$started" 'The backup did not start.'
+    need_database "$started" backup
+    END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
+    reason=$(disk_problem "$DEPLOY_DIR")
+    [[ -z $reason ]] || give_up failed "$started" 1 "$reason. The backup did not start. Free some space, or change RP_FREE_DISK"
+    mark=$(mark_text | rp_sql postgres) || give_up failed "$started" 1 'The RP database does not answer (above). The backup did not start.'
+    [[ -n $mark ]] || give_up failed "$started" 1 "The RP database has no data yet. The backup did not start. Run: $(how refresh)"
+    name=$PROJECT-$(date +%Y%m%d-%H%M%S).tar.gz
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: backup would write %s/%s and keep the newest %s files. Nothing was changed.\n' "$folder" "$name" "$RP_BACKUP_KEEP"
+        return 0
+    fi
+    record running "$started" ''
+    install -d -m 0700 -- "$folder"
+    new_copy "$folder/.new"
+    write_backup "$folder/$name" || give_up failed "$started" 1 'The backup failed (above). The older backups stay.'
+    record "done" "$started" 0 "$name"
+    prune_backups
+    printf 'The backup is %s/%s (%s bytes).\n' "$folder" "$name" "$(stat -c %s -- "$folder/$name")"
+}
+
+about() { sed -n "s/^$1=//p" "$COPY/about"; }
+open_backup() {
+    local file=$1 name
+    tar -xzf "$file" -C "$COPY" --no-same-owner || return 1
+    for name in "${BACKUP_FILES[@]}"; do
+        if ! grep -qsE "^[0-9a-f]{64}  $name\$" "$COPY/SHA256SUMS"; then
+            printf 'ERROR: %s is not a backup of the RP service: it has no %s\n' "$file" "$name" >&2
+            return 1
+        fi
+    done
+    if ! (cd -- "$COPY" && sha256sum --quiet --strict --check SHA256SUMS); then
+        printf 'ERROR: %s changed after the backup\n' "$file" >&2
+        return 1
+    fi
+    if [[ $(about PROJECT) != "$PROJECT" || $(about SOURCE) != "$RP_SOURCE_DATABASE" ]]; then
+        printf 'ERROR: %s is from the project %s with the database %s, and this service is %s with %s\n' "$file" "$(about PROJECT)" \
+            "$(about SOURCE)" "$PROJECT" "$RP_SOURCE_DATABASE" >&2
+        return 1
+    fi
+}
+load_backup() {
+    local found roles=()
+    if ! remove_runs; then
+        printf 'ERROR: The container of an earlier run could not be stopped. Correct Docker\n' >&2
+        return 1
+    fi
+    MADE=1
+    drop_restored || return 1
+    found=$(rp_sql postgres <<< 'SELECT rolname FROM pg_roles') || return 1
+    mapfile -t roles <<< "$found"
+    python3 "$CHECKS" roles "$COPY/roles.sql" "${roles[@]}" > "$COPY/new-roles.sql" || return 1
+    mapfile -t NEW_ROLES < <(sed -n 's/^CREATE ROLE \([a-z0-9_]*\).*/\1/p' "$COPY/new-roles.sql")
+    rp_sql postgres < "$COPY/new-roles.sql" || return 1
+    rp_sql postgres < "$COPY/database.sql" || return 1
+    in_db pg_restore --username rp_owner --no-password --dbname rp_restore --exit-on-error < "$COPY/database.dump" || return 1
+    rows_text | rp_sql rp_restore | sort > "$COPY/restored" || return 1
+    sort -- "$COPY/rows" > "$COPY/wanted" || return 1
+    if ! cmp -s -- "$COPY/wanted" "$COPY/restored"; then
+        printf 'ERROR: The new database does not have the rows of the backup. The first differences (table and rows):\n' >&2
+        comm -3 -- "$COPY/wanted" "$COPY/restored" | head -n 6 >&2
+        return 1
+    fi
+    printf 'The new database has the rows of the backup in %s tables.\n' "$(grep -c . "$COPY/wanted")"
+    rp_sql rp_restore <<< 'ANALYZE' || return 1
+    if ! run_once --env 'RP_ADMIN_DSN=host=db dbname=rp_restore user=rp_owner passfile=/run/rp/pgpass' migrate || [[ -n $LEFT ]]; then
+        printf 'ERROR: The running release does not take the new database, or its container could not be stopped\n' >&2
+        return 1
+    fi
+    sign_out_text | rp_sql rp_restore
+}
+swapped() {
+    local found
+    found=$(databases) || return 1
+    ! grep -qxF rp_restore <<< "$found"
+}
+swap_in() {
+    local file name attempt names=()
+    retire || return 1
+    for file in "$COPY"/archives/*.sqlite; do
+        name=${file##*/}
+        [[ -f $file && ! -e $DEPLOY_DIR/archives/$name ]] || continue
+        names+=("${name%.sqlite}")
+        if ! install -m 0600 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$file" "$DEPLOY_DIR/archives/$name"; then
+            drop_archives "${names[@]}" || true
+            return 1
+        fi
+    done
+    for ((attempt = 1; attempt <= SWAP_ATTEMPTS; attempt++)); do
+        if swap_text | rp_sql postgres > /dev/null 2> "$TEMP_DIR/swap.log" || swapped; then return 0; fi
+        ! over || break
+        sleep 1
+    done
+    tail -n 5 "$TEMP_DIR/swap.log" >&2
+    ((${#names[@]} == 0)) || drop_archives "${names[@]}" || true
+    return 1
+}
+cmd_restore() {
+    local started file=${ARGS[0]} name reason work='The restore' stays='The running data stays.' RECORD=last-restore LIMIT=(till_end)
+    lock
+    started=$(now)
+    open_deployment
+    [[ $file == */* || -f $file ]] || file=$DEPLOY_DIR/$BACKUPS/$file
+    [[ -f $file && -r $file ]] || die "Cannot read $file. The restore did not start. $stays"
+    name=${file##*/}
+    hold_loads "$started" "The restore did not start. $stays"
+    need_database "$started" restore
+    END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
+    reason=$(disk_problem "$DEPLOY_DIR")
+    [[ -z $reason ]] || give_up failed "$started" 1 "$reason. The restore did not start. $stays Free some space, or change RP_FREE_DISK"
+    if ((DRY_RUN)); then work='The check of the backup'; else record running "$started" '' "$name"; fi
+    new_copy "$DEPLOY_DIR/.restore"
+    if ! open_backup "$file" || ! load_backup; then
+        ((DRY_RUN)) || record failed "$started" 1 "$name"
+        die "$work failed (above). $stays"
+    fi
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: the backup %s is correct in a new database, and that database is removed again. The running data did not change.\n' "$file"
+        return 0
+    fi
+    LEAST=$CALL_SECONDS
+    if ! swap_in; then
+        record failed "$started" 1 "$name"
+        die "$work failed in its last step (above). $stays"
+    fi
+    MADE=0
+    record "done" "$started" 0 "$name"
+    retire || warn 'An old database stays on the disk until the next refresh'
+    [[ $(answer) == 401 ]] || warn "The RP service does not give its usual answer. Run: $(how status)"
+    printf 'The RP service shows the data of the backup of %s. The data before the restore stays in the database rp_previous until the next refresh.\n' \
+        "$(about TAKEN)"
+}
+
+cmd_backup_timer() {
+    local timer=$1 service=0
+    if [[ ${ARGS[0]} == off ]]; then
+        if has_systemd && [[ -f $UNIT_DIR/$timer ]]; then
+            systemctl disable --now --quiet "$timer" || die "The timer $timer did not stop. The choice did not change."
+            systemctl clean --what=state "$timer" 2> /dev/null || true
+        fi
+        rm -f -- "${DEPLOY_DIR:?}/${BACKUP_CHOICE:?}" "${UNIT_DIR:?}/${timer:?}" "${UNIT_DIR:?}/${PROJECT:?}-backup.service"
+        ! has_systemd || systemctl daemon-reload
+        printf 'The timer %s is off, also after an update. To start it: %s\n' "$timer" "$(how 'timer on backup')"
+        return 0
+    fi
+    database_runs || service=$?
+    ((service != NO_ANSWER)) || die 'Docker does not answer. The choice did not change.'
+    : > "$DEPLOY_DIR/$BACKUP_CHOICE"
+    if ((service)); then
+        printf 'The RP service is stopped. The choice is saved, and update starts the timer %s.\n' "$timer"
+        return 0
+    fi
+    write_units "$PROJECT-backup.service" "$timer"
+    if has_systemd; then
+        systemctl daemon-reload
+        if ! systemctl enable --now --quiet "$timer"; then
+            rm -f -- "${DEPLOY_DIR:?}/${BACKUP_CHOICE:?}"
+            die "The timer $timer did not start. The choice did not change."
+        fi
+    else
+        warn "systemd does not run the timer $timer here: only the choice is saved"
+    fi
+    printf 'The timer %s is on: at %s KL, and at %s KL when the backup is still missing.\n' "$timer" "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
+}
 cmd_timer() {
     local timer=${TIMERS[0]} known=0 service=0
+    [[ ${ARGS[1]:-refresh} == refresh ]] || timer=$PROJECT-backup.timer
     lock
     open_deployment
     if ((DRY_RUN)); then
         printf 'DRY-RUN: timer %s would switch the timer %s %s. Nothing was changed.\n' "${ARGS[0]}" "$timer" "${ARGS[0]}"
+        return 0
+    fi
+    if [[ $timer == "$PROJECT-backup.timer" ]]; then
+        cmd_backup_timer "$timer"
         return 0
     fi
     if [[ ${ARGS[0]} == on ]]; then
@@ -712,7 +1121,7 @@ cmd_timer() {
     if [[ ${ARGS[0]} == off ]]; then
         ((known == 0)) || systemctl disable --now --quiet "$timer" || die "The timer $timer did not stop. The choice was not saved."
         : > "$DEPLOY_DIR/$CHOICE"
-        printf 'The timer %s is off by choice, also after an update. To start it: sudo bash rp-service.sh timer on\n' "$timer"
+        printf 'The timer %s is off by choice, also after an update. To start it: %s\n' "$timer" "$(how 'timer on')"
         return 0
     fi
     ((known == 0)) || systemctl enable --now --quiet "$timer" || die "The timer $timer did not start. The choice did not change."
@@ -726,7 +1135,7 @@ cmd_allow() {
     open_deployment
     [[ -f ${ARGS[0]} && -r ${ARGS[0]} ]] || die "Cannot read ${ARGS[0]}"
     list=$(python3 "$CHECKS" subjects "${ARGS[0]}") || die 'The list was not loaded. The present list stays.'
-    database_runs || die 'The database of the RP service does not run: the present list stays. Run: sudo bash rp-service.sh update'
+    database_runs || die "The database of the RP service does not run: the present list stays. Run: $(how update)"
     before=$(user_count)
     after=$(tr ',' '\n' <<< "$list" | grep -c .)
     if ((DRY_RUN)); then
@@ -763,7 +1172,7 @@ cmd_keys() {
 cmd_hub_entry() {
     [[ ! -t 0 ]] || usage_error 'hub-entry needs the present value of the parameter on the standard input'
     [[ ! -d $DEPLOY_DIR || ( -r $DEPLOY_DIR && -x $DEPLOY_DIR ) ]] \
-        || die "Cannot read the saved settings in $DEPLOY_DIR. Run: sudo bash rp-service.sh hub-entry"
+        || die "Cannot read the saved settings in $DEPLOY_DIR. Run: $(how hub-entry)"
     if installed 2> /dev/null; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     [[ -z $CONFIG ]] || read_pairs "$CONFIG" "${SETTINGS[@]}"
     check_settings
@@ -771,9 +1180,9 @@ cmd_hub_entry() {
     python3 "$CHECKS" hub-entry "$RP_HOST" "$RP_PREFIX"
 }
 
-refresh_text() {
+record_text() {
     local result started ended good
-    [[ -f $DEPLOY_DIR/last-refresh ]] || { printf 'none yet'; return 0; }
+    [[ -f $DEPLOY_DIR/$RECORD ]] || { printf 'none yet'; return 0; }
     result=$(last RESULT) started=$(last STARTED) ended=$(last ENDED) good=$(last GOOD)
     if [[ $result != running ]]; then
         printf '%s, %s to %s' "$result" "$started" "$ended"
@@ -783,6 +1192,17 @@ refresh_text() {
         printf 'runs since %s' "$started"
     fi
     [[ $result == "done" ]] || printf '; the last good one ended %s' "${good:-never}"
+}
+backup_text() {
+    local RECORD=last-backup count
+    record_text
+    count=$(backup_names | grep -c . || true)
+    ((count == 0)) || printf '; files in %s: %s' "$DEPLOY_DIR/$BACKUPS" "$count"
+}
+restore_text() {
+    local RECORD=last-restore
+    record_text
+    printf '; file %s' "$(last FILE)"
 }
 timer_text() {
     if [[ $1 == "${TIMERS[0]}" ]] && refresh_off; then
@@ -813,8 +1233,11 @@ cmd_status() {
     printf 'Users:    %s may sign in\n' "$(user_count)"
     name_other_list
     printf 'Source:   database %s of the App in %s, company %s\n' "$RP_SOURCE_DATABASE" "$RP_APP_DIR" "$RP_COMPANY"
-    printf 'Refresh:  %s\n' "$(refresh_text)"
+    printf 'Refresh:  %s\n' "$(record_text)"
+    printf 'Backup:   %s\n' "$(backup_text)"
+    [[ ! -f $DEPLOY_DIR/last-restore ]] || printf 'Restore:  %s\n' "$(restore_text)"
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
+    backup_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-backup.timer"
     printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
         "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY"
     reason=$(disk_problem "$DEPLOY_DIR")
@@ -833,11 +1256,11 @@ cmd_stop() {
     fi
     stop_timers
     ((${#ids[@]} == 0)) || docker stop "${ids[@]}" > /dev/null
-    printf 'The RP service is stopped. To start it: sudo bash rp-service.sh update\n'
+    printf 'The RP service is stopped. To start it: %s\n' "$(how update)"
 }
 
 cmd_uninstall() {
-    local ids=() networks=() volumes=() images=() file image kept
+    local ids=() networks=() volumes=() images=() file image kept safe=''
     lock
     is_ours || die "There is no RP service in $DEPLOY_DIR"
     mapfile -t ids < <(project_items ps --all --quiet)
@@ -846,15 +1269,16 @@ cmd_uninstall() {
     [[ ! -f $DEPLOY_DIR/images ]] || mapfile -t images < "$DEPLOY_DIR/images"
     kept="The data volumes, the archives, the user list and the settings stay in Docker and in $DEPLOY_DIR."
     ((PURGE == 0)) || kept="It also removes ${#volumes[@]} data volumes, the archives, the user list, the settings and the images of this service."
+    ! has_backups || safe=" The backups stay in $DEPLOY_DIR/$BACKUPS."
     if ((DRY_RUN)); then
-        printf 'DRY-RUN: uninstall would remove %s containers, %s networks, the timers and the program files. %s Nothing was changed.\n' \
-            "${#ids[@]}" "${#networks[@]}" "$kept"
+        printf 'DRY-RUN: uninstall would remove %s containers, %s networks, the timers and the program files. %s%s Nothing was changed.\n' \
+            "${#ids[@]}" "${#networks[@]}" "$kept" "$safe"
         return 0
     fi
     [[ $CONFIRM == "$PROJECT" ]] || usage_error "uninstall needs --confirm $PROJECT. Nothing was changed"
     if [[ -f $DEPLOY_DIR/rp-service.env ]]; then read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"; fi
     stop_timers
-    ! has_systemd || systemctl clean --what=state "${TIMERS[0]}" 2> /dev/null || true
+    ! has_systemd || systemctl clean --what=state "${TIMERS[0]}" "${TIMERS[@]:2}" 2> /dev/null || true
     for file in "${UNITS[@]}"; do rm -f -- "${UNIT_DIR:?}/${file:?}"; done
     if has_systemd; then
         systemctl daemon-reload
@@ -868,17 +1292,21 @@ cmd_uninstall() {
     if ((PURGE)); then
         ((${#volumes[@]} == 0)) || docker volume rm "${volumes[@]}" > /dev/null
         for image in "${images[@]}"; do
-            ! have_image "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
+            ! have_image "$image" || neighbour_has "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
         done
-        rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports"
-        for file in subjects last-refresh images rp-service.env "$CHOICE" "$IDENTITY"; do rm -f -- "${DEPLOY_DIR:?}/${file:?}"; done
+        rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports" "${DEPLOY_DIR:?}/${BACKUPS:?}/.new"
+        for file in subjects last-refresh last-restore images rp-service.env "$CHOICE" "$BACKUP_CHOICE"; do
+            rm -f -- "${DEPLOY_DIR:?}/${file:?}"
+        done
+        rmdir -- "$DEPLOY_DIR/$BACKUPS" 2> /dev/null || true
+        [[ -e $DEPLOY_DIR/$BACKUPS ]] || rm -f -- "${DEPLOY_DIR:?}/last-backup" "${DEPLOY_DIR:?}/${IDENTITY:?}"
     fi
     for file in "${GENERATION[@]}"; do
         [[ $file == rp-service.env ]] || rm -f -- "${DEPLOY_DIR:?}/${file:?}"
     done
-    rm -rf -- "${DEPLOY_DIR:?}/${LAST_GOOD:?}" "${DEPLOY_DIR:?}/.stage" "${DEPLOY_DIR:?}/keys"
+    rm -rf -- "${DEPLOY_DIR:?}/${LAST_GOOD:?}" "${DEPLOY_DIR:?}/.stage" "${DEPLOY_DIR:?}/.restore" "${DEPLOY_DIR:?}/keys"
     rmdir -- "$DEPLOY_DIR" 2> /dev/null || true
-    printf 'Removed the RP service. %s\n' "$(if ((PURGE)); then echo 'Its data is removed too.'; else printf '%s' "$kept"; fi)"
+    printf 'Removed the RP service. %s%s\n' "$(if ((PURGE)); then echo 'Its data is removed too.'; else printf '%s' "$kept"; fi)" "$safe"
     ! route_listed || printf 'Next: remove the line of %s%s/ from %s, then run: sudo bash https.sh apply\n' "$RP_HOST" "$RP_PREFIX" "$ROUTES_FILE"
     printf 'Next: remove the client rp from perodua_client_stable.oidc_clients of the hub\n'
 }
@@ -889,13 +1317,14 @@ shift
 case $COMMAND in -h|--help|help) usage; exit 0 ;; esac
 while (($#)); do
     case $1 in
-        --config|--release|--confirm|--dir|--unit-dir)
+        --config|--release|--confirm|--project|--dir|--unit-dir)
             (($# >= 2)) || usage_error "Missing value for $1"
             case $1 in
                 --config) CONFIG=$2 ;;
                 --release) RELEASE_FILE=$2 ;;
                 --confirm) CONFIRM=$2 ;;
-                --dir) DEPLOY_DIR=$2 ;;
+                --project) PROJECT=$2 ;;
+                --dir) DEPLOY_DIR=${2:-.} ;;
                 --unit-dir) UNIT_DIR=$2 ;;
             esac
             GIVEN+=("$1")
@@ -922,13 +1351,13 @@ esac
 allowed() {
     local option
     for option in "${GIVEN[@]}"; do
-        [[ " --dir --unit-dir $* " == *" $option "* ]] || usage_error "$option does not belong to $COMMAND"
+        [[ " --project --dir --unit-dir $* " == *" $option "* ]] || usage_error "$option does not belong to $COMMAND"
     done
 }
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
-    refresh) allowed --dry-run --timer ;;
-    keys|stop|allow|timer) allowed --dry-run ;;
+    refresh|backup) allowed --dry-run --timer ;;
+    keys|stop|allow|timer|restore) allowed --dry-run ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
     uninstall) allowed --confirm --purge --dry-run ;;
@@ -936,16 +1365,24 @@ case $COMMAND in
 esac
 if [[ $COMMAND == allow ]]; then
     ((${#ARGS[@]} == 1)) || usage_error 'allow needs one file with the numbers of the users'
+elif [[ $COMMAND == restore ]]; then
+    ((${#ARGS[@]} == 1)) || usage_error 'restore needs one file of the command backup'
 elif [[ $COMMAND == timer ]]; then
-    [[ ${#ARGS[@]} -eq 1 && ${ARGS[0]} =~ ^(on|off)$ ]] || usage_error 'timer needs on or off'
+    [[ ${#ARGS[@]} -le 2 && ${ARGS[0]:-} =~ ^(on|off)$ && ${ARGS[1]:-refresh} =~ ^(refresh|backup)$ ]] \
+        || usage_error 'timer needs on or off, and then refresh (the default) or backup'
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
 fi
+choose_project
 for name in "$DEPLOY_DIR" "$UNIT_DIR"; do
     [[ $name =~ ^/[A-Za-z0-9._/-]+$ && ! -L ${name%/} ]] || usage_error "$name must be an absolute path of letters, digits and . _ - /, and not a symbolic link"
 done
 DEPLOY_DIR=$(realpath -m -- "$DEPLOY_DIR") UNIT_DIR=$(realpath -m -- "$UNIT_DIR")
 [[ $DEPLOY_DIR == /*/* && $UNIT_DIR != / ]] || usage_error '--dir must be a folder below another folder, such as /opt/perodua-rp'
+if [[ -r $DEPLOY_DIR/$IDENTITY && $(folder_project) != "$PROJECT" ]]; then
+    usage_error "The folder $DEPLOY_DIR belongs to the project $(folder_project), not to $PROJECT: give the --project and the --dir of one service"
+fi
+choose_units
 [[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ && $TIMER_WAIT =~ ^[0-9]{1,4}$ ]] \
     || usage_error 'PERODUA_RP_WAIT, PERODUA_RP_UP and PERODUA_RP_TIMER_WAIT must be a number of seconds'
 [[ $MINUTE =~ ^[1-9][0-9]{0,3}$ && $CALL_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] \
@@ -967,6 +1404,8 @@ case $COMMAND in
     install|update) cmd_deploy ;;
     status) cmd_status ;;
     refresh) cmd_refresh ;;
+    backup) cmd_backup ;;
+    restore) cmd_restore ;;
     timer) cmd_timer ;;
     keys) cmd_keys ;;
     allow) cmd_allow ;;

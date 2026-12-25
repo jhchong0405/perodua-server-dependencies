@@ -43,6 +43,10 @@ def main(action):
             conn.execute("CREATE SCHEMA IF NOT EXISTS kit_check")
             conn.execute("CREATE TABLE IF NOT EXISTS kit_check.subject(name text)")
             conn.execute("CREATE TABLE IF NOT EXISTS kit_check.part(id int)")
+            conn.execute("CREATE SCHEMA IF NOT EXISTS rp")
+            conn.execute("CREATE TABLE IF NOT EXISTS rp.archive(hash text)")
+            conn.execute("GRANT USAGE ON SCHEMA rp TO rp_app")
+            conn.execute("GRANT SELECT ON rp.archive TO rp_app")
         access(conn)
 
 

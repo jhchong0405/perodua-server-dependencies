@@ -7,6 +7,13 @@ server {
         }
         alias /hub/jwks.json;
     }
+    location = /uat/uiux/api/oidc/jwks {
+        default_type application/json;
+        if ($http_host != stgiss.perodua.com.my) {
+            return 404;
+        }
+        alias /hub/jwks.json;
+    }
     location / {
         return 404;
     }

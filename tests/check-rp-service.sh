@@ -15,6 +15,8 @@ stages application and refresh. With them the good refresh is left out, because 
 the App is not real, and the failed refresh must keep the same database.
 RP_CHECK_WAIT, RP_CHECK_UP and RP_CHECK_LIMIT give the seconds for an answer, for a start and
 for one command (120, 240, 900). A server uses 180 and 900: use them on a busy Mac.
+A second service (--project perodua-rp-uat) with an App of its own runs beside the first one.
+The backup and the restore run on it, and the first one must not change.
 Each Docker resource has the name kit-rp-check-* and is removed at the end.
 It prints PASS or FAIL for each check and exits 1 when one fails.
 TEXT
@@ -28,6 +30,7 @@ REG=$NAME-registry ENGINE=$NAME-engine SOURCE=$NAME-source NETWORK=$NAME-net
 PORT=5056 REPO=localhost:5056/kit-rp-check
 COMMIT_A=$(printf 'a%.0s' {1..40}) COMMIT_B=$(printf 'b%.0s' {1..40}) COMMIT_C=$(printf 'c%.0s' {1..40}) COMMIT_D=$(printf 'd%.0s' {1..40})
 HOST=stgiss.perodua.com.my
+UAT=perodua-rp-uat UAT_DIR=/opt/perodua-rp-uat
 ROWS="SELECT coalesce(string_agg(id::text,',' ORDER BY id),'') FROM kit_check.part"
 if [[ -n ${RP_CHECK_SERVICE:-} ]]; then ROWS="SELECT oid FROM pg_database WHERE datname='rp'"; fi
 NOT_VALID='SELECT datname FROM pg_database WHERE datconnlimit=-2'
@@ -62,10 +65,20 @@ run() {
     ALL_OUTPUT+=$OUT$'\n'
 }
 service() { run env PERODUA_RP_WAIT="${RP_CHECK_WAIT:-120}" PERODUA_RP_UP="${RP_CHECK_UP:-240}" timeout "${RP_CHECK_LIMIT:-900}" bash /kit/scripts/rp-service.sh "$@" --unit-dir /root/units; }
-container() { server docker ps -q --filter label=com.docker.compose.project=perodua-rp --filter "label=com.docker.compose.service=$1"; }
-rows() { server docker exec "$(container db)" psql -U rp_owner -d rp -Atc "$ROWS"; }
+uat() { service "$@" --project "$UAT"; }
+container() { server docker ps -q --filter "label=com.docker.compose.project=${2:-perodua-rp}" --filter "label=com.docker.compose.service=$1"; }
+rows() { server docker exec "$(container db "${1:-perodua-rp}")" psql -U rp_owner -d rp -Atc "$ROWS"; }
 maintain() { server docker exec "$(container db)" psql -U rp_owner -d postgres -qAtc "$1"; }
-source_sql() { docker exec "$SOURCE" psql -U postgres -d demo -qAtc "$1" < /dev/null; }
+source_sql() { docker exec "$SOURCE" psql -U postgres -d "${2:-demo}" -qAtc "$1" < /dev/null; }
+uat_sql() { server docker exec "$(container db "$UAT")" psql -U rp_owner -d "$1" -qAtc "$2"; }
+uat_schema() { server docker exec "$(container db "$UAT")" pg_dump -U rp_owner -d rp --schema-only | grep -v "^\\\\" | sed -E 's/(\(\) [a-z_]+)\([a-z_, ]*\)/\1/g' | tr -d '()'; }
+later_table() { uat_sql "$1" "SELECT to_regclass('public.kit_after_backup') IS NOT NULL"; }
+first_state() {
+    server docker ps --no-trunc --filter label=com.docker.compose.project=perodua-rp --format '{{.ID}} {{.Names}}' | sort
+    server sh -c 'cat /root/units/perodua-rp-refresh.* /root/units/perodua-rp-keys.*; find /opt/perodua-rp -type f -exec sha256sum {} + | sort'
+}
+load_runs() { [[ -n $(container refresh "$1") ]]; }
+lock_free() { server flock -n "$1" true; }
 answers() { server curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOST" "$@"; }
 rp_compose() {
     server docker compose --project-name perodua-rp --project-directory /opt/perodua-rp --env-file /opt/perodua-rp/compose.env \
@@ -117,10 +130,12 @@ docker run -d --name "$SOURCE" --network "$NETWORK" -e "POSTGRES_PASSWORD=$PASSW
     --tmpfs /var/lib/postgresql/data postgres:16 > /dev/null
 SOURCE_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$SOURCE")
 wait_for 180 server docker info || stop 'The engine does not start'
-server apk add --no-cache bash coreutils util-linux iproute2 findutils diffutils curl python3 > /dev/null
+server apk add --no-cache bash coreutils util-linux iproute2 findutils diffutils curl python3 grep sed tar gzip > /dev/null
 wait_for 60 docker exec "$SOURCE" pg_isready -h 127.0.0.1 -U postgres || stop 'The database of the App does not start'
-docker exec "$SOURCE" psql -U postgres -qc "CREATE ROLE odoo LOGIN PASSWORD '$PASSWORD'" -c 'CREATE DATABASE demo OWNER odoo' < /dev/null > /dev/null
+docker exec "$SOURCE" psql -U postgres -qc "CREATE ROLE odoo LOGIN PASSWORD '$PASSWORD'" -c 'CREATE DATABASE demo OWNER odoo' \
+    -c 'CREATE DATABASE perodua_uat OWNER odoo' < /dev/null > /dev/null
 source_sql 'SET ROLE odoo; CREATE TABLE part(id int); INSERT INTO part VALUES (1),(2),(3)' > /dev/null
+source_sql 'SET ROLE odoo; CREATE TABLE part(id int); INSERT INTO part VALUES (11),(12)' perodua_uat > /dev/null
 
 printf 'FROM postgres:16\n' > "$LAB/db/Dockerfile"
 printf 'FROM %s:service-a\nCMD ["false"]\nENTRYPOINT ["sh", "-c", "case \\"$*\\" in *serve*) exit 1 ;; esac; exec \\"$@\\"", "sh"]\n' "$REPO" > "$LAB/broken/Dockerfile"
@@ -167,16 +182,23 @@ services:
       - .:/hub:ro
     ports: ["127.0.0.1:8110:80"]
 YAML
+cp -Rp "$LAB/server/app" "$LAB/server/app-uat"
+sed -e 's/"demo"/"perodua_uat"/' -e 's/127\.0\.0\.1:8110:80/127.0.0.1:8111:80/' "$LAB/server/app/compose.yml" > "$LAB/server/app-uat/compose.yml"
 printf 'RP_APP_DIR=/opt/app\nRP_SOURCE_DATABASE=demo\nRP_DB_MEMORY=512m\nRP_REFRESH_MEMORY=256m\n' > "$LAB/server/settings"
+printf 'RP_APP_DIR=/opt/app-uat\nRP_DB_MEMORY=512m\nRP_REFRESH_MEMORY=256m\nRP_FREE_DISK=10g\n' > "$LAB/server/settings-uat"
 printf '12\n7\n' > "$LAB/server/users"
+printf '9\n' > "$LAB/server/users-uat"
 printf 'seven\n' > "$LAB/server/wrong-users"
 server mkdir -p /kit /opt
 docker cp "$KIT/scripts" "$ENGINE:/kit/" > /dev/null
 docker cp "$LAB/server/app" "$ENGINE:/opt/app" > /dev/null
+docker cp "$LAB/server/app-uat" "$ENGINE:/opt/app-uat" > /dev/null
 docker cp "$LAB/server" "$ENGINE:/lab" > /dev/null
-server chown -R root:root /opt/app
-server chmod 0700 /opt/app/secrets
-server sh -c 'cd /opt/app && docker compose up -d --quiet-pull web' > /dev/null 2>&1 || stop 'The web container of the App does not start'
+server chown -R root:root /opt/app /opt/app-uat
+server chmod 0700 /opt/app/secrets /opt/app-uat/secrets
+for app in app app-uat; do
+    server sh -c "cd /opt/$app && docker compose up -d --quiet-pull web" > /dev/null 2>&1 || stop "The web container of /opt/$app does not start"
+done
 
 printf '\n== install\n'
 service install --config /lab/settings --release /lab/a.env --dry-run
@@ -279,6 +301,103 @@ server sh -c 'cd /opt/app && docker compose stop web' > /dev/null 2>&1
 service keys
 check 'a hub that does not answer changes no key' eval '[[ $CODE == 1 ]] && equal "$(server sha256sum /opt/perodua-rp/keys/jwks.json)" "$KEYS"'
 server sh -c 'cd /opt/app && docker compose start web' > /dev/null 2>&1
+
+printf '\n== a second service at the same time\n'
+FIRST=$(first_state)
+uat install --config /lab/settings-uat --release /lab/a.env
+check 'the second service installs beside the first one' equal "$CODE" 0
+check 'the second service answers on its own port and path' equal "$(answers http://127.0.0.1:18763/uat-rp/uiux/api/session/me)" 401
+check 'the pages of the second service answer 200' equal "$(answers http://127.0.0.1:18763/uat-rp/app/)" 200
+check 'the second service has nothing on the path of the first one' equal "$(answers http://127.0.0.1:18763/rp/app/)" 404
+check 'the second service has its own volumes' equal \
+    "$(server docker volume ls --filter "label=com.docker.compose.project=$UAT" --format '{{.Name}}' | sort | tr '\n' ' ')" "${UAT}_app ${UAT}_data ${UAT}_owner "
+check 'the database of the second service is only in its own network' equal \
+    "$(server docker inspect -f '{{range $name, $all := .NetworkSettings.Networks}}{{$name}} {{end}}' "$(container db "$UAT")")" "${UAT}_data "
+check 'the first service did not change' equal "$(first_state)" "$FIRST"
+service status --dir "$UAT_DIR"
+check 'a folder with the wrong project is refused' eval '[[ $CODE == 2 ]] && has "belongs to the project $UAT"'
+uat allow /lab/users-uat
+check 'each service has its own users' eval '[[ $CODE == 0 ]] && server grep -qx RP_HUB_SUBJECTS=9 $UAT_DIR/subjects && server grep -qx RP_HUB_SUBJECTS=7,12 /opt/perodua-rp/subjects'
+check 'the second service reads the database of its App' eval 'server grep -qx RP_SOURCE_DATABASE=perodua_uat $UAT_DIR/compose.env'
+BEFORE_UAT=$(rows "$UAT")
+for file in "${OWN_LOCK%perodua-rp.lock}perodua-rp-loads.lock" /root/grey-oracle.lock /root/uat.lock; do
+    docker exec -d "$ENGINE" flock "$file" sleep 30
+    sleep 1
+    service refresh
+    check "no refresh of the first service starts while $file is held" eval '[[ $CODE == 3 ]] && equal "$(rows)" "$BEFORE"'
+    uat refresh
+    check "no refresh of the second service starts while $file is held" eval '[[ $CODE == 3 ]] && equal "$(rows "$UAT")" "$BEFORE_UAT"'
+    wait_for 60 lock_free "$file" || stop "The lock $file stays"
+done
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    docker exec -d "$SOURCE" psql -U postgres -d demo -c BEGIN -c 'LOCK TABLE part' -c 'SELECT pg_sleep(60)' -c COMMIT
+    sleep 1
+    docker exec -d "$ENGINE" bash /kit/scripts/rp-service.sh refresh --unit-dir /root/units
+    check 'control: a refresh of the first service runs' wait_for 40 load_runs perodua-rp
+    uat refresh
+    check 'no refresh of the second service starts while one of the first service runs' eval \
+        '[[ $CODE == 3 ]] && has "of the other RP service runs" && load_runs perodua-rp && ! load_runs "$UAT"'
+    check 'the refresh of the first service comes to its end' eval 'wait_for 150 lock_free "$OWN_LOCK" && server grep -qx RESULT=done /opt/perodua-rp/last-refresh'
+    uat refresh
+    check 'the second service then loads the data of its own App' eval '[[ $CODE == 0 ]] && equal "$(rows "$UAT")" 11,12 && equal "$(rows)" "$BEFORE"'
+else
+    uat_sql postgres "COMMENT ON DATABASE rp IS '{\"schema\": \"rp.refresh-database/1\", \"live\": \"rp\", \"kind\": \"viewer\", \"run\": \"check\"}'"
+fi
+
+printf '\n== backup and restore\n'
+FIRST=$(first_state)
+BEFORE_UAT=$(rows "$UAT")
+SCHEMA=$(uat_schema)
+check 'control: the schema of the second service is read' eval '((${#SCHEMA} > 500))'
+uat backup --dry-run
+check 'the dry run of a backup writes no file' eval '[[ $CODE == 0 ]] && ! server test -e $UAT_DIR/backups'
+uat backup
+FILE=$(server sh -c "ls $UAT_DIR/backups") || FILE=''
+check 'backup writes one file' eval '[[ $CODE == 0 && $FILE == perodua-rp-uat-*.tar.gz && $FILE != *[[:space:]]* ]]'
+check 'only root can read the backup' equal "$(server stat -c '%U %a' "$UAT_DIR/backups" "$UAT_DIR/backups/$FILE" | tr '\n' ' ')" 'root 700 root 600 '
+ROLES=$(server tar -xzOf "$UAT_DIR/backups/$FILE" roles.sql) || ROLES=''
+check 'the backup has the roles without a password' eval '[[ $ROLES == *"CREATE ROLE rp_app;"* && $ROLES != *PASSWORD* && $ROLES != *SCRAM* ]]'
+uat status
+check 'status shows the last good backup' eval 'has "Backup:   done, " && has "files in $UAT_DIR/backups: 1"'
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    source_sql 'INSERT INTO part VALUES (13)' perodua_uat > /dev/null
+    uat refresh
+    check 'control: the data changes after the backup' equal "$(rows "$UAT")" 11,12,13
+fi
+uat_sql rp 'CREATE TABLE public.kit_after_backup(id int)'
+uat restore "$FILE" --dry-run
+check 'the dry run of a restore loads the backup and removes it again' eval \
+    '[[ $CODE == 0 ]] && has "The running data did not change" && equal "$(later_table rp)" t && equal "$(uat_sql postgres "SELECT count(*) FROM pg_database WHERE datname = \$\$rp_restore\$\$")" 0'
+server sh -c "head -c 2000 '$UAT_DIR/backups/$FILE' > /lab/damaged.tar.gz"
+uat restore /lab/damaged.tar.gz
+check 'a damaged file changes nothing' eval '[[ $CODE == 1 ]] && has "The running data stays" && equal "$(later_table rp)" t'
+service restore "$UAT_DIR/backups/$FILE" --dry-run
+check 'the first service refuses the backup of the second one' eval '[[ $CODE == 1 ]] && has "is from the project $UAT"'
+uat restore "$FILE"
+check 'restore puts the backup into service and keeps the data before it' eval '[[ $CODE == 0 ]] && equal "$(later_table rp)" f && equal "$(later_table rp_previous)" t'
+check 'the restored database has the same tables, rights and policies' equal "$(uat_schema)" "$SCHEMA"
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    check 'the rows of the backup are back' equal "$(rows "$UAT")" "$BEFORE_UAT"
+    check 'the users of today stay after a restore' equal "$(uat_sql rp 'SELECT name FROM kit_check.subject')" 9
+    uat refresh
+    check 'a refresh works after a restore' equal "$(rows "$UAT")" 11,12,13
+fi
+check 'the second service answers after a restore' equal "$(answers http://127.0.0.1:18763/uat-rp/uiux/api/session/me)" 401
+for kind in owner app; do
+    secret=$(server cut -d: -f5 "/var/lib/docker/volumes/${UAT}_$kind/_data/pgpass")
+    check "the $kind password of the second service is in no output" eval '((${#secret} >= 32)) && lacks "$ALL_OUTPUT" "$secret"'
+done
+uat uninstall --purge --confirm "$UAT"
+check 'a purge of the second service keeps its backup and the images of the first one' eval \
+    '[[ $CODE == 0 ]] && has "The backups stay in" && server test -s "$UAT_DIR/backups/$FILE" && server docker image inspect "$REFRESH_A" > /dev/null'
+uat install --config /lab/settings-uat --release /lab/a.env
+uat restore "$FILE"
+check 'a new database server with new passwords takes the backup' eval '[[ $CODE == 0 ]] && equal "$(uat_schema)" "$SCHEMA"'
+check 'the new service answers after the restore' equal "$(answers http://127.0.0.1:18763/uat-rp/uiux/api/session/me)" 401
+uat uninstall --purge --confirm "$UAT"
+check 'the second service leaves no container, network or volume' equal \
+    "$(server docker ps -aq --filter "label=com.docker.compose.project=$UAT")$(server docker network ls -q --filter "label=com.docker.compose.project=$UAT")$(server docker volume ls -q --filter "label=com.docker.compose.project=$UAT")" ''
+check 'the first service did not change in all these steps' equal "$(first_state)" "$FIRST"
 
 printf '\n== update\n'
 service update --release /lab/b.env
