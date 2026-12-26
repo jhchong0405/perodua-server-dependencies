@@ -103,7 +103,9 @@ df -h /var/lib/docker
 
 The second refresh shows the usual size: from then on the live and the previous
 database are both on the disk. A refresh holds two more databases while it runs.
-Set `RP_FREE_DISK` to more than the space that these two need.
+Set `RP_FREE_DISK` to more than the space that these two need. With as many rows as `/dev`
+one database has about 1.3 GB, a service keeps about 4.5 GB, and a refresh takes about
+2.6 GB more while it runs.
 
 The dry run loads and checks the data and then removes it. `status` must show
 `Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`, and the report of
@@ -335,7 +337,9 @@ both services need the correct limit.
 ### Before the install
 
 1. Read the free disk space and the free memory: `df -h /var/lib/docker` and `free -h`.
-   The second service has the same memory limits as the first one.
+   The second service has the same memory limits as the first one. Go on with 5 GB of
+   available memory and 22.5 GB of free disk space or more: the limit of 15 GB, and the
+   space that the service keeps and that its refresh takes.
 2. Update the first service with this kit. Its names, its data and its settings do not
    change. Without this step the install of the second service stops, because the older
    script does not know the lock of the loads.
