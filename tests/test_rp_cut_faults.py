@@ -579,6 +579,29 @@ class Cases(Stage):
                 code, text = self.go("abort")
                 self.assertEqual((code, world.owner(), world.is_night_off()), (0, "odoo", False), text)
 
+    def test_the_owner_stays_rp_when_a_person_puts_the_guard_on_again(self):
+        world = self.new_world()
+        self.stop_a_cut()
+        with self.fail_at("app owner", "stopped"):
+            self.assertEqual(self.go("abort")[0], 143)
+        world.odoo["guard"] = True
+        code, text = self.go("abort")
+        self.assertEqual((code, world.odoo["owner"], world.wrongs), (1, "rp", []), text)
+        self.assertIn("sudo bash rp-service.sh tool guard off --domain forecast --project perodua-rp", text)
+        world.odoo["guard"] = False
+        code, text = self.go("abort")
+        self.assertEqual((code, world.owner(), world.is_night_off()), (0, "odoo", False), text)
+
+    def test_the_abort_ends_the_load_that_a_killed_cut_left(self):
+        world = self.new_world()
+        with self.fail_at("refresh", "load goes on"):
+            self.assertIsNone(self.go("cut")[0])
+        self.assertIsNotNone(world.left_load)
+        code, text = self.go("abort")
+        self.assertIn("docker stop", world.log)
+        world.sleep(3600)
+        self.assertEqual((code, world.owner(), world.rp["owner"]), (0, "odoo", "odoo"), text)
+
     def test_no_load_starts_when_the_guard_or_the_owner_changed_in_between(self):
         cases = [({"guard": False}, "The guard is off"), ({"owner": "odoo", "guard": False}, "The guard is off"),
                  ({"owner": "odoo"}, "The owner in Odoo is odoo"), ({"since": "2026-12-15T10:10:00+00:00"}, "not that of this cut")]

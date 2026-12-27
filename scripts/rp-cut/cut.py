@@ -607,7 +607,7 @@ def guard_off_in_app(job):
 def owner_odoo(job):
     found = job.app.look(job.domain)
     if found["guards"]:
-        raise Wrong("The guard is on. The owner stays rp until it is off")
+        raise Wrong(f"The guard is on. The owner stays rp until it is off: {job.kit(f'tool guard off --domain {job.domain}')}")
     if found["owner"] not in (None, "odoo"):
         job.app.give(job.domain, "odoo", job.address)
         found = job.app.look(job.domain)
