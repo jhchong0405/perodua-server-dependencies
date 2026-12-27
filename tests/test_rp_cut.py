@@ -1458,6 +1458,38 @@ class Usage(unittest.TestCase):
             self.assertIn(f"There are no settings of the RP service in {folder}/rp", result.stderr)
 
 
+@unittest.skipUnless(new_bash(), "needs Bash 4.4 or later")
+class RightsReport(unittest.TestCase):
+    def report(self, block, accounts=None):
+        with tempfile.TemporaryDirectory() as folder:
+            place = Path(folder)
+            (place / "bin").mkdir()
+            (place / f"opt/{SECOND}/reports").mkdir(parents=True)
+            (place / "run/lock").mkdir(parents=True)
+            for name in ("docker", "chown", "flock"):
+                (place / "bin" / name).write_text(f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> {place}/calls\n[ "$1" != ps ] || echo app\n')
+                (place / "bin" / name).chmod(0o755)
+            block = block.replace("/opt/", f"{place}/opt/").replace("/run/lock/", f"{place}/run/lock/")
+            if accounts:
+                self.assertEqual(block.count("E=()\n"), 1)
+                block = block.replace("E=()\n", accounts)
+            result = subprocess.run(["bash", "-c", block], env=dict(os.environ, PATH=f"{place}/bin:{os.environ['PATH']}"),
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            return (place / "calls").read_text().splitlines()
+
+    def test_the_commands_of_the_guide_with_and_without_named_accounts(self):
+        guide = (SCRIPTS.parent / "docs/rp-cut.md").read_text().partition("### The rights report")[2].partition("## 2. Check")[0]
+        blocks = [part.partition("```")[0] for part in guide.split("```bash\n")[1:]]
+        self.assertEqual(len(blocks), 2, "the guide names no accounts without a role")
+        for accounts, end in ((None, ""), (blocks[1], " --no-forecast 101 --no-forecast 102 --not-signed-in-since 2026-12-01")):
+            with self.subTest(accounts=accounts):
+                calls = self.report(blocks[0], accounts)
+                self.assertEqual(sum("odoo shell -c" in line for line in calls), 1)
+                last = calls[-1]
+                self.assertRegex(last, rf"-m tools\.odoo_exit\.cut_rights --domain forecast --odoo /reports/rights-odoo-\S+ --report /reports/rights-\S+{end}$")
+
+
 @unittest.skipUnless(os.environ.get("RP_CUT_PG") and importlib.util.find_spec("psycopg2"), "needs RP_CUT_PG and psycopg2")
 class Tables(unittest.TestCase):
     MADE = """

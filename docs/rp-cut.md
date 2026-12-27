@@ -34,6 +34,7 @@ and `A` is `/opt/perodua-app-demo`.
 set -euo pipefail
 umask 077
 P=perodua-rp-uat A=/opt/perodua-app-uat D=forecast
+E=()
 R=/opt/$P/reports T=$(date +%Y%m%d-%H%M%S)
 N=$(docker ps --filter "label=com.docker.compose.project.working_dir=$A" --filter label=com.docker.compose.service=odoo \
     --filter label=com.docker.compose.oneoff=False --format '{{.Label "com.docker.compose.project"}}')
@@ -51,13 +52,23 @@ rp --entrypoint cat refresh /srv/tools/odoo_exit/odoo_rights.py \
 chown 10001:10001 "$R/rights-odoo-$T.json"
 
 rp --entrypoint python refresh -m tools.odoo_exit.cut_rights --domain "$D" \
-    --odoo "/reports/rights-odoo-$T.json" --report "/reports/rights-$T.json"
+    --odoo "/reports/rights-odoo-$T.json" --report "/reports/rights-$T.json" "${E[@]}"
 ```
 
 The first command reads Odoo, and the second one asks RP. The file for `--rights` is
 `/opt/P/reports/rights-TIME.json`. The file ends with 0 (no difference), 4 (a difference) or
 1 (an error, or another command of `rp-service.sh` ran for 15 minutes). Each difference
 names the number of a user. Correct the role in Odoo, then make a new report.
+
+The owner or the release can name accounts that have no role and need no Forecast. Do not
+change these accounts. Put the numbers of exactly these accounts into `E`, with the first day
+from which none of them signed in:
+
+```bash
+E=(--no-forecast 101 --no-forecast 102 --not-signed-in-since 2026-12-01)
+```
+
+An account of this list that signs in, or another account without a role, is a difference.
 
 ## 2. Check
 
