@@ -15,6 +15,8 @@ stages application and refresh. With them the good refresh is left out, because 
 the App is not real, and the failed refresh must keep the same database.
 RP_CHECK_WAIT, RP_CHECK_UP and RP_CHECK_LIMIT give the seconds for an answer, for a start and
 for one command (120, 240, 900). A server uses 180 and 900: use them on a busy Mac.
+RP_CHECK_CALL gives the seconds for one answer of Docker (90, as on a server). A Mac on which
+other work runs can need more than 90 seconds to make one container: use 600 there.
 A second service (--project perodua-rp-uat) with an App of its own runs beside the first one.
 The backup and the restore run on it, and the first one must not change.
 The worker runs with the files of tests/fixtures/rp-worker until the files of the kit have it.
@@ -66,7 +68,8 @@ run() {
     OUT=$(server "$@" 2>&1) || CODE=$?
     ALL_OUTPUT+=$OUT$'\n'
 }
-service() { run env PERODUA_RP_WAIT="${RP_CHECK_WAIT:-120}" PERODUA_RP_UP="${RP_CHECK_UP:-240}" timeout "${RP_CHECK_LIMIT:-900}" bash "$IN/scripts/rp-service.sh" "$@" --unit-dir /root/units; }
+TIMES=(PERODUA_RP_WAIT="${RP_CHECK_WAIT:-120}" PERODUA_RP_UP="${RP_CHECK_UP:-240}" PERODUA_RP_CALL="${RP_CHECK_CALL:-90}")
+service() { run env "${TIMES[@]}" timeout "${RP_CHECK_LIMIT:-900}" bash "$IN/scripts/rp-service.sh" "$@" --unit-dir /root/units; }
 uat() { service "$@" --project "$UAT"; }
 save_key() { run sh -c "bash $IN/scripts/rp-service.sh gateway-key --project $2 < /lab/$1"; }
 life() { server docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$(container worker "${1:-perodua-rp}")" 2>&1 || true; }
@@ -355,7 +358,7 @@ done
 if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
     docker exec -d "$SOURCE" psql -U postgres -d demo -c BEGIN -c 'LOCK TABLE part' -c 'SELECT pg_sleep(60)' -c COMMIT
     sleep 1
-    docker exec -d "$ENGINE" bash /kit/scripts/rp-service.sh refresh --unit-dir /root/units
+    docker exec -d "$ENGINE" env "${TIMES[@]}" bash /kit/scripts/rp-service.sh refresh --unit-dir /root/units
     check 'control: a refresh of the first service runs' wait_for 40 load_runs perodua-rp
     uat refresh
     check 'no refresh of the second service starts while one of the first service runs' eval \
@@ -501,7 +504,7 @@ else
     service refresh --with-roll-lock
     check '--with-roll-lock needs a lock that somebody holds' eval '[[ $CODE == 1 ]] && has "needs a caller that holds the lock of the rolls"'
     server touch /root/grey-oracle.lock
-    run flock /root/grey-oracle.lock bash "$IN/scripts/rp-service.sh" refresh --with-roll-lock --unit-dir /root/units
+    run env "${TIMES[@]}" flock /root/grey-oracle.lock bash "$IN/scripts/rp-service.sh" refresh --with-roll-lock --unit-dir /root/units
     if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
         check 'the holder of the lock can refresh' equal "$CODE" 0
     else
