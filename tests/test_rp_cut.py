@@ -1111,7 +1111,7 @@ class Lost(CutCase):
         self.go("back", "--rp-lost", code=-9)
         self.assertIn("--rp-lost", self.go("back", code=1))
         self.go("back", "--rp-lost")
-        self.assertEqual(self.changes(), ["app guard_off", "app owner"])
+        self.assertEqual(self.changes(), ["stop", "app guard_off", "app owner"])
         self.assert_odoo_owns()
 
     def test_a_way_back_that_lost_rp_in_the_middle(self):
