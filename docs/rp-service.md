@@ -75,7 +75,8 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_HUB_BASE` | The same hub on this server, for the public keys |
 | `RP_APP_DIR` | The folder of the App: its web image, its database host and its password file |
 | `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads. The database must be the `DB_NAME` of the App in `RP_APP_DIR` |
-| `RP_DB_MEMORY` and the other `_MEMORY` lines | The memory limit of each container |
+| `RP_DB_MEMORY` | The memory limit of the database, 4g or more. With as many rows as `/dev`, a refresh needs more than 1 GB in its step `documents`. Above the limit the kernel stops the database: the refresh fails, the pages keep the old data, and they are away for some seconds |
+| The other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
 | `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped |
 | `RP_FREE_DISK` | The free space that the disk must have before a refresh, a backup, a restore and a pull. Below it the command stops |
@@ -102,7 +103,9 @@ df -h /var/lib/docker
 
 The second refresh shows the usual size: from then on the live and the previous
 database are both on the disk. A refresh holds two more databases while it runs.
-Set `RP_FREE_DISK` to more than the space that these two need.
+Set `RP_FREE_DISK` to more than the space that these two need. With as many rows as `/dev`
+one database has about 1.3 GB, a service keeps about 4.5 GB, and a refresh takes about
+2.6 GB more while it runs.
 
 The dry run loads and checks the data and then removes it. `status` must show
 `Refresh:  done`. The report is `/opt/perodua-rp/reports/last.json`, and the report of
@@ -211,6 +214,14 @@ or WOM and TMS lose their sign-in.
 ```bash
 sudo bash rp-service.sh update --dry-run
 sudo bash rp-service.sh update
+```
+
+`update` keeps the saved settings. A service of an older kit has `RP_DB_MEMORY=1g`, and
+`update` names it. Raise it in the same step:
+
+```bash
+echo RP_DB_MEMORY=4g | sudo tee /root/rp-memory.env
+sudo bash rp-service.sh update --config /root/rp-memory.env
 ```
 
 `update` reads `release.env` again. It also reads the web image of the App again:
@@ -326,7 +337,9 @@ both services need the correct limit.
 ### Before the install
 
 1. Read the free disk space and the free memory: `df -h /var/lib/docker` and `free -h`.
-   The second service has the same memory limits as the first one.
+   The second service has the same memory limits as the first one. Go on with 5 GB of
+   available memory and 22.5 GB of free disk space or more: the limit of 15 GB, and the
+   space that the service keeps and that its refresh takes.
 2. Update the first service with this kit. Its names, its data and its settings do not
    change. Without this step the install of the second service stops, because the older
    script does not know the lock of the loads.
@@ -423,6 +436,22 @@ for example because the database is a copy. Remove the entry `rp` from a copy of
 
 The first service does not change in these steps.
 
+## Pages that RP closes
+
+RP repeats rules of the App. Each refresh compares them with the App. When the App has a
+newer rule, RP closes the pages of that rule, or it leaves out a value and the page says so.
+All other pages stay open. This is no fault: the refresh ends with 0.
+
+- The line `check done` of the refresh names the closed pages after `newer_rule=`. The part
+  `rules` of the report names each rule and the reason.
+- An App with the table `perodua_rule_digest` tells RP which rule changed. Without this table
+  RP sees only the versions of the modules. Then a new version of a module closes all pages of
+  its rules, also when no rule changed.
+- A closed page is not in the menu. A saved address shows the card `Screen closed`. This card
+  is in the web image of the App: an older image shows `Screen not on this site`. Run `update`
+  after a roll that changes the web image.
+- A later release of RP, which knows the newer rules, opens the pages again.
+
 ## Way back
 
 Do the steps from the outside to the inside.
@@ -483,6 +512,7 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Refresh: failed`, and the journal has `The refresh ran longer than N minutes and was stopped.` | Read the last line in the message: it is the last step that ended. Correct the cause of the slow step, or set a higher `RP_REFRESH_LIMIT` with `update --config FILE`. Then run `refresh` |
 | `Refresh: failed`, and the message has `Run refresh again` | The refresh ended without a final report. Run `refresh`. After a good refresh, `status` shows the time of the data |
 | The message has `could not be stopped` or `Docker does not answer` | Docker has a fault. Examine it with `sudo docker ps --all` and `sudo journalctl -u docker`, and correct it. Then run `refresh`: it removes the old container first |
+| `Refresh:  done`, but a page is not in the menu | Read [Pages that RP closes](#pages-that-rp-closes) |
 | `Refresh: skipped` | A roll or another command ran at that time. The timer starts again 2 hours after `RP_REFRESH_TIME`. When it is `skipped` again, run `refresh` |
 | `Disk: The disk has ... MB free` | Free some space on the server. No refresh starts below `RP_FREE_DISK` |
 | `Refresh: stopped before its end` | The server or the command stopped. Run `refresh` |
