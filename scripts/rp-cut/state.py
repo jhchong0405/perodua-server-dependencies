@@ -118,6 +118,10 @@ class State:
             held.update(state=state, ended=rules.shown(rules.now()), seconds=seconds, found=found)
         self.save()
 
+    def forget_steps(self, *names):
+        for name in names or tuple(self.data["steps"]):
+            self.data["steps"].pop(name, None)
+
     def end(self, result, cause=None):
         self.data.update(result=result, ended=rules.shown(rules.now()), cause=cause or self.data["cause"])
         self.save()

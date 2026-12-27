@@ -63,7 +63,7 @@ class World:
         self.dead, self.wrongs, self.log = set(), [], []
         self.plan, self.write_plan = {}, {}
         self.calls = self.writes = 0
-        self.left_load, self.locks = None, []
+        self.left_load, self.locks, self.is_of_the_cut, self.loads = None, [], True, 0
         self.is_loading = False
         self.guard_since = None
         self.closed = 0.0
@@ -78,7 +78,7 @@ class World:
         self.time += max(seconds, 0)
         if self.left_load is not None and self.time >= self.left_load:
             if "rp" not in self.dead:
-                self.load()
+                self.load() if self.is_of_the_cut else self.take_rows()
             self.end_left_load()
 
     def end_left_load(self):
@@ -87,9 +87,9 @@ class World:
             handle.close()
         self.locks = []
 
-    def keep_loading(self):
-        self.left_load = self.time + 400
-        for name in (*ROLL_LOCKS, f"run/lock/{PROJECT}.lock"):
+    def keep_loading(self, seconds=400, names=ROLL_LOCKS):
+        self.left_load, self.is_of_the_cut = self.time + seconds, names == ROLL_LOCKS
+        for name in (*names, f"run/lock/{PROJECT}.lock"):
             handle = open(self.fs / name, "a")
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.locks.append(handle)
@@ -116,11 +116,17 @@ class World:
             self.wrong("a load runs without the owner rp or without the guard")
         if not self.is_night_off():
             self.wrong("the nightly load is on during the load")
-        self.rp.update(owner=self.odoo["owner"], since=self.odoo["since"].replace("+00:00", "Z"), number=max(self.rp["number"], self.odoo["highest"]))
-        self.odoo["feed"] = {
-            "epoch": self.rp["since"], "last_number": 1, "reported_at": "2026-12-15 10:10:00", "waiting": 0, "refused": 0, "oldest_waiting": None,
-            "missing": 0,
-        }
+        return self.take_rows()
+
+    def take_rows(self):
+        self.loads += 1
+        since = self.odoo["since"]
+        self.rp.update(owner=self.odoo["owner"] or "odoo", since=since and since.replace("+00:00", "Z"), number=max(self.odoo["highest"], self.odoo["number"]))
+        if self.rp["owner"] == "rp":
+            self.odoo["feed"] = {
+                "epoch": self.rp["since"], "last_number": 1, "reported_at": "2026-12-15 10:10:00", "waiting": 0, "refused": 0, "oldest_waiting": None,
+                "missing": 0,
+            }
         return ""
 
     def guard(self, action):
@@ -258,6 +264,8 @@ class World:
             return True
         if call.key == "owner forecast odoo" and self.rp["pages"]:
             return True
+        if call.key == "tool comparison" and not self.is_moved() or call.key.startswith("events") and self.odoo["owner"] != "rp":
+            return True
         needs_rp = words[0] == "bash" and call.key not in ("stop", "status") and not call.key.startswith("timer ") or call.key.startswith("events")
         return needs_rp and ("rp" in self.dead or not self.rp["up"])
 
@@ -320,6 +328,10 @@ class World:
 
     def is_moved(self):
         return self.rp["owner"] == "rp" and self.odoo["owner"] == "rp" and self.rp["since"].rstrip("Z") == self.odoo["since"].removesuffix("+00:00")
+
+    def do_both_take_changes(self):
+        is_open = self.rp["up"] and self.rp["pages"] and "rp" not in self.dead
+        return is_open and self.rp["owner"] == "rp" and self.odoo["owner"] != "rp" and not self.odoo["guard"]
 
     def owner(self):
         if self.odoo["owner"] != "rp" and not self.odoo["guard"]:
@@ -427,11 +439,6 @@ class Stage(unittest.TestCase):
         self.do_a_cut()
         self.world.rp.update(up=False)
 
-
-class Faults(Stage):
-    CALL_FAULTS = ("refused", "strange", "busy", "late", "killed", "stopped", "no disk", "rp dies", "app dies", "docker dies")
-    AFTER_FAULTS = ("broken after", "mute after", "late after", "killed after", "stopped after")
-
     def follow(self, code, text):
         world, history = self.world, [text]
         for _ in range(6):
@@ -452,6 +459,11 @@ class Faults(Stage):
             history.append(f"--- {command} {'--rp-lost' if is_lost else ''} ended with {code}\n{text}")
         self.fail(f"the commands do not end: {world.place_text()}\n" + "\n".join(history))
 
+
+class Faults(Stage):
+    CALL_FAULTS = ("refused", "strange", "busy", "late", "killed", "stopped", "no disk", "rp dies", "app dies", "docker dies")
+    AFTER_FAULTS = ("broken after", "mute after", "late after", "killed after", "stopped after")
+
     def judge(self, code, text, stays=()):
         world = self.world
         self.assertEqual(world.wrongs, [], text)
@@ -465,6 +477,7 @@ class Faults(Stage):
         history = "\n".join(self.follow(code, text))
         self.assertEqual(world.wrongs, [], history)
         self.assertIsNotNone(world.owner(), history)
+        self.assertFalse(world.do_both_take_changes(), history)
         if "rp" not in world.dead and world.rp["up"]:
             self.assertFalse(world.is_night_off(), f"the nightly load stays off\n{history}")
             self.assertTrue(world.rp["pages"], f"the pages of RP stay away\n{history}")
@@ -687,6 +700,73 @@ class Cases(Stage):
             code, text = self.go("back")
         self.assertEqual((code, world.owner(), open_runs, waiting), (0, "odoo", [], []), text)
 
+    def test_the_abort_keeps_odoo_closed_while_an_older_copy_of_rp_takes_changes(self):
+        for key, owner, more in (("refresh", "rp", ("back", "--rp-lost")), ("app owner", None, ("abort",))):
+            with self.subTest(key=key):
+                world = self.new_world()
+                self.stop_a_cut(key)
+                world.rp.update(owner="rp", since="2026-12-01T10:00:00Z")
+                code, text = self.go("abort")
+                self.assertEqual((code, world.odoo["owner"], world.odoo["guard"], world.do_both_take_changes()), (1, owner, True, False), text)
+                self.assertIn("sudo bash rp-service.sh stop --project perodua-rp", text)
+                self.assertIn((more[0], len(more) > 1), self.named(text))
+                world.rp["up"] = False
+                code, text = self.go(*more)
+                self.assertEqual((code, world.owner()), (0, "odoo"), text)
+
+    def test_a_load_in_the_middle_of_a_way_back_starts_it_again(self):
+        for domain, reads in (("forecast", "tool comparison"), ("seasons", "events")):
+            for key in ("guard off", "app owner"):
+                with self.subTest(domain=domain, key=key):
+                    world = self.new_world(domain)
+                    self.do_a_cut()
+                    with self.fail_at(key, "stopped"):
+                        self.assertEqual(self.go("back")[0], 143)
+                    world.take_rows()
+                    world.rp["pages"] = True
+                    world.log.clear()
+                    code, text = self.go("back")
+                    self.assertEqual((code, world.owner(), world.rp["owner"], world.do_both_take_changes()), (0, "odoo", "odoo", False), text)
+                    self.assertIn(reads, world.log)
+                    self.assertEqual((world.is_night_off(), world.rp["pages"], world.wrongs), (False, True, []), text)
+
+    def test_a_load_in_the_middle_of_an_abort_makes_rp_the_owner(self):
+        for key in ("guard off", "app owner"):
+            with self.subTest(key=key):
+                world = self.new_world()
+                self.stop_a_cut()
+                with self.fail_at(key, "stopped"):
+                    self.assertEqual(self.go("abort")[0], 143)
+                world.take_rows()
+                code, text = self.go("abort")
+                self.assertEqual((code, world.owner(), world.do_both_take_changes()), (1, "rp", False), text)
+                self.assertIn("RP owns Forecast already", text)
+                code, text = self.go("cut")
+                self.assertEqual((code, world.owner(), self.state()["result"], world.is_night_off()), (0, "rp", "done", False), text)
+
+    def test_a_way_back_without_rp_stops_an_rp_that_came_again(self):
+        for key in ("app guard_off", "app owner"):
+            with self.subTest(key=key):
+                world = self.new_world()
+                self.lose_rp()
+                with self.fail_at(key, "stopped"):
+                    self.assertEqual(self.go("back", "--rp-lost")[0], 143)
+                world.rp["up"] = True
+                code, text = self.go("back", "--rp-lost")
+                self.assertEqual((code, world.owner(), world.rp["up"], world.do_both_take_changes()), (0, "odoo", False, False), text)
+
+    def test_the_abort_does_not_end_a_load_that_no_cut_started(self):
+        night = ("run/lock/perodua-rp-loads.lock",)
+        for prepare, seconds, wanted in ((lambda: None, 400, 0), (lambda: None, 2000, 1), (lambda: self.stop_a_cut("guard on"), 400, 0)):
+            with self.subTest(seconds=seconds, wanted=wanted):
+                world = self.new_world()
+                prepare()
+                world.keep_loading(seconds, night)
+                code, text = self.go("abort")
+                world.sleep(3600)
+                self.assertNotIn("docker stop", world.log)
+                self.assertEqual((code, world.loads, world.owner()), (wanted, 1, "odoo"), text)
+                self.assertEqual("no cut started" in text, bool(wanted), text)
 
 class Children(unittest.TestCase):
     def setUp(self):

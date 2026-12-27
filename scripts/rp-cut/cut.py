@@ -51,6 +51,10 @@ class Moved(Wrong):
     pass
 
 
+class Again(Wrong):
+    pass
+
+
 class Job:
     def __init__(self, options):
         self.options = options
@@ -145,19 +149,27 @@ class Job:
         self.run.held.append(handle)
         self.holding.add(name)
 
-    def moved(self):
-        since = self.state.facts.get("since") if self.state.is_open() else None
-        since = since or self.app.look(self.domain)["since"]
+    def older_copy(self, found, command, more=""):
+        return (
+            f"RP says that it owns {rules.NAMES[self.domain]} since {found['since']}, and Odoo did not give it at that time."
+            f" This is an older copy of RP, and it takes changes. First run {self.kit('stop')}, then {self.how(command, more)}"
+        )
+
+    def owner_in_rp(self):
         end = monotonic() + QUESTION
         while True:
             try:
-                found = self.service.owner(self.domain)
-                break
+                return self.service.owner(self.domain)
             except Wrong as error:
                 text = f"RP does not say who owns {rules.NAMES[self.domain]}: {error}"
                 if monotonic() >= end:
                     raise Wrong(text) from error
                 self.wait(text, 10)
+
+    def moved(self):
+        since = self.state.facts.get("since") if self.state.is_open() else None
+        since = since or self.app.look(self.domain)["since"]
+        found = self.owner_in_rp()
         return found["owner"] == "rp" and rules.same_second(found["since"], since)
 
 
@@ -560,23 +572,44 @@ def alarms_on(job):
     return "on"
 
 
+def is_load_of_the_cut_left(job):
+    held = job.state.data.get("before") or {}
+    is_open_cut = held.get("command") == "cut" and held.get("result") in state.OPEN
+    return is_open_cut and held["steps"].get("load", {}).get("state") not in (None, "done")
+
+
 def load_ended(job):
-    count = job.service.halt("refresh")
-    lock = calls.lock_file(job.project)
-    while not calls.is_free(lock):
-        job.wait("A command of rp-service.sh still runs", 5)
-        count += job.service.halt("refresh")
+    count, is_own, lock = 0, is_load_of_the_cut_left(job), calls.lock_file(job.project)
+    text = "still runs" if is_own else "or a load runs, and no cut started it. Wait for its end"
+    while True:
+        if is_own:
+            count += job.service.halt("refresh")
+        if calls.is_free(lock):
+            break
+        job.wait(f"A command of rp-service.sh {text}", 5)
     job.hold(OWN_LOCK[job.project])
     return f"{count} containers of a load stopped"
 
 
 def not_moved(job):
-    if job.app.look(job.domain)["owner"] != "rp":
+    odoo = job.app.look(job.domain)
+    if odoo["owner"] != "rp":
+        try:
+            found = job.service.owner(job.domain)
+        except Wrong:
+            return "Odoo never gave the domain to RP, and RP does not answer"
+        if found["owner"] == "rp":
+            raise Wrong(job.older_copy(found, "abort"))
         return "RP is not the owner, because Odoo never gave it the domain"
-    if job.moved():
-        text = f"Go on with {job.how('cut')}, or bring it back with {job.how('back')}"
-        raise Moved(f"RP owns {rules.NAMES[job.domain]} already. {text}")
-    return "RP is not the owner"
+    found = job.owner_in_rp()
+    if found["owner"] != "rp":
+        return "RP is not the owner"
+    if not rules.same_second(found["since"], job.state.facts.get("since") or odoo["since"]):
+        raise Wrong(job.older_copy(found, "back", " --rp-lost"))
+    if not odoo["guards"]:
+        guard_stays(job)
+    text = f"Go on with {job.how('cut')}, or bring it back with {job.how('back')}"
+    raise Moved(f"RP owns {rules.NAMES[job.domain]} already. {text}")
 
 
 def guard_off(job):
@@ -614,6 +647,29 @@ def owner_odoo(job):
     if found["owner"] not in (None, "odoo"):
         raise Wrong(f"The owner in Odoo is {found['owner']}")
     return "odoo"
+
+
+def guard_stays(job):
+    if job.service.guard("state", job.domain) == "on":
+        return "on"
+    if job.service.guard("on", job.domain) != "on":
+        raise Wrong("The guard is off")
+    return "on again"
+
+
+def closed_still(job):
+    if job.service.owner(job.domain)["owner"] == "rp":
+        raise Again("RP is the owner again, because a load ran after the step close")
+
+
+def guard_off_after_rp(job):
+    closed_still(job)
+    return guard_off(job)
+
+
+def owner_odoo_after_rp(job):
+    closed_still(job)
+    return owner_odoo(job)
 
 
 def runs_ended(job):
@@ -731,11 +787,12 @@ def abort_steps(job):
 
 
 def back_steps(job):
-    last = [Step("guard", "off", 600, guard_off), Step("owner", "owner odoo in Odoo", 700, owner_odoo)]
+    first = [Step("timer-off", "the nightly load is off", 3600, timer_off), Step("guarded", "the guard is on", 480, guard_stays)]
+    last = [Step("guard", "off", 600, guard_off_after_rp), Step("owner", "owner odoo in Odoo", 700, owner_odoo_after_rp)]
     timer = Step("timer-on", "the nightly load is as before", 300, timer_on)
     if job.domain == "seasons":
         return [
-            Step("timer-off", "the nightly load is off", 3600, timer_off),
+            *first,
             Step("look", "RP has the rows of a good load", 600, events_seen),
             Step("close", "the rows of RP in Odoo, owner odoo in RP", 600, events_back),
             *last,
@@ -744,7 +801,7 @@ def back_steps(job):
     return [
         Step("runs", "0 open runs in RP", 3600, runs_ended),
         Step("sent", "0 rows wait for Odoo", 3600, rows_sent),
-        Step("timer-off", "the nightly load is off", 3600, timer_off),
+        *first,
         Step("pages", "the pages of RP are away", 400, pages_away),
         Step("drain", "0 open runs, 0 rows wait", 900, drained),
         Step("compare", "0 different", 1200, compare),
@@ -789,6 +846,17 @@ def go(job, steps):
             raise Failed(step.name, text) from error
         job.state.step(step.name, "done", found, round(monotonic() - begun, 1))
         job.say(f"{step.name}: done after {rules.long(monotonic() - begun)}. {found}")
+
+
+def go_back(job, steps):
+    try:
+        go(job, steps)
+    except Failed as failure:
+        if not isinstance(failure.__cause__, Again):
+            raise
+        job.say("The way back starts again at its first step")
+        job.state.forget_steps()
+        go(job, steps)
 
 
 def show(job, steps):
@@ -925,6 +993,8 @@ def abort(job):
         return 0
     if goes_on:
         job.say(f"The abort of {job.state.data['begun']} goes on")
+        if not job.state.is_done("owner"):
+            job.state.forget_steps("end", "look")
         job.state.go_on()
         if job.state.is_done("end"):
             job.run.limit(QUESTION)
@@ -953,11 +1023,13 @@ def back(job):
         return 0
     if goes_on:
         job.say(f"The way back of {job.state.data['begun']} goes on")
+        if lost:
+            job.state.forget_steps("away")
         job.state.go_on()
     else:
         job.state.begin("back", before=before, **found)
     try:
-        go(job, steps)
+        go_back(job, steps)
     except Failed as failure:
         return back_failed(job, failure, lost)
     job.state.end("done")
@@ -997,8 +1069,10 @@ def begin_back(job):
         rp = job.service.owner(job.domain)
     except Wrong as error:
         raise Wrong(f"RP does not answer: {error}. When RP cannot start again, add --rp-lost") from error
-    if rp["owner"] != "rp" or not rules.same_second(rp["since"], found["since"]):
+    if rp["owner"] != "rp":
         raise Wrong(f"RP is not the owner in its own database. Run {job.how('abort')}")
+    if not rules.same_second(rp["since"], found["since"]):
+        raise Wrong(job.older_copy(rp, "back", " --rp-lost"))
     return night_before(job)
 
 
@@ -1031,16 +1105,14 @@ def back_failed(job, failure, lost):
     cause, kept = f"{failure.step}: {failure}", False
     if not lost and not job.state.is_done("close"):
         job.run.limit(QUESTION)
-        try:
+        with suppress(Wrong):
             kept = job.moved()
-        except Wrong:
-            kept = None
         if kept:
             return reopen(job, cause)
     job.state.end("failed", cause)
     job.say(f"The way back stops at the step {failure.step}, and it is not complete")
     job.say(f"Correct the cause, then run {job.how('back', ' --rp-lost' if lost else '')}. It goes on at this step")
-    if kept is None:
+    if not lost:
         name_lost(job)
     return 1
 
