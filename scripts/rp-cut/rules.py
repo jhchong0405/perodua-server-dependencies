@@ -1,5 +1,6 @@
 import json
 import re
+import unicodedata
 from datetime import datetime, time, timedelta, timezone
 from math import ceil
 from pathlib import Path
@@ -12,6 +13,8 @@ RIGHTS_AGE = timedelta(hours=24)
 START_LATE = timedelta(minutes=30)
 TURN_DAYS = 3
 PROOF_LOADS = 5
+DECISION_LENGTH = 10
+UNSHOWN = {"Cc", "Cs", "Zl", "Zp"}
 LOAD_WINDOW = timedelta(minutes=60)
 BACKUP_WINDOW = timedelta(minutes=30)
 TIMER_AGAIN = 2
@@ -177,7 +180,31 @@ def measured(report, day, newest):
     return (ended - begun).total_seconds(), ended
 
 
-def complete(proof, needs_days=True):
+def decision(text):
+    text = text.strip()
+    if len(text) < DECISION_LENGTH or any(unicodedata.category(letter) in UNSHOWN for letter in text):
+        raise Wrong(f"The owner decision needs {DECISION_LENGTH} characters or more, and no line break or control character")
+    return text
+
+
+def by_decision(proof, count, decided):
+    if proof["wrong"]:
+        raise Wrong(f"The owner decision does not cover a wrong event: {', '.join(proof['wrong'])}. {count}")
+    if proof["loads"] < 1:
+        raise Wrong(f"The owner decision does not cover a proof without a good load: {count}")
+    missing = f". Not proved: {', '.join(proof['missing'])}" if proof["missing"] else ""
+    return f"{count}{missing}. Owner decision: {decided}"
+
+
+def readable(proof):
+    lists = (proof.get(name) for name in ("missing", "wrong"))
+    numbers = (proof.get(name) for name in ("events", "proved", "loads", "days"))
+    return all(isinstance(found, list) for found in lists) and all(isinstance(found, int) for found in numbers)
+
+
+def complete(proof, needs_days=True, decided=None):
+    if decided and not readable(proof):
+        raise Wrong("The proof cannot be read: a list or a number is missing")
     count = f"{proof.get('proved')} of {proof.get('events')} events, {proof.get('loads')} loads in a row on"
     count += f" {proof.get('days')} working days"
     names = [*(proof.get("wrong") or ()), *(proof.get("missing") or ())]
@@ -185,6 +212,8 @@ def complete(proof, needs_days=True):
         return count
     if not needs_days and proof.get("missing") == proof.get("wrong") == [] and (proof.get("loads") or 0) >= PROOF_LOADS:
         return f"{count}, enough for the App of /dev"
+    if decided:
+        return by_decision(proof, count, decided)
     raise Wrong(f"The proof is not complete: {count}" + (f". Open: {', '.join(names)}" if names else ""))
 
 

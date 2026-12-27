@@ -36,6 +36,9 @@ SETTINGS = {
     "RP_REFRESH_LIMIT": "60", "RP_FREE_DISK": "1m", "RP_REFRESH_MEMORY": "64m", "RP_WORKER": "on",
 }
 PROOF = {"complete": True, "events": 28, "proved": 28, "missing": [], "wrong": [], "loads": 6, "days": 5}
+FIRST_NIGHT = {**PROOF, "complete": False, "proved": 26, "missing": ["copies_iddi", "price"], "loads": 1, "days": 1}
+DECISION = "The owner said on 27/12: go directly, do not wait"
+TURN = ("2026-12-30", "2026-12-31", "2027-01-04")
 WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
              "signals": 1, "feed": None, "missing": []},
@@ -384,7 +387,8 @@ class Files(unittest.TestCase):
 
     def test_each_option_of_the_program_is_in_the_usage(self):
         text, program = SCRIPT.read_text(), (SOURCE / "cut.py").read_text()
-        for option in ("--domain", "--project", "--dir", "--rp-dir", "--config", "--backup", "--rights", "--at", "--rp-lost", "--dry-run"):
+        for option in ("--domain", "--project", "--dir", "--rp-dir", "--config", "--backup", "--rights", "--at", "--owner-decision",
+                       "--rp-lost", "--dry-run"):
             with self.subTest(option=option):
                 self.assertIn(f'add_argument("{option}"', program)
                 self.assertRegex(text.split("HELP")[1], rf"{option}\b")
@@ -485,6 +489,29 @@ class Rules(unittest.TestCase):
             with self.subTest(change=change):
                 self.wrong(self.rules.complete, {**early, **change}, False)
         self.wrong(self.rules.complete, early)
+
+    def test_the_proof_with_an_owner_decision(self):
+        judge = lambda **change: ({**FIRST_NIGHT, **change}, True, DECISION)
+        text = self.rules.complete(*judge())
+        for part in ("26 of 28 events", "1 loads in a row on 1 working days", "Not proved: copies_iddi, price", f"Owner decision: {DECISION}"):
+            self.assertIn(part, text)
+        self.assertNotIn("Not proved", self.rules.complete(*judge(missing=[], proved=28)))
+        self.assertNotIn(DECISION, self.rules.complete(PROOF, True, DECISION))
+        self.assertIn("The proof is not complete", self.wrong(self.rules.complete, FIRST_NIGHT))
+        cases = [(dict(wrong=["bulk_approve"], loads=6, days=5), "does not cover a wrong event: bulk_approve"), (dict(loads=0, days=0), "does not cover a proof without a good load"),
+                 *((dict([(name, None)]), "The proof cannot be read") for name in ("events", "proved", "missing", "wrong", "loads", "days")),
+                 (dict(complete=True, wrong=None), "The proof cannot be read")]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                self.assertIn(reason, self.wrong(self.rules.complete, *judge(**change)))
+
+    def test_the_text_of_an_owner_decision(self):
+        self.assertEqual(self.rules.decision(f"  {DECISION} "), DECISION)
+        self.assertEqual(self.rules.decision("0123456789"), "0123456789")
+        self.assertEqual(self.rules.decision("\u76f4\u63a5\u8fdb\u5c31\u884c\uff0c\u4e0d\u7528\u7b49\u3002"), "\u76f4\u63a5\u8fdb\u5c31\u884c\uff0c\u4e0d\u7528\u7b49\u3002")
+        for text in ("", "012345678", f"{' ' * 12}yes", "the first line\nthe second", "the first line\u2028the second", "a bell \a in the text", "a wrong byte \udcff here"):
+            with self.subTest(text=text):
+                self.assertIn("10 characters or more", self.wrong(self.rules.decision, text))
 
     def test_the_rights(self):
         report = {"database": "demo", "domains": ["forecast"], "taken": f"{DAY}T08:00:00+00:00", "users": 12, "differences": [], "known": [{}]}
@@ -738,6 +765,119 @@ class Check(CutCase):
         text = self.check("--dry-run", code=4)
         self.assertEqual([name for name, (result, _) in self.points(text).items() if result == "STOP"], ["trial"])
         self.assertFalse((self.folder() / "check.json").exists())
+
+
+class DecisionCase(CutCase):
+    project = SECOND
+
+    def folder(self):
+        return self.place / self.project / self.domain
+
+    def script(self, *words, **options):
+        return super().script(*words, **{"project": self.project, **options})
+
+    def check(self, day, *words, code=0):
+        self.prepare(f"{day}T17:00:00+08:00")
+        return self.go("check", "--rights", self.rights, "--at", "18:00", *words, code=code, now=f"{day}T17:00:00+08:00")
+
+    def cut_on(self, day, *words, code=0):
+        return self.go("cut", *words, code=code, now=f"{day}T18:00:05+08:00")
+
+    def evidence(self):
+        return json.loads((self.folder() / "check.json").read_text())
+
+    def stops(self):
+        return [point["name"] for point in self.evidence()["points"] if point["result"] == "STOP"]
+
+
+class Decision(DecisionCase):
+    def test_the_check_and_the_cut_at_the_turn_of_a_month(self):
+        for project in (SECOND, PROJECT):
+            for day in TURN:
+                with self.subTest(project=project, day=day):
+                    self.project = project
+                    self.change(json.loads(json.dumps({**WORLD, "proof": FIRST_NIGHT})))
+                    shutil.rmtree(self.place, ignore_errors=True)
+                    self.check(day, code=4)
+                    self.assertEqual(self.stops(), ["proof", "month", "trial"])
+                    self.assertNotIn("owner_decision", self.evidence())
+                    text = self.check(day, "--owner-decision", DECISION)
+                    shown = datetime.fromisoformat(day).strftime("%d/%m/%Y")
+                    self.assertRegex(text, rf"GO   month    {shown} is in the (first|last) 3 working days of the month\. Owner decision: {DECISION}")
+                    self.assertIn("1 loads in a row on 1 working days. Not proved: copies_iddi, price. Owner decision: ", text)
+                    self.assertEqual(self.evidence()["owner_decision"], DECISION)
+                    text = self.cut_on(day, "--backup", self.made)
+                    self.assertIn(f"cut forecast: Owner decision: {DECISION}\n", text)
+                    self.assert_rp_owns()
+                    self.assertEqual(self.state()["facts"]["owner_decision"], DECISION)
+                    self.assertEqual((self.folder() / "log").read_text().count(f": Owner decision: {DECISION}\n"), 2)
+
+    def test_the_cut_refuses_another_decision(self):
+        self.check(DAY)
+        self.assertIn("The check has no owner decision", self.cut_on(DAY, "--backup", self.made, "--owner-decision", DECISION, code=1))
+        self.set(proof=FIRST_NIGHT)
+        self.check(TURN[0], "--owner-decision", DECISION)
+        text = self.cut_on(TURN[0], "--backup", self.made, "--owner-decision", "Another text of the owner", code=1)
+        self.assertIn(f"The check has another owner decision: {DECISION}. Nothing was changed", text)
+        self.assertEqual(self.changes(), [])
+        self.assertFalse((self.folder() / "state.json").exists())
+        self.cut_on(TURN[0], "--backup", self.made, "--owner-decision", DECISION)
+        self.assert_rp_owns()
+
+    def test_a_cut_that_goes_on_keeps_its_decision(self):
+        self.check(TURN[0], "--owner-decision", DECISION)
+        self.set(kill={"refresh": "stop"})
+        self.cut_on(TURN[0], "--backup", self.made, code=143)
+        self.assertIn("The cut has another owner decision", self.cut_on(TURN[0], "--owner-decision", "Another text of the owner", code=1))
+        self.assertEqual((self.changes(), self.state()["result"]), ([], "stopped"))
+        self.assertIn(f"Owner decision: {DECISION}", self.cut_on(TURN[0]))
+        self.assert_rp_owns()
+
+    def test_the_decision_covers_only_the_month_and_the_nights(self):
+        cases = [
+            ("proof", lambda: self.set(proof={**FIRST_NIGHT, "wrong": ["approve"]}), "does not cover a wrong event: approve"),
+            ("proof", lambda: self.set(proof={**FIRST_NIGHT, "loads": 0, "days": 0}), "does not cover a proof without a good load"),
+            ("proof", lambda: self.set(proof={}), "The proof cannot be read"),
+            ("proof", lambda: self.set(fail={"tool proof show": [1]}), "rp-service.sh tool proof show ended with 1"),
+            ("owner", lambda: self.set("odoo", owner="rp"), "Both must be odoo"),
+            ("runs", lambda: self.set("odoo", runs=1), "1 forecast runs are open"),
+            ("guard", lambda: self.set("odoo", guard=True), "The guard is on"),
+        ]
+        for name, make, reason in cases:
+            with self.subTest(reason=reason):
+                self.change(json.loads(json.dumps({**WORLD, "proof": FIRST_NIGHT})))
+                make()
+                self.assertIn(reason, self.check(TURN[0], "--owner-decision", DECISION, code=4))
+                self.assertEqual(self.stops(), [name, "trial"])
+                self.assertIn("says STOP", self.cut_on(TURN[0], "--backup", self.made, code=1))
+
+    def test_the_status_shows_the_decision(self):
+        self.check(TURN[0], "--owner-decision", DECISION)
+        self.assertRegex(self.go("status"), rf"Check: GO, .*, owner decision: {DECISION}")
+        self.cut_on(TURN[0], "--backup", self.made)
+        self.assertIn(f"status forecast: Owner decision of the cut: {DECISION}\n", self.go("status"))
+
+    def test_a_text_that_is_no_decision_is_wrong_usage(self):
+        for text in ("too short", "the first line\nthe second line"):
+            with self.subTest(text=text):
+                self.assertIn("10 characters or more", self.go("check", "--owner-decision", text, code=2))
+        self.assertFalse(self.place.exists())
+
+
+class DecisionOfSeasons(DecisionCase):
+    domain = "seasons"
+
+    def test_the_check_and_the_cut_at_the_turn_of_a_month(self):
+        self.settings(RP_WORKER=None)
+        for day in TURN:
+            with self.subTest(day=day):
+                self.change(json.loads(json.dumps(WORLD)))
+                shutil.rmtree(self.place, ignore_errors=True)
+                self.check(day, code=4)
+                self.assertEqual(self.stops(), ["month", "trial"])
+                self.assertNotIn("proof", self.check(day, "--owner-decision", DECISION))
+                self.cut_on(day, "--backup", self.made)
+                self.assert_rp_owns()
 
 
 class Cut(CutCase):
@@ -1258,7 +1398,9 @@ class Usage(unittest.TestCase):
         cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "demand"], "Give --domain"),
                  (["cut", "--domain", "forecast"], "Give --project"), (["cut", *good, "--rp-lost"], "--rp-lost does not belong to cut"),
                  (["check", *good, "--backup", "x"], "--backup does not belong to check"), (["status", *good, "--dry-run"], "--dry-run does not belong to status"),
-                 (["back", *good, "--at"], "Missing value for --at"), (["back", *good, "now"], "Unknown argument: now")]
+                 (["back", *good, "--at"], "Missing value for --at"), (["back", *good, "now"], "Unknown argument: now"),
+                 (["back", *good, "--owner-decision", DECISION], "--owner-decision does not belong to back"),
+                 (["check", *good, "--owner-decision", ""], "Empty value for --owner-decision")]
         for words, text in cases:
             with self.subTest(words=words):
                 result = self.run_script(*words)

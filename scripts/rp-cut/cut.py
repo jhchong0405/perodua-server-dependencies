@@ -73,6 +73,7 @@ class Job:
         self.service = calls.Service(self.run, options.rp_dir, self.project)
         self.app = calls.App(self.run, Path(self.settings["RP_APP_DIR"]), self.database, self.project + beside)
         self.at = rules.now()
+        self.decision = options.owner_decision
         self.load_seconds = None
         self.seen = None
         self.holding = set()
@@ -260,7 +261,7 @@ def point_load(job):
 
 
 def point_proof(job):
-    return rules.complete(job.service.proof(), needs_days=job.project != PROJECTS[0])
+    return rules.complete(job.service.proof(), needs_days=job.project != PROJECTS[0], decided=job.decision)
 
 
 def point_rights(job):
@@ -305,6 +306,8 @@ def point_memory(job):
 
 def point_month(job):
     if reason := rules.turn_of_month(job.at.date()):
+        if job.decision:
+            return f"{reason}. Owner decision: {job.decision}"
         raise Wrong(reason)
     return f"{job.at:%d/%m/%Y} is not at the turn of a month"
 
@@ -415,6 +418,8 @@ def check(job):
     begun = rules.now()
     job.at = rules.planned(job.options.at, begun)
     job.say(f"check for a cut at {rules.shown(job.at)}")
+    if job.decision:
+        job.say(f"Owner decision: {job.decision}")
     points = judge(job, CHECK[job.domain])
     wrong = stops(points)
     evidence = {
@@ -423,6 +428,7 @@ def check(job):
         "time": rules.shown(begun),
         "at": rules.shown(job.at),
         "points": points,
+        **decision_in({"owner_decision": job.decision}),
     }
     if not wrong:
         real, told = rules.closed(job.load_seconds)
@@ -454,6 +460,20 @@ def evidence_of(job):
     if now > rules.moment(found["at"]) + rules.START_LATE:
         raise Wrong(f"The users know the start time {found['at']}, and it is over. Run {job.how('check')} and tell them")
     return found
+
+
+def decision_in(held):
+    return {"owner_decision": held["owner_decision"]} if held.get("owner_decision") else {}
+
+
+def take_decision(job, held, name):
+    kept, given = held.get("owner_decision"), job.options.owner_decision
+    if given and given != kept:
+        text = f"The {name} has {f'another owner decision: {kept}' if kept else 'no owner decision'}. Nothing was changed"
+        raise Wrong(f"{text}. Give the text of the {name}, or no text")
+    job.decision = kept
+    if kept:
+        job.say(f"Owner decision: {kept}")
 
 
 def timer_off(job):
@@ -913,6 +933,7 @@ def wait_for_start(job, at):
 def cut(job):
     goes_on = other_command(job)
     if goes_on:
+        take_decision(job, job.state.facts, "cut")
         job.load_seconds = job.state.facts["load_seconds"]
     if goes_on and job.options.dry_run:
         show(job, cut_steps(job))
@@ -926,6 +947,7 @@ def cut(job):
             job.hold(name)
     else:
         evidence = evidence_of(job)
+        take_decision(job, evidence, "check")
         job.load_seconds, at = evidence["load_seconds"], rules.moment(evidence["at"])
         if not job.options.backup:
             raise Wrong("Give the file about the backup of Odoo with --backup FILE")
@@ -943,7 +965,7 @@ def cut(job):
             return 0
         job.keep_settings()
         names = ("load_seconds", "closed_minutes", "commit", "image")
-        job.state.begin("cut", backup=made, **{name: evidence[name] for name in names})
+        job.state.begin("cut", backup=made, **{name: evidence[name] for name in names}, **decision_in(evidence))
         job.say(f"The cut {job.state.data['run']} starts. Backup of Odoo: {made['name']}, {made['size']} bytes, {made['time']}")
     try:
         go(job, cut_steps(job))
@@ -1181,8 +1203,11 @@ def reopen(job, cause):
 def status(job):
     held = job.state
     if held.data:
+        kept = held.facts.get("owner_decision")
         text = f"{held.command} of {held.data['begun']}: {held.result}"
         job.say(text + (f", {held.data['cause']}" if held.data.get("cause") else ""))
+        if kept:
+            job.say(f"Owner decision of the cut: {kept}")
         for name, step in held.data["steps"].items():
             job.say(f"  {name:<10}{step['state']}, {step.get('ended') or step.get('started')}. {step.get('found') or ''}")
     else:
@@ -1216,6 +1241,8 @@ def check_line(job):
     found = rules.read_json(path)
     age = rules.now() - rules.moment(found["time"])
     text = f"{found['result']}, {found['time']}, {rules.long(age.total_seconds())} old, for a cut at {found['at']}"
+    if kept := found.get("owner_decision"):
+        text += f", owner decision: {kept}"
     return text + (". It is too old for a cut" if age > rules.CHECK_AGE else "")
 
 
@@ -1231,6 +1258,13 @@ def own_lock(project):
 COMMANDS = {"check": check, "cut": cut, "back": back, "abort": abort, "status": status}
 
 
+def owner_decision(text):
+    try:
+        return rules.decision(text)
+    except Wrong as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def parsed(arguments):
     parser = argparse.ArgumentParser(prog="rp-cut.sh", allow_abbrev=False)
     parser.add_argument("command", choices=COMMANDS)
@@ -1242,6 +1276,7 @@ def parsed(arguments):
     parser.add_argument("--backup", type=Path)
     parser.add_argument("--rights", type=Path)
     parser.add_argument("--at")
+    parser.add_argument("--owner-decision", type=owner_decision)
     parser.add_argument("--rp-lost", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     options = parser.parse_args(arguments)

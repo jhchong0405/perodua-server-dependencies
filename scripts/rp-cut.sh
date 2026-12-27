@@ -12,8 +12,10 @@ COMMAND='' DOMAIN='' PROJECT='' NON_INTERACTIVE=0 GIVEN=() PASSED=()
 usage() {
     cat <<'HELP'
 Usage, on the App server:
-       sudo bash rp-cut.sh check  --domain D --project P --rights FILE [--at HH:MM] [--dry-run]
-       sudo bash rp-cut.sh cut    --domain D --project P --backup FILE [--dry-run]
+       sudo bash rp-cut.sh check  --domain D --project P --rights FILE [--at HH:MM]
+                                  [--owner-decision "TEXT"] [--dry-run]
+       sudo bash rp-cut.sh cut    --domain D --project P --backup FILE
+                                  [--owner-decision "TEXT"] [--dry-run]
        sudo bash rp-cut.sh abort  --domain D --project P [--dry-run]
        sudo bash rp-cut.sh back   --domain D --project P [--rp-lost] [--dry-run]
        sudo bash rp-cut.sh status --domain D --project P
@@ -30,6 +32,10 @@ check      Reads each point that must be right before a cut, and prints one line
            It prints the closed time and the text for the users.
            --rights FILE  The report of tools.odoo_exit.cut_rights.
            --at HH:MM     The planned start (default: in one hour).
+           --owner-decision "TEXT"  The owner permits a cut at the turn of a month and
+                          with a proof that is not complete. TEXT has 10 characters or
+                          more and no line break. One good load is still necessary, and
+                          no event may be wrong.
 cut        Needs a check with GO of the last 12 hours, and waits for its start time.
            Odoo refuses changes of the domain, RP loads the rows and becomes the owner,
            and the users go to RP. Then it makes a backup of RP and compares both sides.
@@ -37,6 +43,8 @@ cut        Needs a check with GO of the last 12 hours, and waits for its start t
            After that, the script stops and prints the command that goes on.
            --backup FILE  Three lines about the backup of Odoo: NAME=, SIZE= (bytes)
                           and TIME= (with the offset, such as +0800).
+           The owner decision comes from the check. The option is not necessary here: with
+           another text the cut refuses.
 abort      Ends a cut that is not complete: Odoo is the owner again. It refuses when RP
            is the owner already.
 back       Brings the domain back to Odoo, on the same day or after weeks. RP first
@@ -66,7 +74,7 @@ shift
 case $COMMAND in -h|--help|help) usage; exit 0 ;; esac
 while (($#)); do
     case $1 in
-        --domain|--project|--dir|--rp-dir|--config|--backup|--rights|--at)
+        --domain|--project|--dir|--rp-dir|--config|--backup|--rights|--at|--owner-decision)
             (($# >= 2)) || usage_error "Missing value for $1"
             [[ -n $2 ]] || usage_error "Empty value for $1"
             case $1 in
@@ -93,8 +101,8 @@ allowed() {
     done
 }
 case $COMMAND in
-    check) allowed --rights --at --dry-run ;;
-    cut) allowed --backup --dry-run ;;
+    check) allowed --rights --at --owner-decision --dry-run ;;
+    cut) allowed --backup --owner-decision --dry-run ;;
     abort) allowed --dry-run ;;
     back) allowed --rp-lost --dry-run ;;
     status) allowed ;;
