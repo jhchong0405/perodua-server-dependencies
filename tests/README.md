@@ -1661,6 +1661,7 @@ model of the databases in the fake Docker. `test_rp_image.py` runs `rp-image.sh`
 small git repository and a fake Docker (the Mac).
 
 `test_rp_cut.py` and `test_rp_cut_faults.py` run `rp-cut.sh` with stand-ins for Docker, Odoo and `rp-service.sh`.
+`test_rp_cut_join.py` runs the calls of `rp-cut.sh` against the real `rp-service.sh`, with the fake Docker of `test_rp_service.py`.
 
 `check-rp-service.sh` runs `rp-service.sh` on a real engine. Run it on the Mac,
 from the kit repository:
