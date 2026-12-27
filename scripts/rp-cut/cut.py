@@ -276,7 +276,8 @@ def point_backups(job):
         raise Wrong(f"The daily backup of RP is off. Run {job.kit('timer on backup')}")
     if job.run("systemctl", ["systemctl", "is-active", timer], calls.QUICK).out.strip() != "active":
         raise Wrong(f"The timer {timer} does not run. Run {job.kit('timer on backup')}")
-    good = rules.read_pairs(folder / "last-backup").get("GOOD")
+    record = folder / "last-backup"
+    good = rules.read_pairs(record).get("GOOD") if record.is_file() else None
     if not good or job.at - rules.moment(good) > BACKUP_FRESH:
         raise Wrong(f"The last good backup of RP is of {good or 'never'}. Run {job.kit('backup')}")
     return f"the timer runs, the last good backup is of {good}"
