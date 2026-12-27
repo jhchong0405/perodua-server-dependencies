@@ -1560,7 +1560,7 @@ tool_gateway() {
         return 0
     fi
     gateway_key || die "The key of the Gateway is missing. Run: $(make_key)"
-    quick docker run --rm --init --interactive --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
+    quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
         --network "$APP_NETWORK" --volume "${PROJECT}_gateway:$folder:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
         - gateway-proof "$RP_GATEWAY_URL" "$folder/key" < "$CHECKS" || exit 1
 }

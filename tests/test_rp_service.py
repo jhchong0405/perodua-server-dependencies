@@ -2261,7 +2261,7 @@ class Worker(WorkerCase):
         self.assertEqual(call[call.index("--network"):], [
             "--network", "app_default", "--volume", f"{PROJECT}_gateway:/run/rp/gateway:ro", "--entrypoint", "python", PINS["RP_REFRESH_IMAGE"],
             "-", "gateway-proof", GATEWAY, "/run/rp/gateway/key"])
-        for option in ("--read-only", "--interactive", "--cap-drop", "no-new-privileges"):
+        for option in ("--read-only", "-i", "--cap-drop", "no-new-privileges"):
             self.assertIn(option, call)
         server.key = "rp-feed@example.com:another"
         message = self.refused(1, "tool", "gateway")
