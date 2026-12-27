@@ -8,9 +8,9 @@ the App into a new database and then puts that database into service.
 | Part | Where |
 | --- | --- |
 | Folder | `/opt/perodua-rp` |
-| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs |
+| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs. With `RP_WORKER=on` also `worker` |
 | Port | `127.0.0.1:18762`, only for nginx on the same server |
-| Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes). `perodua-rp-backup.timer` is off by default |
+| Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes). `perodua-rp-backup.timer` and `perodua-rp-alarms.timer` are off by default |
 | Locks | One command of `rp-service.sh` for each service at a time. One `refresh`, `backup` or `restore` at a time on the server. `install`, `update`, `refresh`, `backup` and `restore` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
 
 This page names the service of `/dev`. A second service for the App of `/uat` runs
@@ -19,6 +19,7 @@ beside it: see [A second service for /uat](#a-second-service-for-uat).
 `rp-service.sh` asks no question and needs no typed secret. Each command that
 changes something takes `--dry-run`. The exit codes are 0 (done), 1 (error),
 2 (usage) and 3 (another command, a load of the other service or a roll runs).
+`tool comparison` also has 4 (a difference).
 
 ## 1. Make the images (on the Mac)
 
@@ -78,17 +79,20 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_DB_MEMORY` | The memory limit of the database, 4g or more. One list or one record of Job Order takes about 1.5 GB for one or two seconds, and a refresh takes about 2 GB in its step `check`. Above the limit the kernel stops the database: the refresh fails, and the pages are away for some seconds |
 | The other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
-| `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped |
+| `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped. A service with a proof of the forecasts (`reports/forecast-proof.json`) needs 120, because the proof is a part of the refresh |
 | `RP_FREE_DISK` | The free space that the disk must have before a refresh, a backup, a restore and a pull. Below it the command stops |
 | `RP_BACKUP_TIME` | The time of the backup, KL time, when its timer is on (default 01:00). The timer starts again 2 hours later |
 | `RP_BACKUP_KEEP` | The number of backup files that stay, 1 to 365 (default 7) |
+| `RP_WORKER` | `on` or `off` (default). See [The worker](#the-worker) |
+| `RP_WORKER_MEMORY` | The memory limit of the worker (default 1g) |
+| `RP_GATEWAY_URL` | The address of the Gateway of the App in the network of the App: `http://odoo:8069/perodua/api/v1`. Empty by default |
 
 When the server has no memory left, the kernel stops the containers of this
 service before the App. The database has at most 2 CPUs and the refresh 1 CPU.
 
 The database makes its two passwords at its first start and keeps them in Docker
-volumes. The refresh container is the only one with a way to the database server
-of the App. It reads the password file of the App, mounted read only.
+volumes. Only the refresh container and the worker have a way to the database server
+of the App. They read the password file of the App, mounted read only.
 
 ## 3. First refresh
 
@@ -236,6 +240,106 @@ A release that changed the RP database cannot go back to an older image on the
 same data. In that case run `uninstall --purge --confirm perodua-rp`, `install`
 with the old `release.env`, `refresh` and `allow`. When RP has data of its own, run
 `restore` with a backup that the old release made in place of `refresh`.
+
+## The worker
+
+The worker calculates the forecast runs of RP, reads their inputs from the App, sends the
+forecasts to the App and compares both sides each hour. It does this only when RP owns the
+forecasts. While the App owns them, the worker waits and changes nothing.
+
+With `RP_WORKER=off` the service is the same as without a worker.
+
+### Switch it on
+
+1. Make the account of RP in the App, and put its login and password into a file with one
+   line `login:password`. Only root must be able to read the file.
+2. Save the key, then remove the file:
+
+   ```bash
+   sudo bash rp-service.sh gateway-key < FILE
+   sudo bash rp-service.sh status
+   ```
+
+   `status` must show `Gateway key: there`. No command shows the key. A new key needs no
+   restart.
+3. Write a file with these two lines and update the service:
+
+   ```
+   RP_WORKER=on
+   RP_GATEWAY_URL=http://odoo:8069/perodua/api/v1
+   ```
+
+   ```bash
+   sudo bash rp-service.sh update --config FILE --dry-run
+   sudo bash rp-service.sh update --config FILE
+   sudo bash rp-service.sh timer on alarms
+   ```
+
+`update` stops before it changes anything when one of these is missing:
+
+| Need | Reason |
+| --- | --- |
+| A release with a worker | The files or the image of an older release do not have it |
+| `RP_GATEWAY_URL` | There is no default |
+| The key | Run `gateway-key` |
+| The `odoo` container of the App in `RP_APP_DIR` | The worker joins the own network of this App. The name `odoo` is only the App of this service there, so the service of `/dev` cannot reach the App of `/uat` |
+| `RP_WORKER_MEMORY` of free memory | Each worker takes up to 1 GB more. Read it with `free -h` |
+
+A new service needs `install` with `RP_WORKER=off` first.
+
+The worker starts last. `stop`, `update`, `uninstall` and the last step of `restore` stop it
+before the database. A refresh does not stop it: the worker waits by itself. When the worker
+does not stay up after an `update`, the last good service runs again.
+
+A roll of the App makes a new `odoo` container. The worker finds it again without a command.
+To remove an App with its network, first switch the worker off.
+
+### Alarms
+
+`timer on alarms` starts `perodua-rp-alarms.timer`. Each 5 minutes it reads the `ALARM` and
+`CLEAR` lines of the worker and the last comparison. It writes `reports/alarms.json` and one
+line into the journal for each change:
+
+```bash
+sudo journalctl -u perodua-rp-alarms.service | grep -E 'ALARM|CLEAR'
+```
+
+`status` shows the open alarms. An alarm closes when the worker says so, or when the worker
+does not repeat it for 2 hours. The codes `ROW`, `DECISION` and `APPLY` name one refused row
+or decision: they are in the journal and under `events` in the file, and they do not stay open.
+
+| Code | Meaning |
+| --- | --- |
+| `WORKER` | The container of the worker does not run |
+| `SETTINGS`, `ACCOUNT` | The address or the key is wrong, or the account has no right |
+| `SILENT` | The App does not answer |
+| `LATE`, `QUEUE` | Changes wait for more than 5 minutes, or the App does not work on them |
+| `REFUSED`, `HEAD`, `GAP` | The App refuses rows or batches, or a batch is missing |
+| `DIFFERENT`, `UNKNOWN` | The comparison found a difference that needs a person |
+| `COMPARE`, `UNREAD`, `FAULT`, `OWNER` | The worker cannot compare or send. Read its log |
+
+### Commands for the day of a cut
+
+`docs/rp-cut.md` has the steps. These commands ask no question, and each one that changes
+something takes `--dry-run`. The result is on the standard output. All other lines are on
+the standard error.
+
+| Command | What it does |
+| --- | --- |
+| `refresh --no-calculate` | A refresh without the calculation of all forecasts after the swap |
+| `refresh --with-roll-lock`, `backup --with-roll-lock` | For a caller that holds the lock of the rolls. The command checks that `/root/grey-oracle.lock` or `/root/uat.lock` is held at this moment. It cannot see who holds it: the caller takes both |
+| `tool guard on\|off\|state --domain D [--wait N]` | Stops or permits the writes of the App on the tables of the domain `forecast`, `seasons` or `demand`. It prints `on` or `off` |
+| `tool comparison [--last]` | Compares all forecasts of both sides, or shows the last report of the worker. It ends with 0 (equal), 4 (a difference, or the App refuses a change) or 1 (not compared) |
+| `tool proof show`, `tool proof add FILE` | Shows the proof of the forecasts, or adds the result of two copies |
+| `tool sql runs` | `{"open": 0, "names": []}`: the open runs of RP |
+| `tool sql waiting` | `{"rows": 0, "codes": {}, "refused": 0, "waiting": 0, "decisions": 0}`: `waiting` is the sum of the rows and the decisions on their way to the App. `refused` and `codes` are the rows that the App refused |
+| `tool sql owner` | `{"forecast": {"owner": "rp", "since": "2026-12-27T05:00:00Z"}}`: the owner of each domain in RP |
+| `tool sql number` | `{"forecast": 500432}`: the highest number of a forecast in RP |
+| `api stop`, `api start` | Takes the pages of RP away and back. The worker goes on |
+| `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused |
+
+`tool sql` only reads and needs no lock. All other commands of this table end with 3 while
+another command of the same service runs.
 
 ## Switch the refresh timer off and on
 
@@ -478,8 +582,10 @@ sudo sed -i '/^RP_REFRESH_LIMIT=/d' /opt/perodua-rp/rp-service.env /opt/perodua-
 An older kit also does not know the choice of `timer off`: its `update` starts the
 refresh timer again.
 
-`RP_BACKUP_TIME` and `RP_BACKUP_KEEP` are in the saved settings only when they are not the
-default. Delete these two lines too before you run `update` from an older kit. When the
+`RP_BACKUP_TIME`, `RP_BACKUP_KEEP`, `RP_WORKER`, `RP_WORKER_MEMORY` and `RP_GATEWAY_URL` are in
+the saved settings only when they are not the default. Delete these lines too before you run
+`update` from an older kit. Before that, run `timer off alarms` and `update` with `RP_WORKER=off`
+from this kit: an older script does not stop the worker. When the
 first service goes back to an older kit, no load of the second service starts, because the
 older script does not know the lock of the loads.
 
@@ -521,5 +627,10 @@ RP_SOURCE_DATABASE=perodua_uat
 | The message has `of the other RP service runs` | Wait for the refresh, the backup or the restore of the other service. A timer starts again 2 hours after its first time |
 | The message has `the script of an older kit` | Run `update` of the service in the named folder with this kit |
 | The message has `belongs to the project` | Give the `--project` and the `--dir` of one service |
+| `RP_WORKER is on` in a message of `update` | The message names what is missing: see [Switch it on](#switch-it-on) |
+| `Worker:   on, and its container does not run` | `sudo docker logs` of the `worker` container, correct the cause, then `update` |
+| `Alarms:   1 open` or more | Read the text under the line, and the table in [Alarms](#alarms) |
+| `Pages:    away` | Somebody ran `api stop`. Run `sudo bash rp-service.sh api start` |
+| `RP_REFRESH_LIMIT=60 is below 120` | Put `RP_REFRESH_LIMIT=120` into a file and run `update --config FILE` |
 | `Backup: failed` | Read the message, or `sudo journalctl -u perodua-rp-backup.service`. Correct the cause, then run `backup`. The older files stay |
 | `Restore: failed` | The pages keep the data. The message names the step: a changed file, different rows, or a release that is older than the backup |
