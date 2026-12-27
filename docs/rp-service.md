@@ -436,6 +436,22 @@ for example because the database is a copy. Remove the entry `rp` from a copy of
 
 The first service does not change in these steps.
 
+## Pages that RP closes
+
+RP repeats rules of the App. Each refresh compares them with the App. When the App has a
+newer rule, RP closes the pages of that rule, or it leaves out a value and the page says so.
+All other pages stay open. This is no fault: the refresh ends with 0.
+
+- The line `check done` of the refresh names the closed pages after `newer_rule=`. The part
+  `rules` of the report names each rule and the reason.
+- An App with the table `perodua_rule_digest` tells RP which rule changed. Without this table
+  RP sees only the versions of the modules. Then a new version of a module closes all pages of
+  its rules, also when no rule changed.
+- A closed page is not in the menu. A saved address shows the card `Screen closed`. This card
+  is in the web image of the App: an older image shows `Screen not on this site`. Run `update`
+  after a roll that changes the web image.
+- A later release of RP, which knows the newer rules, opens the pages again.
+
 ## Way back
 
 Do the steps from the outside to the inside.
@@ -496,6 +512,7 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Refresh: failed`, and the journal has `The refresh ran longer than N minutes and was stopped.` | Read the last line in the message: it is the last step that ended. Correct the cause of the slow step, or set a higher `RP_REFRESH_LIMIT` with `update --config FILE`. Then run `refresh` |
 | `Refresh: failed`, and the message has `Run refresh again` | The refresh ended without a final report. Run `refresh`. After a good refresh, `status` shows the time of the data |
 | The message has `could not be stopped` or `Docker does not answer` | Docker has a fault. Examine it with `sudo docker ps --all` and `sudo journalctl -u docker`, and correct it. Then run `refresh`: it removes the old container first |
+| `Refresh:  done`, but a page is not in the menu | Read [Pages that RP closes](#pages-that-rp-closes) |
 | `Refresh: skipped` | A roll or another command ran at that time. The timer starts again 2 hours after `RP_REFRESH_TIME`. When it is `skipped` again, run `refresh` |
 | `Disk: The disk has ... MB free` | Free some space on the server. No refresh starts below `RP_FREE_DISK` |
 | `Refresh: stopped before its end` | The server or the command stopped. Run `refresh` |
