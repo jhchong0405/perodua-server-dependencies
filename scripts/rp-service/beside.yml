@@ -26,7 +26,7 @@ services:
         POSTGRES_PASSWORD="$$(cut -d: -f5 /run/rp/owner/pgpass)"
         RP_APP_PASSWORD="$$(cut -d: -f5 /run/rp/app/pgpass)"
         export POSTGRES_PASSWORD RP_APP_PASSWORD
-        exec docker-entrypoint.sh postgres
+        exec docker-entrypoint.sh postgres -c max_locks_per_transaction=256
     volumes:
       - data:/var/lib/postgresql/data
       - owner:/run/rp/owner
