@@ -40,7 +40,7 @@ WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
              "signals": 1, "feed": None, "missing": []},
     "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "waiting": [], "refused": 0, "up": True, "pages": True,
-           "worker": True, "key": "there", "different": 0},
+           "worker": "runs", "key": "there", "different": 0},
     "events": {"same": 3, "changed": [], "added": 0, "removed": []},
     "loads": [], "proof": PROOF, "started": "2026-12-13T09:00:00.123456789Z", "sends": True,
     "fail": {}, "fail_after": {}, "pause": {}, "pause_after": {}, "kill": {},
@@ -55,6 +55,7 @@ PLACE, RP, PROJECT = Path(os.environ["FAKE_PLACE"]), Path(os.environ["FAKE_RP"])
 ROOT = PLACE / "fs"
 NOW = datetime.fromisoformat(os.environ["TEST_NOW"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
+WORKER = {"runs": "running since 2026-12-13T09:00:00Z", "restarts": "and its container does not run (restarting)", "missing": "and its container is missing"}
 
 
 @contextmanager
@@ -244,7 +245,7 @@ def kit():
     elif words[0] == "stop":
         step(key, lambda found: found["rp"].update(up=False))
     elif words[0] == "status":
-        step(key, lambda found: print(f"Worker:   on\nGateway key: {found['rp']['key']}"))
+        step(key, lambda found: print(f"Worker:   on, {WORKER[found['rp']['worker']]}\nGateway key: {found['rp']['key']}"))
     else:
         sys.exit(f"fake rp-service: {args}")
 
@@ -319,7 +320,7 @@ def docker():
         elif "service=refresh" in asked:
             print("\n".join(loads))
         elif "service=worker" in asked:
-            print("worker1" if rp["up"] and rp["worker"] else "")
+            print("worker1" if rp["up"] and rp["worker"] != "missing" else "")
         elif rp["up"]:
             print("api1" if "service=api" in asked else "db1\napi1")
     elif args[0] == "inspect":
@@ -677,7 +678,8 @@ class Check(CutCase):
         cases = [
             ("service", lambda: self.set("rp", pages=False), "RP answers 000 in place of 401"),
             ("worker", lambda: self.settings(RP_WORKER=None), "RP_WORKER is off"),
-            ("worker", lambda: self.set("rp", worker=False), "The container of the worker does not run"),
+            ("worker", lambda: self.set("rp", worker="missing"), "The container of the worker does not run"),
+            ("worker", lambda: self.set("rp", worker="restarts"), "The container of the worker does not run"),
             ("worker", lambda: self.set("rp", key="missing"), "The key of the Gateway is missing"),
             ("app", lambda: self.set("odoo", missing=["perodua_rp_feed"]), "The App has no table perodua_rp_feed"),
             ("owner", lambda: self.set("odoo", owner="rp"), "The owner is rp in Odoo and odoo in RP"),

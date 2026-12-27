@@ -216,9 +216,11 @@ def commit(job):
 def point_worker(job):
     if job.settings["RP_WORKER"] != "on":
         raise Wrong(f"RP_WORKER is off. Put RP_WORKER=on into a file and run {job.kit('update --config FILE')}")
-    if len(job.service.containers("worker")) != 1:
-        raise Wrong(f"The container of the worker does not run. Run {job.kit('update')}")
-    if not re.search(r"^Gateway key:\s+there", job.service.status(), re.MULTILINE):
+    text = job.service.status()
+    worker = re.search(r"^Worker:\s+(.*)$", text, re.MULTILINE)
+    if not worker or not worker[1].startswith("on, running"):
+        raise Wrong(f"The container of the worker does not run: {worker[1] if worker else 'no state'}. Run {job.kit('update')}")
+    if not re.search(r"^Gateway key:\s+there", text, re.MULTILINE):
         raise Wrong(f"The key of the Gateway is missing. Run {job.kit('gateway-key')} < FILE")
     return "the worker runs, and the key of the Gateway is there"
 

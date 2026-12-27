@@ -169,7 +169,7 @@ class World:
             "tool sql owner": lambda: json.dumps({self.domain: {"owner": self.rp["owner"], "since": self.rp["since"]}}),
             "tool sql number": lambda: json.dumps({"forecast": self.rp["number"]}),
             "tool comparison": lambda: json.dumps({"different": 0, "rows": {"rp": 5, "odoo": 5}, "on_the_way": 0, "refused_by_odoo": 0, "alarms": {}}),
-            "status": lambda: "Worker:   on\nGateway key: there",
+            "status": lambda: "Worker:   on, running since 2026-12-13T09:00:00Z\nGateway key: there",
         }
         if key in answers:
             return Call(key, False, 1, answers[key])
