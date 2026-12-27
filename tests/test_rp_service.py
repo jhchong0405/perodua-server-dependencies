@@ -306,6 +306,7 @@ elif args[:1] == ["compose"]:
 elif args[:2] == ["ps", "--quiet"] and any(a.startswith("label=com.docker.compose.project.working_dir=") for a in args):
     folder = args[3].split("=", 2)[2]
     names = [state["odoo"][folder]["id"]] if folder in state["odoo"] else []
+    names += [] if "label=com.docker.compose.oneoff=False" in args else state["odoo_runs"]
     out = "".join(name + "\n" for name in (names if args[-1].endswith("=odoo") else state["app"]))
 elif args[:3] == ["ps", "--all", "--format"]:
     out = "".join(name + "\n" for name in state["owners"])
@@ -830,7 +831,7 @@ class ServiceCase(unittest.TestCase):
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
-            "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "owner_row": "1 rp 0 0 0\n",
+            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
                      str(self.tmp / "app-uat"): {"id": "odoo2", "project": "app-uat", "networks": [["shared", "odoo"], ["app-uat_default", "odoo"]]}}}))
@@ -2261,6 +2262,9 @@ class Worker(WorkerCase):
         self.assertEqual(call[call.index("--network"):], [
             "--network", "app_default", "--volume", f"{PROJECT}_gateway:/run/rp/gateway:ro", "--entrypoint", "python", PINS["RP_REFRESH_IMAGE"],
             "-", "gateway-proof", GATEWAY, "/run/rp/gateway/key"])
+        self.set_state(odoo_runs=["odoo-run-1"])
+        self.assertEqual(self.ok("tool", "gateway"), PROVED + "\n")
+        self.set_state(odoo_runs=[])
         for option in ("--read-only", "-i", "--cap-drop", "no-new-privileges"):
             self.assertIn(option, call)
         server.key = "rp-feed@example.com:another"

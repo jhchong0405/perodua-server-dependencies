@@ -574,7 +574,8 @@ gateway_key() {
 }
 make_key() { printf 'sudo bash rp-cut.sh key --domain forecast --project %s' "$PROJECT"; }
 app_containers() {
-    docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter "label=com.docker.compose.service=$1"
+    docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter label=com.docker.compose.oneoff=False \
+        --filter "label=com.docker.compose.service=$1"
 }
 find_app_network() {
     local id project name alias found='' host=${RP_GATEWAY_URL#http://}
