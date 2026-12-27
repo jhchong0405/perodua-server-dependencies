@@ -2,6 +2,7 @@ import base64
 import json
 import re
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -10,6 +11,10 @@ checks.py subjects FILE
 checks.py hub-entry HOST PREFIX   (the present value on the standard input)
 checks.py rows                    (the data of pg_restore on the standard input)
 checks.py roles FILE [ROLE]...    (the roles that the server has)
+checks.py gateway-key             (one line login:password on the standard input)
+checks.py alarms-since FILE
+checks.py alarms-text FILE
+checks.py alarms FILE NEW STATE LOG COMPARISON
 """
 KEY_FILE_LIMIT = 64 * 1024
 KEY_BITS = 2048
@@ -28,6 +33,19 @@ COPY_END = b"\\.\n"
 ROLE = r"[a-z_][a-z0-9_]*"
 ROLE_LINE = re.compile(rf"(?:CREATE|ALTER) ROLE ({ROLE})(?: .*)?;")
 MEMBER_LINE = re.compile(rf"GRANT ({ROLE}) TO ({ROLE})(?: .*)?;")
+ACCOUNT_LIMIT = 1024
+ACCOUNT = re.compile(r"[^:\x00-\x1f\x7f]+:[^\x00-\x1f\x7f]+")
+ALARMS = "rp.alarms/1"
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
+ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+)(?:: ?(.*))?")
+SECOND = len("2026-01-01T00:00:00")
+EVENTS = ("ROW", "DECISION", "APPLY")
+COMPARED = ("DIFFERENT", "UNKNOWN")
+FEED = "forecast-feed"
+WORKER = ("kit", "WORKER")
+EVENTS_KEPT = 20
+REPEATED = timedelta(hours=2)
+CLOCK = "%Y-%m-%d %H:%M:%S %z"
 EMPTY = (
     "The input is empty. Without a value the hub uses the clients in its code (WOM and TMS),"
     " and a value with only rp removes them. Give the full present value,"
@@ -191,6 +209,116 @@ def roles(path, present):
     return "\n".join(wanted)
 
 
+def gateway_key(stream):
+    data = stream.read(ACCOUNT_LIMIT + 1)
+    try:
+        lines = data.decode().splitlines()
+    except UnicodeDecodeError:
+        lines = []
+    if len(data) > ACCOUNT_LIMIT or len(lines) != 1 or not ACCOUNT.fullmatch(lines[0]):
+        raise ValueError("The input is not one line login:password.")
+    return lines[0]
+
+
+def alarm_file(path):
+    try:
+        found = json.loads(Path(path).read_text())
+    except (FileNotFoundError, ValueError):
+        found = {}
+    return found if isinstance(found, dict) and found.get("schema") == ALARMS else {}
+
+
+class Board:
+    def __init__(self, items):
+        self.open = {(item["name"], item["code"]): item for item in items}
+        self.told = []
+
+    def start(self, name, code, text, time):
+        held = self.open.get((name, code))
+        if held is None or held["text"] != text:
+            self.told.append(f"ALARM {name} {code}: {text}")
+        since = held["since"] if held else time
+        self.open[name, code] = {"name": name, "code": code, "text": text, "since": since, "told": time}
+
+    def stop(self, name, code):
+        if self.open.pop((name, code), None):
+            self.told.append(f"CLEAR {name} {code}")
+
+
+def local(stamp):
+    return datetime.fromisoformat(stamp[:SECOND] + "+00:00").astimezone().strftime(CLOCK)
+
+
+def hear(board, lines):
+    events = []
+    for line in lines:
+        match = ALARM.fullmatch(line)
+        if not match or match[4] in COMPARED:
+            continue
+        stamp, kind, name, code, text = match.groups(default="")
+        if code in EVENTS:
+            events.append({"name": name, "code": code, "text": text, "time": local(stamp)})
+            board.told.append(f"ALARM {name} {code}: {text}")
+        elif kind == "CLEAR":
+            board.stop(name, code)
+        else:
+            board.start(name, code, text, local(stamp))
+    return events
+
+
+def judge(before, state, lines, compared, now):
+    time = now.strftime(CLOCK)
+    board = Board(before.get("open", ()))
+    after = before.get("read_to", "")
+    fresh = [line for line in lines if STAMP.match(line) and line.split(" ", 1)[0] > after]
+    events = hear(board, fresh)
+    if compared is not None:
+        texts = compared.get("alarms") or {}
+        for code in COMPARED:
+            if code in texts:
+                board.start(FEED, code, texts[code], time)
+            else:
+                board.stop(FEED, code)
+    if state in ("off", "running"):
+        board.stop(*WORKER)
+    elif state != "busy":
+        board.start(*WORKER, f"The container of the worker does not run ({state}).", time)
+    for (name, code), item in list(board.open.items()):
+        old = now - datetime.strptime(item["told"], CLOCK) >= REPEATED
+        if state == "off" or state == "running" and old and code not in COMPARED:
+            board.stop(name, code)
+    return {
+        "schema": ALARMS,
+        "read": time,
+        "read_to": max([after, *(line.split(" ", 1)[0] for line in fresh)]),
+        "worker": state,
+        "comparison": before.get("comparison") if compared is None else compared,
+        "open": list(board.open.values()),
+        "events": [*before.get("events", ()), *events][-EVENTS_KEPT:],
+    }, board.told
+
+
+def alarms(path, target, state, log, compared):
+    found, told = judge(
+        alarm_file(path),
+        state,
+        Path(log).read_text(errors="replace").splitlines(),
+        json.loads(Path(compared).read_text() or "{}"),
+        datetime.now().astimezone(),
+    )
+    Path(target).write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
+    return "\n".join(told) or None
+
+
+def alarms_text(path):
+    found = alarm_file(path)
+    if not found:
+        return "not read yet"
+    lines = [f"{len(found['open'])} open, read {found['read']}"]
+    lines += [f"          {item['code']} since {item['since']}: {item['text']}" for item in found["open"]]
+    return "\n".join(lines)
+
+
 def main(arguments):
     if len(arguments) == 2 and arguments[0] == "keys":
         return keys(arguments[1])
@@ -202,12 +330,21 @@ def main(arguments):
         return rows(sys.stdin.buffer)
     if len(arguments) >= 2 and arguments[0] == "roles":
         return roles(arguments[1], arguments[2:])
+    if arguments == ["gateway-key"]:
+        return gateway_key(sys.stdin.buffer)
+    if len(arguments) == 2 and arguments[0] == "alarms-since":
+        return alarm_file(arguments[1]).get("read_to") or None
+    if len(arguments) == 2 and arguments[0] == "alarms-text":
+        return alarms_text(arguments[1])
+    if len(arguments) == 6 and arguments[0] == "alarms":
+        return alarms(*arguments[1:])
     sys.stderr.write(USAGE)
     raise SystemExit(2)
 
 
 if __name__ == "__main__":
     try:
-        print(main(sys.argv[1:]))
+        if (answer := main(sys.argv[1:])) is not None:
+            print(answer)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         sys.exit(f"ERROR: {error}")
