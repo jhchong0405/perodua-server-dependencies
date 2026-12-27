@@ -50,6 +50,7 @@ WORLD = {
     "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "waiting": [], "refused": 0, "up": True, "pages": True,
            "worker": "runs", "key": "there", "different": 0},
     "events": {"same": 3, "changed": [], "added": 0, "removed": []}, "account": ACCOUNT, "keys": {"odoo": "old", "rp": "old"}, "refuses": False,
+    "roll": "grey-oracle.lock",
     "loads": [], "proof": PROOF, "started": "2026-12-13T09:00:00.123456789Z", "sends": True,
     "fail": {}, "fail_after": {}, "pause": {}, "pause_after": {}, "kill": {},
 }
@@ -217,8 +218,8 @@ def digest(secret):
 
 def take_key(found, asked):
     secret, = re.findall(r"\ASECRET = '([0-9a-f]{64})'\n", SCRIPT)
-    if not held(ROOT / "root/grey-oracle.lock"):
-        wrong("nobody holds the lock of the rolls while Odoo takes the key")
+    if not held(ROOT / "root" / found["roll"]):
+        wrong(f"nobody holds {found['roll']} while Odoo takes the key")
     note(secret, "given")
     found["keys"]["odoo"] = digest(secret)
     return {"login": asked["login"]}
@@ -1315,6 +1316,17 @@ class Key(CutCase):
                 held.close()
         self.hold(self.fs / "root/uat.lock")
         self.key()
+
+    def test_a_service_that_moved_to_the_other_app_holds_the_lock_of_that_app(self):
+        self.settings(RP_APP_DIR="/opt/perodua-app-uat")
+        self.set(roll="uat.lock")
+        roll = self.hold(self.fs / "root/uat.lock")
+        self.assertIn("BUSY: A roll holds /root/uat.lock. No key was made. Nothing was changed", self.key(code=3))
+        self.assertEqual((self.log(), self.secrets()), ([], []))
+        roll.close()
+        self.hold(self.fs / "root/grey-oracle.lock")
+        self.key()
+        self.assertTrue(self.is_equal())
 
     def test_odoo_that_does_not_take_the_key(self):
         for place in ("fail", "fail_after"):

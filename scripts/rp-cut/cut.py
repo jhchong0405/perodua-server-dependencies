@@ -19,6 +19,7 @@ from rules import Wrong
 DOMAINS = ("forecast", "seasons")
 PROJECTS = ("perodua-rp", "perodua-rp-uat")
 OWN_LOCK = {"perodua-rp": calls.ROLL_LOCKS[0], "perodua-rp-uat": calls.ROLL_LOCKS[1]}
+APP_LOCK = {"/opt/perodua-app-demo": calls.ROLL_LOCKS[0], "/opt/perodua-app-uat": calls.ROLL_LOCKS[1]}
 BACKUP_TIMES = {"perodua-rp": "01:00", "perodua-rp-uat": "01:15"}
 NEEDED = ("RP_HOST", "RP_PREFIX", "RP_PORT", "RP_APP_DIR", "RP_SOURCE_DATABASE")
 PLACE = ("RP_APP_DIR", "RP_SOURCE_DATABASE")
@@ -1284,7 +1285,7 @@ def key(job):
         raise Wrong(f"{rules.NAMES[job.domain]} need no key: RP sends no report of them to Odoo. {UNCHANGED}")
     try:
         if not is_dry:
-            job.hold(OWN_LOCK[job.project])
+            job.hold(APP_LOCK.get(str(job.app.folder), OWN_LOCK[job.project]))
             with job.service.alone():
                 pass
         key_points(job, wanted)
