@@ -94,6 +94,12 @@ class Runner:
         sleep(seconds * PAUSE)
 
     def __call__(self, name, words, seconds, text=""):
+        try:
+            return self.start(name, words, seconds, text)
+        except OSError as error:
+            raise Wrong(f"{words[0]} does not run: {error.strerror}") from error
+
+    def start(self, name, words, seconds, text):
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         places = [self.folder / f"{name}.{kind}" for kind in ("out", "err")]
         child = None
@@ -113,8 +119,6 @@ class Runner:
             except subprocess.TimeoutExpired:
                 self.end(child)
                 code = LATE
-            except OSError as error:
-                raise Wrong(f"{words[0]} does not start: {error.strerror}") from error
             except BaseException:
                 if child:
                     self.end(child)

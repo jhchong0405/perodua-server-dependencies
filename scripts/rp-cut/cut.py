@@ -789,8 +789,7 @@ def other_command(job, lost=False):
         return True
     if held.command == "cut" or lost:
         return False
-    more = " --rp-lost" if held.facts.get("lost") else ""
-    raise Wrong(f"The command {held.command} of {held.data['begun']} is not at its end. Run {job.how(held.command, more)}")
+    raise Wrong(f"The command {held.command} of {held.data['begun']} is not at its end. Run {next_command(job)}")
 
 
 def wait_for_start(job, at):
@@ -1038,8 +1037,7 @@ def status(job):
             job.say(f"{title}: {error}")
     if held.is_open():
         busy = not calls.is_free(calls.lock_file(own_lock(job.project)))
-        more = " --rp-lost" if held.facts.get("lost") else ""
-        job.say("The command runs now" if busy else f"The command is not at its end. Run {job.how(held.command, more)}")
+        job.say("The command runs now" if busy else f"The command is not at its end. Run {next_command(job)}")
     return 0
 
 
@@ -1062,6 +1060,11 @@ def check_line(job):
     age = rules.now() - rules.moment(found["time"])
     text = f"{found['result']}, {found['time']}, {rules.long(age.total_seconds())} old, for a cut at {found['at']}"
     return text + (". It is too old for a cut" if age > rules.CHECK_AGE else "")
+
+
+def next_command(job):
+    more = " --rp-lost" if job.state.facts.get("lost") else ""
+    return job.how(job.state.command, more)
 
 
 def own_lock(project):
@@ -1091,7 +1094,7 @@ def parsed(arguments):
 
 def main(arguments=None):
     options = parsed(arguments)
-    lock = None
+    job = lock = None
     if options.command != "status":
         lock = calls.take(calls.lock_file(own_lock(options.project)))
         if lock is None:
@@ -1108,18 +1111,22 @@ def main(arguments=None):
     except Stopped as stopped:
         if job.state.result == "running" and job.state.data["pid"] == os.getpid():
             job.state.end("stopped")
-            more = " --rp-lost" if job.state.facts.get("lost") else ""
-            job.say(f"Stopped by a signal. Run {job.how(job.state.command, more)}: it goes on at the right step")
+            job.say(f"Stopped by a signal. Run {next_command(job)}: it goes on at the right step")
         else:
             job.say("Stopped by a signal. Nothing was changed")
         return 128 + stopped.number
     except Occupied as error:
         print(f"BUSY: {error}", file=sys.stderr)
         if job.state.is_open():
-            print(f"The command {job.state.command} is not at its end. Start it again later", file=sys.stderr)
+            print(f"The command {job.state.command} is not at its end. Run it again later: {next_command(job)}", file=sys.stderr)
         return calls.BUSY
     except Wrong as error:
         print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
+        if job and job.state.is_open():
+            print(f"The command {job.state.command} is not at its end. Run {next_command(job)}", file=sys.stderr)
         return 1
 
 
