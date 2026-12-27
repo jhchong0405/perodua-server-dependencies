@@ -71,6 +71,7 @@ class Job:
         self.load_seconds = None
         self.seen = None
         self.holding = set()
+        self.is_resumed = False
         self.is_quiet = options.command == "status" or options.dry_run
 
     def read_settings(self):
@@ -476,8 +477,18 @@ def time_for_another(job):
     return spent + facts["load_seconds"] + rules.BESIDE_LOAD <= facts["closed_minutes"] * 60
 
 
+def still_given(job):
+    found = job.app.look(job.domain)
+    if not found["guards"]:
+        raise Wrong(f"The guard is off, and this cut had switched it on. When RP is the owner, run {job.kit(f'tool guard on --domain {job.domain}')}")
+    if found["owner"] != "rp" or not rules.same_second(found["since"], job.state.facts["since"]):
+        raise Wrong(f"The owner in Odoo is {found['owner']} since {found['since']}, not that of this cut")
+
+
 def load(job):
     begun, tries = monotonic(), 0
+    if job.is_resumed:
+        still_given(job)
     while not job.moved():
         answer = job.service.refresh(job.limit_of_cut())
         if answer.code == calls.BUSY:
@@ -816,6 +827,7 @@ def cut(job):
     if goes_on:
         job.say(f"The cut of {job.state.data['begun']} goes on")
         job.state.go_on()
+        job.is_resumed = True
         job.run.limit(job.limit_of_load())
         for name in calls.ROLL_LOCKS:
             job.hold(name)
@@ -829,6 +841,7 @@ def cut(job):
             wait_for_start(job, at)
             for name in calls.ROLL_LOCKS:
                 job.hold(name)
+            evidence = evidence_of(job)
         job.at = rules.now()
         if wrong := stops(judge(job, READY[job.domain])):
             raise Wrong(f"The cut does not start. These points are not ready: {', '.join(wrong)}. Nothing was changed")
