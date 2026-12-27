@@ -1,6 +1,8 @@
+import base64
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -8,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -50,6 +53,10 @@ APP_FILES = ["beside.yml", "beside.conf.template", "bootstrap.sql"]
 WORKER_FILES = SOURCE if WORKER_LINE in (SOURCE / "beside.yml").read_text() else Path(__file__).resolve().parent / "fixtures" / "rp-worker"
 GATEWAY = "http://odoo:8069/perodua/api/v1"
 KEY = "rp-feed@example.com:made-up key: with a colon"
+PROVED = "Odoo takes the saved key of rp-feed@example.com and refuses a wrong key."
+MAKE_KEY = "Run: sudo bash rp-cut.sh key --domain forecast --project "
+NO_BATCH = (404, '{"code": "GATEWAY.BATCH_NOT_FOUND", "detail": "No batch 0."}')
+NO_SIGN_IN = (401, '{"detail": "Incorrect username or password"}')
 STOP_WORKER = ["stop", "-t", "30", "worker1"]
 UAT_ISSUER = ISSUER.replace("/dev/", "/uat/")
 JWK = {"kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256", "n": "u" * 342, "e": "AQAB"}
@@ -117,7 +124,7 @@ def client(name, origin):
 CLIENTS = {"tms": client("TMS", "https://stgisstms.perodua.com.my"), "wom": client("WOM", "https://stgisswom.perodua.com.my"),
            "wom-dev": client("WOM (dev)", "https://wom-dev.example.com:8443")}
 FAKE_DOCKER = r'''#!/usr/bin/env python3
-import fcntl, json, os, sys, time
+import fcntl, json, os, subprocess, sys, time
 args = sys.argv[1:]
 path = os.environ["FAKE_STATE"]
 state = json.load(open(path))
@@ -328,6 +335,14 @@ elif args[:7] == ["run", "--rm", "--pull", "never", "--network", "none", "--entr
     if state["no_module"]:
         sys.stderr.write("/usr/bin/python: No module named rp.forecast.worker\n")
         status = 1
+elif args[:3] == ["run", "--rm", "--init"]:
+    volume, folder, _ = args[args.index("--volume") + 1].split(":")
+    place = f"{os.environ['FAKE_VOLUMES']}/{volume}/_data"
+    words = [word.replace(folder, place) for word in args[args.index("-"):]]
+    words[2] = state["gateway"] or words[2]
+    asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
 elif args[:2] == ["logs", "--timestamps"]:
     out = "".join(line + "\n" for line in state["worker_log"])
 elif args[:1] == ["start"]:
@@ -447,6 +462,30 @@ def load_checks():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def do_GET(self):
+        account = base64.b64decode(self.headers["Authorization"].removeprefix("Basic ")).decode()
+        self.server.asked.append((self.path, account))
+        code, text = self.server.good if account == self.server.key else self.server.bad
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text.encode())
+
+    def log_message(self, *arguments):
+        pass
+
+
+def start_gateway(case, key=KEY, good=NO_BATCH, bad=NO_SIGN_IN):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Gateway)
+    server.key, server.good, server.bad, server.asked = key, good, bad, []
+    server.address = f"http://127.0.0.1:{server.server_port}/perodua/api/v1"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    case.addCleanup(server.server_close)
+    case.addCleanup(server.shutdown)
+    return server
 
 
 def lock_path(name):
@@ -641,6 +680,38 @@ class Checks(unittest.TestCase):
             with self.subTest(data=data[:30]):
                 self.assertEqual(self.refused(read, data), "The input is not one line login:password.")
 
+    def test_the_proof_of_the_key_only_reads(self):
+        server = start_gateway(self)
+        self.file.write_text(KEY + "\n")
+        self.assertEqual(self.checks.gateway_proof(server.address, self.file), PROVED)
+        (first, right), (second, wrong) = server.asked
+        self.assertEqual((first, second, right), ("/perodua/api/v1/batches/0", "/perodua/api/v1/batches/0", KEY))
+        self.assertRegex(wrong, r"^rp-feed@example\.com:[0-9a-f]{64}$")
+
+    def test_a_key_without_a_proof(self):
+        cases = [
+            (dict(key="rp-feed@example.com:another"), 1, "Odoo refuses the saved key of rp-feed@example.com (HTTP 401)."),
+            (dict(good=(403, '{"code": "GATEWAY.FORBIDDEN"}')), 1, "answers HTTP 403 GATEWAY.FORBIDDEN to the saved key"),
+            (dict(good=(404, "<html>made-up key: with a colon</html>")), 1, "answers HTTP 404 to the saved key"),
+            (dict(good=(404, "[]")), 1, "answers HTTP 404 to the saved key"),
+            (dict(good=(503, "")), 1, "answers HTTP 503 to the saved key"),
+            (dict(bad=NO_BATCH), 2, "does not refuse a wrong key of rp-feed@example.com: it answers HTTP 404."),
+        ]
+        self.file.write_text(KEY + "\n")
+        for answers, count, reason in cases:
+            with self.subTest(reason=reason, answers=answers):
+                server = start_gateway(self, **answers)
+                message = self.refused(self.checks.gateway_proof, server.address, self.file)
+                self.assertIn(reason, message)
+                self.assertNotIn("made-up key", message)
+                self.assertEqual(len(server.asked), count)
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            address = f"http://127.0.0.1:{free.getsockname()[1]}/perodua/api/v1"
+            self.assertIn(f"The Gateway at {address} does not answer (ConnectionRefusedError)", self.refused(self.checks.gateway_proof, address, self.file))
+        self.file.write_text("made-up key\n")
+        self.assertEqual(self.refused(self.checks.gateway_proof, server.address, self.file), "The input is not one line login:password.")
+
 
 class Alarms(unittest.TestCase):
     def setUp(self):
@@ -758,7 +829,7 @@ class ServiceCase(unittest.TestCase):
             "report_state": "", "asked": [], "runs": 0, "reports": "", "silent": "", "stays": False, "running of the second": [],
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
-            "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
+            "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
             "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
@@ -2033,7 +2104,7 @@ class Worker(WorkerCase):
         (self.volume() / "key").unlink()
         self.on()
         message = self.refused(1, "update", "--config", self.config, "--release", self.release)
-        self.assertIn("the key of the Gateway is missing. Run: sudo bash rp-service.sh gateway-key < FILE", message)
+        self.assertIn(f"the key of the Gateway is missing. {MAKE_KEY}{PROJECT}. Nothing was changed", message)
         self.assertEqual(self.files(), before)
         self.key()
         self.set_state(free_memory=GB)
@@ -2044,7 +2115,7 @@ class Worker(WorkerCase):
     def test_a_first_install_with_the_worker_says_what_comes_first(self):
         self.config.write_text(self.config.read_text() + f"RP_WORKER=on\nRP_GATEWAY_URL={GATEWAY}\n")
         message = self.refused(1, "install", "--config", self.config, "--release", self.release)
-        self.assertIn("First run sudo bash rp-service.sh install with RP_WORKER=off. Run: sudo bash rp-service.sh gateway-key < FILE", message)
+        self.assertIn(f"First run sudo bash rp-service.sh install with RP_WORKER=off. {MAKE_KEY}{PROJECT}", message)
         self.assertFalse(self.dir.exists())
         self.assert_no_change()
 
@@ -2166,6 +2237,58 @@ class Worker(WorkerCase):
         for name, data in self.files().items():
             if not name.startswith("volumes"):
                 self.assertNotIn(b"made-up key", data, name)
+
+    def proofs(self):
+        return [args for args in self.docker() if args[:3] == ["run", "--rm", "--init"]]
+
+    def test_the_proof_of_the_saved_key(self):
+        server = start_gateway(self)
+        self.set_state(gateway=server.address)
+        self.deploy()
+        self.assertIn(f"The key of the Gateway is missing. {MAKE_KEY}{PROJECT}", self.refused(1, "tool", "gateway"))
+        self.assertEqual(self.proofs(), [])
+        self.key()
+        before = self.files()
+        text = self.ok("tool", "gateway", "--dry-run")
+        self.assertIn(f"DRY-RUN: tool gateway would ask {GATEWAY} in the network app_default with the saved key", text)
+        self.assertEqual((self.proofs(), server.asked), ([], []))
+        logs = []
+        self.hold(self.lock)
+        for turn in range(2):
+            self.assertEqual(self.ok("tool", "gateway"), PROVED + "\n")
+            logs.append(self.log.read_text())
+        call, = self.proofs()
+        self.assertEqual(call[call.index("--network"):], [
+            "--network", "app_default", "--volume", f"{PROJECT}_gateway:/run/rp/gateway:ro", "--entrypoint", "python", PINS["RP_REFRESH_IMAGE"],
+            "-", "gateway-proof", GATEWAY, "/run/rp/gateway/key"])
+        for option in ("--read-only", "--interactive", "--cap-drop", "no-new-privileges"):
+            self.assertIn(option, call)
+        server.key = "rp-feed@example.com:another"
+        message = self.refused(1, "tool", "gateway")
+        self.assertEqual(message.splitlines()[-1], "ERROR: Odoo refuses the saved key of rp-feed@example.com (HTTP 401).")
+        logs.append(self.log.read_text())
+        self.assertEqual({path for path, _ in server.asked}, {"/perodua/api/v1/batches/0"})
+        self.assertEqual((self.volume() / "key").read_text(), KEY + "\n")
+        self.assertEqual(self.files(), before)
+        for text in self.outputs + logs:
+            self.assertNotIn("made-up key", text)
+
+    def test_the_proof_asks_only_the_app_of_its_service(self):
+        server = start_gateway(self)
+        self.with_worker()
+        self.second()
+        self.deploy()
+        self.set_state(gateway=server.address)
+        self.key()
+        self.assertEqual(self.ok("tool", "gateway"), PROVED + "\n")
+        call, = self.proofs()
+        self.assertEqual(call[call.index("--network") + 1], "app-uat_default")
+        self.assertIn(f"{SECOND}_gateway:/run/rp/gateway:ro", call)
+        self.set_state(images=[WEB_IMAGE])
+        self.assertIn("is not on this server. Run: sudo bash rp-service.sh update --project perodua-rp-uat", self.refused(1, "tool", "gateway"))
+        self.set_state(odoo={})
+        self.assertIn("does not run one odoo container", self.refused(1, "tool", "gateway", "--dry-run"))
+        self.assertEqual(self.proofs(), [])
 
     def test_the_limit_of_a_service_with_a_proof(self):
         self.deploy()
@@ -2342,7 +2465,7 @@ class Cut(WorkerCase):
                      ("tool",), ("tool", "guard"), ("tool", "guard", "on"), ("tool", "guard", "on", "--domain", "orders"), ("tool", "guard", "on", "off", "--domain", "forecast"),
                      ("tool", "guard", "on", "--domain", "forecast", "--wait", "soon"), ("tool", "comparison", "now"), ("tool", "comparison", "--domain", "forecast"),
                      ("tool", "proof"), ("tool", "proof", "add"), ("tool", "proof", "add", "one", "two"), ("tool", "proof", "forget"), ("tool", "sql"),
-                     ("tool", "sql", "SELECT 1"), ("tool", "sql", "runs", "--dry-run"), ("tool", "psql"), ("refresh", "--timer", "--with-roll-lock"),
+                     ("tool", "sql", "SELECT 1"), ("tool", "sql", "runs", "--dry-run"), ("tool", "psql"), ("tool", "gateway", "now"), ("tool", "gateway", "--last"), ("refresh", "--timer", "--with-roll-lock"),
                      ("restore", "one", "--with-roll-lock"), ("backup", "--no-calculate"), ("status", "--last"), ("gateway-key", "FILE"), ("alarms", "now")):
             with self.subTest(args=args):
                 result = subprocess.run(["bash", str(SCRIPT), *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)

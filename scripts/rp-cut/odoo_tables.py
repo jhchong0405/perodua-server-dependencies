@@ -25,6 +25,11 @@ GUARDS = """SELECT c.relname, t.tgname, t.tgargs FROM pg_catalog.pg_trigger t
 FEED = """SELECT epoch, last_number, reported_at::text, waiting_count, refused_count, oldest_waiting::text,
         jsonb_array_length(coalesce(nullif(missing_numbers::jsonb, 'null'), '[]'))
     FROM public.perodua_rp_feed WHERE domain = %s"""
+ACCOUNT = """SELECT u.login, u.active, p.perodua_gateway_consumer, p.perodua_gateway_source, p.perodua_gateway_kinds
+    FROM public.ir_model_data d JOIN public.res_users u ON u.id = d.res_id JOIN public.res_partner p ON p.id = u.partner_id
+    WHERE d.model = 'res.users' AND d.module = %s AND d.name = %s"""
+ACCOUNT_NAMES = ("login", "active", "consumer", "source", "kinds")
+READS = ("look", "account")
 FEED_NAMES = ("epoch", "last_number", "reported_at", "waiting", "refused", "oldest_waiting", "missing")
 TURN, PAUSE = 2, 0.5
 
@@ -73,6 +78,10 @@ def look(cursor, asked):
     return found
 
 
+def account(cursor, asked):
+    return dict(zip(ACCOUNT_NAMES, one(cursor, ACCOUNT, asked["account"].split(".", 1)) or ()))
+
+
 def number(cursor, asked):
     before = one(cursor, f"SELECT last_value FROM {SEQUENCE}")[0]
     highest = one(cursor, "SELECT coalesce(max(id), 1) FROM public.perodua_forecast")[0]
@@ -118,7 +127,7 @@ def guard_off(conn, asked):
         return {"removed": removed, "guards": len(guards(cursor, asked["domain"]))}
 
 
-ACTIONS = {"look": look, "number": number, "end_sessions": end_sessions}
+ACTIONS = {"look": look, "account": account, "number": number, "end_sessions": end_sessions}
 
 
 def main():
@@ -138,7 +147,7 @@ def main():
         found = guard_off(conn, asked)
     else:
         with conn, conn.cursor() as cursor:
-            if asked["action"] == "look":
+            if asked["action"] in READS:
                 cursor.execute("SET TRANSACTION READ ONLY")
             found = ACTIONS[asked["action"]](cursor, asked)
     print("RP-CUT " + json.dumps(found), flush=True)

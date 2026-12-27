@@ -5,16 +5,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Gateway(BaseHTTPRequestHandler):
-    def do_POST(self):
+    def signs_in(self):
         scheme, _, value = self.headers.get("Authorization", "").partition(" ")
         login, _, password = base64.b64decode(value).decode().partition(":")
-        good = (scheme, self.path) == ("Basic", "/perodua/api/v1/batches") and password.startswith("made-up-")
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        body = json.dumps({"batch_id": 1} if good else {"code": "AUTH_INVALID"}).encode()
-        self.send_response(202 if good else 401)
+        return login, scheme == "Basic" and password.startswith("made-up-")
+
+    def answer(self, status, found):
+        body = json.dumps(found).encode()
+        self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_GET(self):
+        _, good = self.signs_in()
+        self.answer(*((404, {"code": "GATEWAY.BATCH_NOT_FOUND"}) if good else (401, {"code": "AUTH_INVALID"})))
+
+    def do_POST(self):
+        login, known = self.signs_in()
+        good = known and self.path == "/perodua/api/v1/batches"
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.answer(*((202, {"batch_id": 1}) if good else (401, {"code": "AUTH_INVALID"})))
         print("batch", sys.argv[1], login, "taken" if good else "refused", flush=True)
 
     def log_message(self, *arguments):

@@ -12,17 +12,51 @@ for a person. The owner names the day.
 | Folder | `/opt/perodua-rp-cut/P/D`: `log`, `state.json`, `check.json`, `text-for-users.txt`, and the output of each call in `calls` |
 
 `--dry-run` shows the steps and changes nothing. `rp-cut.sh status` shows the last
-command, the owner on both sides, the guard and the check. Exit codes: 0 done,
+command, the owner on both sides, the guard and the check. `rp-cut.sh key` makes the key of
+the forecasts, see [The key](#the-key-of-the-gateway). Exit codes: 0 done,
 1 error or no cut, 2 usage, 3 another command or a roll runs, 4 `check` found a STOP.
 
 ## 1. Before
 
-1. For `forecast`, the worker runs and `timer on alarms` is done: see
-   [The RP service](rp-service.md).
+1. For `forecast`, make [the key](#the-key-of-the-gateway) first. Then the worker runs and
+   `timer on alarms` is done: see [The RP service](rp-service.md).
 2. Switch the daily backup of RP on: `rp-service.sh timer on backup --project P`.
    Make one backup.
 3. In the night before the cut, make the rights report, as below. Make it again after a
    change of a role.
+
+### The key of the Gateway
+
+RP sends the forecasts to Odoo with the account `rp-forecast`. This account has no password
+until this command makes one. Run it after the `update` of the RP service with this kit, and
+before `RP_WORKER=on`:
+
+```bash
+sudo bash rp-cut.sh key --domain forecast --project P --dry-run
+sudo bash rp-cut.sh key --domain forecast --project P
+```
+
+The command makes a random key on this server. It writes the key into Odoo, then into the
+volume of the RP service. Then it proves the key: Odoo must take the saved key and refuse a
+wrong one. The last line has the result. No person sees the key, and no file outside the
+volume holds it. A new key needs no restart.
+
+| Line | What changed | What you do |
+| --- | --- | --- |
+| `No key was made. Nothing was changed` | Nothing | Correct the cause that the line names |
+| `odoo: FAILED` | Odoo can have the new key. RP has the old one | The same command again |
+| `rp: FAILED` | Odoo has the new key. RP can have the old one | The same command again |
+| `proof: FAILED` | Both sides have the new key. Odoo refuses it, or the Gateway does not answer | Correct the cause that the line names, then the same command again |
+
+Each run makes a new key on both sides, and nothing else is necessary. The command refuses
+while RP owns the domain, because RP sends with the present key. To read if the present key
+works, run `sudo bash rp-service.sh tool gateway --project P`. For a new key, first bring the
+domain back with section 6.
+
+The proof reads one batch that does not exist, so it makes no batch and changes no forecast.
+Each sign-in leaves its usual traces at the account in Odoo: the sign-in time, and one wrong
+key until the next correct one. After 10 wrong keys in 15 minutes, Odoo refuses each key of
+the account for 15 minutes.
 
 ### The rights report
 
@@ -84,7 +118,7 @@ Each point gives one line with `GO` or `STOP`, and the reason:
 | --- | --- |
 | `state` | No earlier command is open |
 | `service`, `app` | RP answers, and the App has the release that can give a domain away |
-| `worker` | The worker runs, and the key of the Gateway is there |
+| `worker` | The worker runs, and the proof of [the key](#the-key-of-the-gateway) is good now: Odoo takes the saved key and refuses a wrong one |
 | `owner`, `guard` | The owner is `odoo` on both sides, and the guard is off |
 | `runs` | Odoo has no open forecast run and no open demand load |
 | `load` | The last nightly load has 0 differences and closed no page |

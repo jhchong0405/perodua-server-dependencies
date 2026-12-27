@@ -6,6 +6,7 @@ import sys
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
+from secrets import token_hex
 from time import monotonic
 from typing import NamedTuple
 
@@ -33,6 +34,13 @@ QUESTION = 180
 SLOW_LOAD = 30 * 60
 STOPPED = 4
 CHECKS = "rp.cut-check/1"
+KEY_BYTES = 32
+UNCHANGED = "Nothing was changed"
+HALF_KEYS = {
+    "odoo": "Odoo can have a new key now, and RP has its old one",
+    "rp": "Odoo has a new key, and RP can have its old one",
+    "proof": "Odoo and RP have the same new key, and it has no proof",
+}
 
 
 class Step(NamedTuple):
@@ -40,6 +48,20 @@ class Step(NamedTuple):
     wanted: str
     seconds: int
     work: object
+
+
+class Account(NamedTuple):
+    name: str
+    login: str
+    source: str
+    kinds: frozenset
+
+
+ACCOUNTS = {
+    "forecast": Account(
+        "perodua_gateway.user_rp_forecast", "rp-forecast", "RP", frozenset({"rp.forecast.rows", "rp.forecast.decision"})
+    )
+}
 
 
 class Failed(Exception):
@@ -78,6 +100,7 @@ class Job:
         self.seen = None
         self.holding = set()
         self.is_resumed = False
+        self.left = UNCHANGED
         self.is_quiet = options.command == "status" or options.dry_run
 
     def read_settings(self):
@@ -222,8 +245,15 @@ def point_worker(job):
     if not worker or not worker[1].startswith("on, running"):
         raise Wrong(f"The container of the worker does not run: {worker[1] if worker else 'no state'}. Run {job.kit('update')}")
     if not re.search(r"^Gateway key:\s+there", text, re.MULTILINE):
-        raise Wrong(f"The key of the Gateway is missing. Run {job.kit('gateway-key')} < FILE")
-    return "the worker runs, and the key of the Gateway is there"
+        raise Wrong(f"The key of the Gateway is missing. Run {job.how('key')}")
+    try:
+        return f"the worker runs. {job.service.prove_key()}"
+    except Wrong as error:
+        raise Wrong(f"{sentence(error)}. When Odoo refuses the saved key, run {job.how('key')}") from error
+
+
+def sentence(error):
+    return str(error).rstrip(".")
 
 
 def point_app(job):
@@ -1214,6 +1244,66 @@ def reopen(job, cause):
     return 1
 
 
+def key_points(job, wanted):
+    held, name = job.state, rules.NAMES[job.domain]
+    if held.is_open():
+        raise Wrong(f"The command {held.command} of {held.data['begun']} is not at its end. First run {next_command(job)}")
+    point_app(job)
+    found = job.app.account(job.domain, wanted.name)
+    if found.get("login") != wanted.login:
+        raise Wrong(f"The App has no account {wanted.login} for {name}. It needs the release that can give a domain to RP")
+    if not found["active"]:
+        raise Wrong(f"The account {wanted.login} is not active in Odoo")
+    kinds = {kind.strip() for kind in (found["kinds"] or "").split(",")}
+    if not found["consumer"] or found["source"] != wanted.source or not wanted.kinds <= kinds:
+        raise Wrong(f"The account {wanted.login} cannot send {name}: Odoo has the source {found['source']} and the kinds {found['kinds']} for it")
+    odoo, rp = job.look()["owner"], job.service.owner(job.domain)["owner"]
+    if "rp" in (odoo, rp):
+        raise Wrong(
+            f"The owner of {name} is {odoo or 'odoo'} in Odoo and {rp or 'odoo'} in RP. RP sends with the present key, and a new key"
+            f" is a change of a running system. To read if the present key works, run {job.kit('tool gateway')}."
+            f" For a new key, first bring the domain back with {job.how('back')}"
+        )
+    job.service.prove_key("--dry-run")
+
+
+def key_steps(wanted, secret=None):
+    return [
+        Step("odoo", f"a new key of {wanted.login} in Odoo", 700, lambda job: job.app.take_key(wanted.name, wanted.login, secret)),
+        Step("rp", "the same key in the volume of RP", QUESTION, lambda job: job.service.save_key(wanted.login, secret)),
+        Step("proof", "Odoo takes the saved key and refuses a wrong one", QUESTION, lambda job: job.service.prove_key()),
+    ]
+
+
+def key(job):
+    wanted, is_dry = ACCOUNTS.get(job.domain), job.options.dry_run
+    if not wanted:
+        raise Wrong(f"{rules.NAMES[job.domain]} need no key: RP sends no report of them to Odoo. {UNCHANGED}")
+    try:
+        if not is_dry:
+            job.hold(OWN_LOCK[job.project])
+            with job.service.alone():
+                pass
+        key_points(job, wanted)
+    except Wrong as error:
+        raise type(error)(f"{sentence(error)}. No key was made. {UNCHANGED}") from error
+    if is_dry:
+        show(job, key_steps(wanted))
+        return 0
+    job.say(f"A new key of {wanted.login} goes into Odoo and into RP")
+    found = None
+    for step in key_steps(wanted, token_hex(KEY_BYTES)):
+        job.left = f"{HALF_KEYS[step.name]}. Run {job.how('key')} again: it makes a new key on both sides, and nothing else is necessary"
+        job.run.limit(step.seconds)
+        try:
+            found = step.work(job)
+        except Exception as error:
+            job.say(f"{step.name}: FAILED. {sentence(error) if isinstance(error, Wrong) else type(error).__name__}. {job.left}")
+            return 1
+    job.say(f"Odoo and RP have a new key. {found}")
+    return 0
+
+
 def status(job):
     held = job.state
     if held.data:
@@ -1271,7 +1361,7 @@ def own_lock(project):
     return f"perodua-rp-cut-{project}"
 
 
-COMMANDS = {"check": check, "cut": cut, "back": back, "abort": abort, "status": status}
+COMMANDS = {"key": key, "check": check, "cut": cut, "back": back, "abort": abort, "status": status}
 
 
 def owner_decision(text):
@@ -1321,7 +1411,7 @@ def main(arguments=None):
             job.state.end("stopped")
             job.say(f"Stopped by a signal. Run {next_command(job)}: it goes on at the right step")
         else:
-            job.say("Stopped by a signal. Nothing was changed")
+            job.say(f"Stopped by a signal. {job.left}")
         return 128 + stopped.number
     except Occupied as error:
         print(f"BUSY: {error}", file=sys.stderr)

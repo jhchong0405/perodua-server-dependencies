@@ -1,4 +1,6 @@
+import base64
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -26,10 +28,11 @@ CHECK_TIME = f"{DAY}T17:00:00+08:00"
 CUT_TIME = f"{DAY}T18:00:05+08:00"
 CHANGES = {
     "timer off refresh", "timer on refresh", "timer on alarms", "tool guard on", "tool guard off", "app owner", "app number",
-    "app guard_off", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "stop", "docker stop", "events --apply",
+    "app guard_off", "app key", "gateway-key", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "stop", "docker stop", "events --apply",
 }
 CUT = ["timer off refresh", "tool guard on", "app owner", "refresh", "timer on refresh", "backup", "timer on alarms"]
 UNDO = ["tool guard off", "app owner", "timer on refresh"]
+KEY = ["app key", "gateway-key"]
 BACK = ["timer off refresh", "api stop", "owner forecast odoo", "app number", "tool guard off", "app owner", "api start", "timer on refresh"]
 SETTINGS = {
     "RP_HOST": "rp.example.com", "RP_PREFIX": "/rp", "RP_PORT": "18762", "RP_SOURCE_DATABASE": "demo", "RP_REFRESH_TIME": "02:30",
@@ -38,18 +41,20 @@ SETTINGS = {
 PROOF = {"complete": True, "events": 28, "proved": 28, "missing": [], "wrong": [], "loads": 6, "days": 5}
 FIRST_NIGHT = {**PROOF, "complete": False, "proved": 26, "missing": ["copies_iddi", "price"], "loads": 1, "days": 1}
 DECISION = "The owner said on 27/12: go directly, do not wait"
+ACCOUNT = {"login": "rp-forecast", "active": True, "consumer": True, "source": "RP", "kinds": "rp.forecast.rows,rp.forecast.decision"}
+KEY_AGAIN = f"Run sudo bash rp-cut.sh key --domain forecast --project {PROJECT} again: it makes a new key on both sides, and nothing else is necessary"
 TURN = ("2026-12-30", "2026-12-31", "2027-01-04")
 WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
              "signals": 1, "feed": None, "missing": []},
     "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "waiting": [], "refused": 0, "up": True, "pages": True,
            "worker": "runs", "key": "there", "different": 0},
-    "events": {"same": 3, "changed": [], "added": 0, "removed": []},
+    "events": {"same": 3, "changed": [], "added": 0, "removed": []}, "account": ACCOUNT, "keys": {"odoo": "old", "rp": "old"}, "refuses": False,
     "loads": [], "proof": PROOF, "started": "2026-12-13T09:00:00.123456789Z", "sends": True,
     "fail": {}, "fail_after": {}, "pause": {}, "pause_after": {}, "kill": {},
 }
 FAKE = r'''
-import fcntl, json, os, signal, sys, time
+import fcntl, hashlib, json, os, re, signal, stat, sys, time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -58,6 +63,8 @@ PLACE, RP, PROJECT = Path(os.environ["FAKE_PLACE"]), Path(os.environ["FAKE_RP"])
 ROOT = PLACE / "fs"
 NOW = datetime.fromisoformat(os.environ["TEST_NOW"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
+with open(PLACE / "called", "a") as called:
+    called.write(json.dumps({"name": name, "args": args, "env": dict(os.environ)}) + "\n")
 WORKER = {"runs": "running since 2026-12-13T09:00:00Z", "restarts": "and its container does not run (restarting)", "missing": "and its container is missing"}
 
 
@@ -198,6 +205,42 @@ def ask(found, question):
     }[question]()))
 
 
+def given():
+    if not stat.S_ISFIFO(os.fstat(0).st_mode):
+        wrong("a key came through a file")
+    return sys.stdin.read()
+
+
+def digest(secret):
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def take_key(found, asked):
+    secret, = re.findall(r"\ASECRET = '([0-9a-f]{64})'\n", SCRIPT)
+    if not held(ROOT / "root/grey-oracle.lock"):
+        wrong("nobody holds the lock of the rolls while Odoo takes the key")
+    note(secret, "given")
+    found["keys"]["odoo"] = digest(secret)
+    return {"login": asked["login"]}
+
+
+def save_key(found):
+    login, _, secret = LINE.removesuffix("\n").partition(":")
+    if login != "rp-forecast":
+        wrong(f"the key is of {login}")
+    found["keys"]["rp"], found["rp"]["key"] = digest(secret), "there"
+
+
+def prove(found):
+    keys = found["keys"]
+    if "--dry-run" in args:
+        return print("DRY-RUN: tool gateway would ask")
+    if found["refuses"] or keys["odoo"] != keys["rp"]:
+        print("ERROR: Odoo refuses the saved key of rp-forecast (HTTP 401).", file=sys.stderr)
+        return 1
+    print("Odoo takes the saved key of rp-forecast and refuses a wrong key.")
+
+
 def compare(found):
     if (found["odoo"]["owner"], found["rp"]["owner"]) != ("rp", "rp"):
         print("There is no comparison. RP must own the forecasts in RP and in Odoo.")
@@ -211,6 +254,7 @@ def compare(found):
 
 
 def kit():
+    global LINE
     words, rest, place = [], list(args), None
     while rest:
         word = rest.pop(0)
@@ -235,6 +279,11 @@ def kit():
         step(key, lambda found: print(json.dumps(found["proof"])))
     elif words[:2] == ["tool", "comparison"]:
         sys.exit(step(key, compare))
+    elif words[:2] == ["tool", "gateway"]:
+        sys.exit(step(key, prove))
+    elif words[0] == "gateway-key":
+        LINE = given()
+        step(key, save_key)
     elif words[0] == "refresh":
         step(key, load)
     elif words[0] == "backup":
@@ -281,13 +330,18 @@ def look(found, asked):
 
 
 def app():
+    global SCRIPT
     asked = json.loads(next(word for word in args if word.startswith("RP_CUT=")).partition("=")[2])
-    script, command = sys.stdin.read(), args[args.index("odoo") + 1:]
-    wanted = ("_set_owner", "bash") if asked["action"] == "owner" else ("def take_off", "python3")
-    if wanted[0] not in script or command[0] != wanted[1] or asked["database"] != "demo":
+    SCRIPT, command = given(), args[args.index("odoo") + 1:]
+    wanted = {"owner": ("_set_owner", "bash"), "key": ("account.password = secret", "bash")}.get(asked["action"], ("def take_off", "python3"))
+    if wanted[0] not in SCRIPT or command[0] != wanted[1]:
         wrong(f"the App got another script for {asked['action']}")
-    actions = {"look": look, "owner": change_owner, "number": number_above, "guard_off": take_guard_off,
-               "end_sessions": lambda found, asked: {"ended": 0}}
+    if asked["database"] != "demo":
+        sys.exit("The App uses another database.")
+    if asked["action"] in ("key", "account") and asked["account"] != "perodua_gateway.user_rp_forecast":
+        wrong(f"the App got the account {asked['account']}")
+    actions = {"look": look, "owner": change_owner, "number": number_above, "guard_off": take_guard_off, "key": take_key,
+               "account": lambda found, asked: found["account"], "end_sessions": lambda found, asked: {"ended": 0}}
     found = step(f"app {asked['action']}", lambda found: actions[asked["action"]](found, asked))
     print(" Container demo Created", file=sys.stderr)
     print("a line of the entry point")
@@ -689,6 +743,8 @@ class Check(CutCase):
         self.assertIn("\nForecast is read only from 18:00 for about 20 minutes. Save your work before 18:00.\n", text)
         self.assertEqual((self.world(), self.changes()), (before, []))
         self.assertEqual(self.log().count("refresh --dry-run"), 1)
+        self.assertEqual(self.points(text)["worker"][1], "the worker runs. Odoo takes the saved key of rp-forecast and refuses a wrong key.")
+        self.assertEqual(self.log().count("tool gateway"), 1)
         self.check("--at", "18:30")
         self.assertNotIn("refresh --dry-run", self.log())
         self.set(started=f"{DAY}T10:00:00Z")
@@ -707,7 +763,9 @@ class Check(CutCase):
             ("worker", lambda: self.settings(RP_WORKER=None), "RP_WORKER is off"),
             ("worker", lambda: self.set("rp", worker="missing"), "The container of the worker does not run"),
             ("worker", lambda: self.set("rp", worker="restarts"), "The container of the worker does not run"),
-            ("worker", lambda: self.set("rp", key="missing"), "The key of the Gateway is missing"),
+            ("worker", lambda: self.set("rp", key="missing"), "The key of the Gateway is missing. Run sudo bash rp-cut.sh key --domain forecast"),
+            ("worker", lambda: self.set(refuses=True), "Odoo refuses the saved key of rp-forecast (HTTP 401). When Odoo refuses the saved key, run sudo bash rp-cut.sh key"),
+            ("worker", lambda: self.set(fail={"tool gateway": [2]}), "is of an older kit"),
             ("app", lambda: self.set("odoo", missing=["perodua_rp_feed"]), "The App has no table perodua_rp_feed"),
             ("owner", lambda: self.set("odoo", owner="rp"), "The owner is rp in Odoo and odoo in RP"),
             ("runs", lambda: self.set("odoo", runs=2), "2 forecast runs are open in Odoo"),
@@ -961,6 +1019,14 @@ class Cut(CutCase):
         self.assertIn("These points are not ready: runs. Nothing was changed", self.cut(code=1))
         self.assertEqual(self.changes(), [])
 
+    def test_a_key_that_odoo_refuses_stops_the_cut_before_its_first_change(self):
+        self.set(refuses=True)
+        text = self.cut(code=1)
+        self.assertIn("Odoo refuses the saved key of rp-forecast", text)
+        self.assertIn("These points are not ready: worker. Nothing was changed", text)
+        self.assertEqual(self.changes(), [])
+        self.assert_odoo_owns()
+
     def test_the_cut_waits_for_the_time_that_the_users_know(self):
         text = self.cut(now=f"{DAY}T17:59:55+08:00")
         self.assertIn("The users know the start time 18:00. The cut waits for it", text)
@@ -1118,6 +1184,201 @@ class Cut(CutCase):
         text = self.go(*words, "--dry-run")
         self.assertIn(f"DRY-RUN: {words[0]} would do these steps. Nothing was changed", text)
         return text
+
+
+class Key(CutCase):
+    def setUp(self):
+        super().setUp()
+        self.set(keys={"odoo": None, "rp": None})
+        self.set("rp", key="missing")
+        self.shown = []
+
+    def key(self, *words, **options):
+        self.shown.append(self.go("key", *words, **options))
+        return self.shown[-1]
+
+    def secrets(self):
+        file = self.tmp / "given"
+        return file.read_text().split() if file.exists() else []
+
+    def is_equal(self):
+        keys = self.world()["keys"]
+        return bool(keys["odoo"]) and keys["odoo"] == keys["rp"]
+
+    def assert_no_trace(self):
+        files = {path: path.read_bytes() for path in self.tmp.rglob("*") if path.is_file() and path != self.tmp / "given"}
+        self.assertIn(self.tmp / "called", files)
+        self.assertIn(self.folder() / "log", files)
+        self.assertTrue(self.secrets())
+        for secret in self.secrets():
+            for form in (secret, base64.b64encode(f"rp-forecast:{secret}".encode()).decode()):
+                for text in self.shown:
+                    self.assertNotIn(form, text)
+                for path, data in files.items():
+                    self.assertNotIn(form.encode(), data, path)
+
+    def assert_a_new_run_is_enough(self):
+        self.set(fail={}, fail_after={}, kill={}, refuses=False)
+        self.assertIn("Odoo and RP have a new key", self.key())
+        self.assertTrue(self.is_equal())
+        self.assert_no_trace()
+
+    def test_the_key_goes_into_both_sides_and_is_proved(self):
+        text = self.key()
+        self.assertEqual(self.log(), ["app look", "app account", "tool sql owner", "tool gateway --dry-run", *KEY, "tool gateway"])
+        self.assertIn("Odoo and RP have a new key. Odoo takes the saved key of rp-forecast and refuses a wrong key.\n", text)
+        self.assertTrue(self.is_equal())
+        self.assertRegex(self.secrets()[0], r"^[0-9a-f]{64}$")
+        self.assertFalse((self.folder() / "state.json").exists())
+        self.assert_no_trace()
+
+    def test_a_second_run_replaces_the_key(self):
+        for _ in range(2):
+            self.key()
+            self.assertTrue(self.is_equal())
+        first, second = self.secrets()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.world()["keys"]["rp"], hashlib.sha256(second.encode()).hexdigest())
+        self.assert_no_trace()
+
+    def test_the_check_goes_after_the_key(self):
+        words = ("check", "--rights", self.rights, "--at", "18:00")
+        self.assertIn("STOP worker", self.go(*words, code=4, now=CHECK_TIME))
+        self.key(now=CHECK_TIME)
+        self.assertIn("GO   worker", self.go(*words, now=CHECK_TIME))
+
+    def test_each_stop_before_the_first_change(self):
+        cases = [
+            (lambda: self.set("odoo", missing=["perodua_rp_feed"]), "The App has no table perodua_rp_feed"),
+            (lambda: self.set(account={}), "The App has no account rp-forecast for Forecast"),
+            (lambda: self.set("account", login="somebody"), "The App has no account rp-forecast for Forecast"),
+            (lambda: self.set("account", active=False), "The account rp-forecast is not active in Odoo"),
+            (lambda: self.set("account", consumer=False), "The account rp-forecast cannot send Forecast"),
+            (lambda: self.set("account", source="WOM"), "Odoo has the source WOM"),
+            (lambda: self.set("account", kinds="rp.seasons.rows, rp.forecast.rows"), "and the kinds rp.seasons.rows, rp.forecast.rows for it"),
+            (lambda: self.settings(RP_SOURCE_DATABASE="other"), "The App uses another database."),
+            (lambda: self.set("odoo", owner="rp"), "The owner of Forecast is rp in Odoo and odoo in RP"),
+            (lambda: self.set("rp", owner="rp"), "The owner of Forecast is odoo in Odoo and rp in RP"),
+            (lambda: self.set(fail={"tool sql owner": [1]}), "rp-service.sh tool sql owner ended with 1"),
+            (lambda: self.set(fail={"tool gateway --dry-run": [2]}), f"The RP service in {self.rp} is of an older kit"),
+            (lambda: self.set(fail={"tool gateway --dry-run": [1]}), "rp-service.sh tool gateway --dry-run ended with 1"),
+            (lambda: self.set("rp", up=False), "ended with 1"),
+        ]
+        for make, reason in cases:
+            for more in ((), ("--dry-run",)):
+                with self.subTest(reason=reason, more=more):
+                    self.change(json.loads(json.dumps(WORLD)))
+                    self.settings()
+                    make()
+                    text = self.key(*more, code=1)
+                    self.assertIn(reason, text)
+                    self.assertIn(". No key was made. Nothing was changed\n", text)
+                    self.assertEqual((self.changes(), self.secrets()), ([], []))
+
+    def test_no_new_key_while_rp_owns_the_domain(self):
+        self.change(json.loads(json.dumps(WORLD)))
+        self.cut()
+        text = self.key(code=1)
+        self.assertIn("a new key is a change of a running system", text)
+        self.assertIn(f"run sudo bash rp-service.sh tool gateway --project {PROJECT}", text)
+        self.assertIn(f"first bring the domain back with sudo bash rp-cut.sh back --domain forecast --project {PROJECT}", text)
+        self.assertEqual((self.changes(), self.secrets()), ([], []))
+        self.go("back")
+        self.assert_a_new_run_is_enough()
+
+    def test_no_new_key_in_the_middle_of_another_command(self):
+        self.change(json.loads(json.dumps(WORLD)))
+        self.set(kill={"refresh": "stop"})
+        self.cut(code=143)
+        before = self.state()
+        text = self.key(code=1)
+        self.assertIn(f"is not at its end. First run sudo bash rp-cut.sh cut --domain forecast --project {PROJECT}. No key was made", text)
+        self.assertEqual((self.changes(), self.secrets(), self.state()), ([], [], before))
+
+    def test_a_roll_or_another_command_stops_the_start(self):
+        own = f"run/lock/perodua-rp-cut-{PROJECT}.lock"
+        cases = [("root/grey-oracle.lock", "BUSY: A roll holds /root/grey-oracle.lock. No key was made. Nothing was changed"),
+                 (f"run/lock/{PROJECT}.lock", "BUSY: Another command of rp-service.sh runs. No key was made. Nothing was changed"),
+                 (own, "BUSY: another rp-cut.sh runs")]
+        for name, reason in cases:
+            with self.subTest(name=name):
+                held = self.hold(self.fs / name)
+                self.assertIn(reason, self.key(code=3))
+                self.assertEqual((self.log(), self.secrets()), ([], []))
+                held.close()
+        self.hold(self.fs / "root/uat.lock")
+        self.key()
+
+    def test_odoo_that_does_not_take_the_key(self):
+        for place in ("fail", "fail_after"):
+            with self.subTest(place=place):
+                self.set(**{place: {"app key": [1]}})
+                text = self.key(code=1)
+                self.assertIn("odoo: FAILED. The App gave no answer to key (exit 1): ERROR: made by the test. Odoo can have a new key now", text)
+                self.assertIn(f"and RP has its old one. {KEY_AGAIN}\n", text)
+                self.assertNotIn("Nothing was changed", text)
+                self.assertEqual(self.changes(), KEY[:1])
+                self.assert_a_new_run_is_enough()
+
+    def test_a_failed_write_into_the_volume_needs_only_a_new_run(self):
+        for place in ("fail", "fail_after"):
+            with self.subTest(place=place):
+                self.set(**{place: {"gateway-key": [1]}})
+                text = self.key(code=1)
+                self.assertIn("rp: FAILED. rp-service.sh gateway-key ended with 1: ERROR: made by the test", text)
+                self.assertIn(f"Odoo has a new key, and RP can have its old one. {KEY_AGAIN}\n", text)
+                self.assertEqual(self.changes(), KEY)
+                self.assertNotIn("tool gateway", self.log())
+                self.assert_a_new_run_is_enough()
+
+    def test_a_busy_rp_service_gets_the_key_a_little_later(self):
+        self.set(fail={"gateway-key": [3, 3]})
+        self.key()
+        self.assertEqual(self.changes(), [*KEY[:1], *["gateway-key"] * 3])
+        self.assertTrue(self.is_equal())
+        self.assert_no_trace()
+
+    def test_a_key_that_odoo_refuses_is_an_error(self):
+        self.set(refuses=True)
+        text = self.key(code=1)
+        self.assertIn("proof: FAILED. rp-service.sh tool gateway ended with 1: ERROR: Odoo refuses the saved key of rp-forecast (HTTP 401). Odoo and RP", text)
+        self.assertIn(f"have the same new key, and it has no proof. {KEY_AGAIN}\n", text)
+        self.assertNotIn("have a new key", text)
+        self.assert_a_new_run_is_enough()
+
+    def test_a_stop_says_what_changed(self):
+        cases = [("app look", "Nothing was changed"), ("app key", "Odoo can have a new key now, and RP has its old one"),
+                 ("gateway-key", "Odoo has a new key, and RP can have its old one"), ("tool gateway", "Odoo and RP have the same new key, and it has no proof")]
+        for key, left in cases:
+            with self.subTest(key=key):
+                self.set(kill={key: "stop"})
+                self.assertIn(f"Stopped by a signal. {left}", self.key(code=143))
+                self.assert_a_new_run_is_enough()
+
+    def test_a_killed_run_needs_only_a_new_run(self):
+        for key in (*KEY, "tool gateway"):
+            for when in ("before", "after"):
+                with self.subTest(key=key, when=when):
+                    self.set(kill={key: when})
+                    self.key(code=-9)
+                    self.assert_a_new_run_is_enough()
+
+    def test_a_dry_run_makes_no_key(self):
+        before = self.world()
+        text = self.key("--dry-run")
+        self.assertIn("DRY-RUN: key would do these steps. Nothing was changed", text)
+        self.assertIn("odoo      a new key of rp-forecast in Odoo", text)
+        self.assertEqual((self.world(), self.changes(), self.secrets()), (before, [], []))
+        self.assertFalse((self.folder() / "log").exists())
+
+
+class KeyOfSeasons(CutCase):
+    domain = "seasons"
+
+    def test_the_season_events_have_no_key(self):
+        for more in ((), ("--dry-run",)):
+            self.assertIn("Season Events need no key: RP sends no report of them to Odoo. Nothing was changed", self.go("key", *more, code=1))
+            self.assertEqual(self.log(), [])
 
 
 class Abort(CutCase):
@@ -1434,7 +1695,7 @@ class Usage(unittest.TestCase):
         good = ["--domain", "forecast", "--project", PROJECT]
         cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "demand"], "Give --domain"),
                  (["cut", "--domain", "forecast"], "Give --project"), (["cut", *good, "--rp-lost"], "--rp-lost does not belong to cut"),
-                 (["check", *good, "--backup", "x"], "--backup does not belong to check"), (["status", *good, "--dry-run"], "--dry-run does not belong to status"),
+                 (["check", *good, "--backup", "x"], "--backup does not belong to check"), (["key", *good, "--rights", "x"], "--rights does not belong to key"), (["status", *good, "--dry-run"], "--dry-run does not belong to status"),
                  (["back", *good, "--at"], "Missing value for --at"), (["back", *good, "now"], "Unknown argument: now"),
                  (["back", *good, "--owner-decision", DECISION], "--owner-decision does not belong to back"),
                  (["check", *good, "--owner-decision", ""], "Empty value for --owner-decision")]
@@ -1504,6 +1765,12 @@ class Tables(unittest.TestCase):
         CREATE TABLE perodua_rp_feed(domain text, epoch text, last_number int, missing_numbers jsonb, reported_at timestamp, waiting_count int,
             refused_count int, oldest_waiting timestamp);
         CREATE TABLE orm_signaling_stable(id serial PRIMARY KEY);
+        CREATE TABLE ir_model_data(module text, name text, model text, res_id int);
+        CREATE TABLE res_partner(id int, perodua_gateway_consumer bool, perodua_gateway_source text, perodua_gateway_kinds text);
+        CREATE TABLE res_users(id int, login text, active bool, partner_id int);
+        INSERT INTO ir_model_data VALUES ('perodua_gateway', 'user_rp_forecast', 'res.users', 7), ('perodua_gateway', 'user_rp_forecast', 'res.partner', 8);
+        INSERT INTO res_users VALUES (7, 'rp-forecast', true, 70), (8, 'somebody', true, 80);
+        INSERT INTO res_partner VALUES (70, true, 'RP', 'rp.forecast.rows,rp.forecast.decision'), (80, NULL, NULL, NULL);
         INSERT INTO perodua_forecast(rm_value) SELECT 1 FROM generate_series(1, 5);
         INSERT INTO perodua_forecast(id, rm_value) VALUES (50, 1);
         INSERT INTO perodua_forecast_generation_run(state) VALUES ('queued'), ('completed');
@@ -1579,6 +1846,10 @@ class Tables(unittest.TestCase):
             cursor.execute("DROP TABLE perodua_rp_feed, perodua_domain_owner")
         found = self.ask("look")
         self.assertEqual((found["missing_tables"], found["owner"], found["feed"]), (["perodua_domain_owner", "perodua_rp_feed"], None, None))
+
+    def test_the_account_of_rp(self):
+        self.assertEqual(self.ask("account", account="perodua_gateway.user_rp_forecast"), ACCOUNT)
+        self.assertEqual(self.ask("account", account="perodua_gateway.user_rp_orders"), {})
 
     def test_the_next_forecast_is_above_each_number(self):
         for floor, gap, wanted in ((0, 0, 50), (90, 0, 90), (10, 0, 90), (90, 1000, 1090), (90, 1000, 1090)):

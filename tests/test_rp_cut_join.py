@@ -33,11 +33,16 @@ class Join(kit.WorkerCase):
         self.runner = calls.Runner(self.tmp / "calls")
         self.service = calls.Service(self.runner, self.dir, kit.PROJECT)
 
+    def gateway(self, **answers):
+        server = kit.start_gateway(self, **answers)
+        self.set_state(gateway=server.address)
+        return server
+
     def job(self, **changes):
         settings = {"RP_WORKER": "off", **rules.read_pairs(self.dir / "rp-service.env"), **changes}
         return SimpleNamespace(settings=settings, service=self.service, run=self.runner, project=kit.PROJECT, decision=DECISION,
                                options=SimpleNamespace(rp_dir=self.dir), at=rules.now(), address="https://rp.example.com/rp",
-                               kit=lambda words: f"sudo bash rp-service.sh {words}")
+                               kit=lambda words: f"sudo bash rp-service.sh {words}", how=lambda words: f"sudo bash rp-cut.sh {words}")
 
     def answer(self, found, code=0):
         self.set_state(tool_code=code, tool_out=f"a line of the container\n{json.dumps(found, indent=2)}\n")
@@ -55,7 +60,12 @@ class Join(kit.WorkerCase):
             self.runner.held.append(handle)
 
     def test_the_check_reads_the_state_of_the_worker(self):
-        self.assertEqual(cut.point_worker(self.job()), "the worker runs, and the key of the Gateway is there")
+        server = self.gateway()
+        self.assertEqual(cut.point_worker(self.job()), f"the worker runs. {kit.PROVED}")
+        server.key = "rp-feed@example.com:another"
+        text = self.wrong(cut.point_worker, self.job())
+        self.assertIn("rp-service.sh tool gateway ended with 1: ERROR: Odoo refuses the saved key of rp-feed@example.com (HTTP 401)", text)
+        self.assertIn("When Odoo refuses the saved key, run sudo bash rp-cut.sh key", text)
         for life in ("restarting", "paused", "exited", "created"):
             with self.subTest(life=life):
                 self.set_state(worker_status=life)
@@ -64,11 +74,27 @@ class Join(kit.WorkerCase):
         self.assertIn("does not run: on, and its container is missing", self.wrong(cut.point_worker, self.job()))
         self.set_state(running=["db1", "api1", "web1", "worker1"])
         (self.volume() / "key").unlink()
-        self.assertIn("The key of the Gateway is missing", self.wrong(cut.point_worker, self.job()))
+        self.assertIn("The key of the Gateway is missing. Run sudo bash rp-cut.sh key", self.wrong(cut.point_worker, self.job()))
         self.on(RP_WORKER="off")
         self.deploy("update")
         self.assertIn("RP_WORKER is off", self.wrong(cut.point_worker, self.job()))
         self.assertIn("does not run: off", self.wrong(cut.point_worker, self.job(RP_WORKER="on")))
+
+    def test_a_new_key_goes_through_the_real_script(self):
+        secret = "ab" * 32
+        self.gateway(key=f"rp-forecast:{secret}")
+        self.assertIn("DRY-RUN: tool gateway would ask", self.service.prove_key("--dry-run"))
+        self.log.unlink(missing_ok=True)
+        self.service.save_key("rp-forecast", secret)
+        self.assertEqual((self.volume() / "key").read_text(), f"rp-forecast:{secret}\n")
+        self.assertEqual(self.service.prove_key(), "Odoo takes the saved key of rp-forecast and refuses a wrong key.")
+        self.assertNotIn(secret, self.log.read_text())
+        for path in (self.tmp / "calls").iterdir():
+            self.assertNotIn(secret, path.read_text())
+        with self.service.alone():
+            self.assertIn("Another rp-service.sh command runs now", self.wrong(self.service.save_key, "rp-forecast", secret))
+        (self.dir / "rp-service.sh").write_text("exit 2\n")
+        self.assertIn("is of an older kit", self.wrong(self.service.prove_key))
 
     def test_the_comparison(self):
         self.answer(EQUAL)

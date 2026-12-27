@@ -1,8 +1,10 @@
 import base64
 import json
 import re
+import secrets
 import sys
 from datetime import datetime, timedelta
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,6 +14,7 @@ checks.py hub-entry HOST PREFIX   (the present value on the standard input)
 checks.py rows                    (the data of pg_restore on the standard input)
 checks.py roles FILE [ROLE]...    (the roles that the server has)
 checks.py gateway-key             (one line login:password on the standard input)
+checks.py gateway-proof URL FILE  (the address of the Gateway and the saved key)
 checks.py alarms-since FILE
 checks.py alarms-text FILE
 checks.py alarms FILE NEW STATE LOG COMPARISON
@@ -35,6 +38,11 @@ ROLE_LINE = re.compile(rf"(?:CREATE|ALTER) ROLE ({ROLE})(?: .*)?;")
 MEMBER_LINE = re.compile(rf"GRANT ({ROLE}) TO ({ROLE})(?: .*)?;")
 ACCOUNT_LIMIT = 1024
 ACCOUNT = re.compile(r"[^:\x00-\x1f\x7f]+:[^\x00-\x1f\x7f]+")
+NO_BATCH = "/batches/0"
+NO_BATCH_CODE = "GATEWAY.BATCH_NOT_FOUND"
+REFUSED = 401
+ANSWER_SECONDS = 30
+ANSWER_LIMIT = 64 * 1024
 ALARMS = "rp.alarms/1"
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
 ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+)(?:: ?(.*))?")
@@ -220,6 +228,41 @@ def gateway_key(stream):
     return lines[0]
 
 
+def gateway_answer(root, account):
+    place = urlsplit(root)
+    sign_in = "Basic " + base64.b64encode(account.encode()).decode()
+    connection = HTTPConnection(place.hostname, place.port, timeout=ANSWER_SECONDS)
+    try:
+        connection.request("GET", place.path + NO_BATCH, headers={"Accept": "application/json", "Authorization": sign_in})
+        reply = connection.getresponse()
+        text = reply.read(ANSWER_LIMIT)
+    except (OSError, HTTPException) as error:
+        raise ValueError(f"The Gateway at {root} does not answer ({type(error).__name__}).") from error
+    finally:
+        connection.close()
+    try:
+        found = json.loads(text)
+    except ValueError:
+        found = None
+    return reply.status, found.get("code") if isinstance(found, dict) else None
+
+
+def gateway_proof(root, path):
+    with open(path, "rb") as file:
+        account = gateway_key(file)
+    login = account.partition(":")[0]
+    status, code = gateway_answer(root, account)
+    if status == REFUSED:
+        raise ValueError(f"Odoo refuses the saved key of {login} (HTTP {status}).")
+    if (status, code) != (404, NO_BATCH_CODE):
+        shown = f"HTTP {status} {code or ''}".rstrip()
+        raise ValueError(f"The Gateway at {root} answers {shown} to the saved key of {login}, in place of HTTP 404 {NO_BATCH_CODE}.")
+    status, _ = gateway_answer(root, f"{login}:{secrets.token_hex(32)}")
+    if status != REFUSED:
+        raise ValueError(f"The Gateway at {root} does not refuse a wrong key of {login}: it answers HTTP {status}.")
+    return f"Odoo takes the saved key of {login} and refuses a wrong key."
+
+
 def alarm_file(path):
     try:
         found = json.loads(Path(path).read_text())
@@ -332,6 +375,8 @@ def main(arguments):
         return roles(arguments[1], arguments[2:])
     if arguments == ["gateway-key"]:
         return gateway_key(sys.stdin.buffer)
+    if len(arguments) == 3 and arguments[0] == "gateway-proof":
+        return gateway_proof(*arguments[1:])
     if len(arguments) == 2 and arguments[0] == "alarms-since":
         return alarm_file(arguments[1]).get("read_to") or None
     if len(arguments) == 2 and arguments[0] == "alarms-text":

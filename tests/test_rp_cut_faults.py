@@ -36,6 +36,8 @@ SETTINGS = {
     "RP_REFRESH_LIMIT": "60", "RP_FREE_DISK": "1m", "RP_REFRESH_MEMORY": "64m", "RP_WORKER": "on",
 }
 NEXT = re.compile(r"sudo bash rp-cut\.sh (cut|abort|back) --domain \w+ --project [\w-]+( --rp-lost)?")
+KEY_AGAIN = f"Run sudo bash rp-cut.sh key --domain forecast --project {PROJECT} again: it makes a new key on both sides"
+SECRET = re.compile(r"\ASECRET = '([0-9a-f]{64})'\n")
 OPEN_PAGES = re.compile(r"sudo bash rp-service\.sh api start")
 
 Call = namedtuple("Call", "key changes takes work")
@@ -67,6 +69,7 @@ class World:
         self.is_loading = False
         self.guard_since = None
         self.closed = 0.0
+        self.keys, self.secrets, self.words, self.given = {"odoo": "old", "rp": "old"}, [], [], ""
 
     def now(self):
         return self.start + timedelta(seconds=self.time)
@@ -155,6 +158,17 @@ class World:
         self.rp.update(owner="odoo", since="2026-12-15T11:00:00Z")
         return "The owner is odoo now"
 
+    def take_key(self, asked):
+        if not self.is_held(ROLL_LOCKS[0]):
+            self.wrong("nobody holds the lock of the rolls while Odoo takes the key")
+        self.keys["odoo"] = SECRET.match(self.given)[1]
+        self.secrets.append(self.keys["odoo"])
+        return {"login": asked["login"]}
+
+    def save_key(self):
+        self.keys["rp"] = self.given.removeprefix("rp-forecast:").removesuffix("\n")
+        return "The key is saved"
+
     def change(self, place, **values):
         getattr(self, place).update(values)
         return "done"
@@ -170,6 +184,7 @@ class World:
             "tool sql number": lambda: json.dumps({"forecast": self.rp["number"]}),
             "tool comparison": lambda: json.dumps({"different": 0, "rows": {"rp": 5, "odoo": 5}, "on_the_way": 0, "refused_by_odoo": 0, "alarms": {}}),
             "status": lambda: "Worker:   on, running since 2026-12-13T09:00:00Z\nGateway key: there",
+            "tool gateway": lambda: "Odoo takes the saved key of rp-forecast and refuses a wrong key.",
         }
         if key in answers:
             return Call(key, False, 1, answers[key])
@@ -180,6 +195,7 @@ class World:
             "api start": (5, lambda: self.change("rp", pages=True)),
             "owner forecast odoo": (1, self.give_back),
             "stop": (20, lambda: self.change("rp", up=False)),
+            "gateway-key": (2, self.save_key),
             **{f"timer {action} {name}": (1, lambda action=action, name=name: self.timer(action, name)) for action in ("on", "off") for name in ("refresh", "alarms")},
         }
         takes, work = changes[key]
@@ -207,8 +223,10 @@ class World:
         work = {
             "look": lambda: self.look(asked), "owner": lambda: self.change_owner(asked), "number": lambda: self.number_above(asked),
             "guard_off": lambda: {"removed": 4, "guards": 0, "state": self.guard("off")}, "end_sessions": lambda: {"ended": 0},
+            "key": lambda: self.take_key(asked),
+            "account": lambda: {"login": "rp-forecast", "active": True, "consumer": True, "source": "RP", "kinds": "rp.forecast.rows,rp.forecast.decision"},
         }[action]
-        return Call(f"app {action}", action != "look", 9, lambda: "a line of the entry point\nRP-CUT " + json.dumps(work()))
+        return Call(f"app {action}", action not in ("look", "account"), 9, lambda: "a line of the entry point\nRP-CUT " + json.dumps(work()))
 
     def events(self, apply):
         def work():
@@ -264,13 +282,16 @@ class World:
             return True
         if call.key == "owner forecast odoo" and self.rp["pages"]:
             return True
+        if call.key == "tool gateway" and "--dry-run" not in words and self.keys["odoo"] != self.keys["rp"]:
+            return True
         if call.key == "tool comparison" and not self.is_moved() or call.key.startswith("events") and self.odoo["owner"] != "rp":
             return True
         needs_rp = words[0] == "bash" and call.key not in ("stop", "status") and not call.key.startswith("timer ") or call.key.startswith("events")
         return needs_rp and ("rp" in self.dead or not self.rp["up"])
 
     def call(self, runner, name, words, seconds, text=""):
-        words = [str(word) for word in words]
+        words, self.given = [str(word) for word in words], text
+        self.words.append(words)
         seconds, call = runner.left(seconds), self.known(words)
         self.calls += 1
         self.log.append(call.key)
@@ -537,6 +558,104 @@ class Faults(Stage):
     def test_the_way_back_without_rp(self):
         for domain in ("forecast", "seasons"):
             self.assertGreater(self.every(self.lose_rp, "back", "--rp-lost", domain=domain), 80)
+
+
+class KeyFaults(Stage):
+    def look_for_the_key(self, text):
+        world = self.world
+        files = {path: path.read_bytes() for path in world.tmp.rglob("*") if path.is_file()}
+        shown = [text, *(word for words in world.words for word in words)]
+        for secret in world.secrets:
+            self.assertFalse([word for word in shown if secret in word])
+            self.assertEqual([path for path, data in files.items() if secret.encode() in data], [])
+
+    def judge(self, code, text):
+        world = self.world
+        is_new = {name: held != "old" for name, held in world.keys.items()}
+        self.assertEqual(world.wrongs, [], text)
+        self.assertNotIn("Traceback", text)
+        self.look_for_the_key(text)
+        if code == 0:
+            self.assertEqual((is_new["odoo"], world.keys["rp"]), (True, world.keys["odoo"]), text)
+        elif code is not None and "Nothing was changed" in text:
+            self.assertEqual(is_new, {"odoo": False, "rp": False}, text)
+        elif code is not None:
+            self.assertIn(KEY_AGAIN, text)
+
+    def test_after_each_fault_the_same_command_is_enough(self):
+        world = self.new_world()
+        code, text = self.go("key")
+        self.assertEqual(code, 0, text)
+        self.judge(code, text)
+        keys, count = list(world.log), 0
+        self.assertEqual((keys.count("app key"), keys.count("gateway-key"), keys.count("tool gateway"), world.writes), (1, 1, 2, 0))
+        for number, key in enumerate(keys, 1):
+            for fault in (*Faults.CALL_FAULTS, *(Faults.AFTER_FAULTS if key in ("app key", "gateway-key") else ())):
+                with self.subTest(call=number, key=key, fault=fault):
+                    world = self.new_world()
+                    world.plan = {number: fault}
+                    self.judge(*self.go("key"))
+                    world.dead.clear()
+                    code, text = self.go("key")
+                    self.assertEqual(code, 0, text)
+                    self.judge(code, text)
+                count += 1
+        self.assertGreater(count, 80)
+
+    def test_a_key_that_only_odoo_has_is_no_go_for_a_check(self):
+        world = self.new_world()
+        with mock.patch.object(world, "save_key", lambda: "nothing was saved"):
+            code, text = self.go("key")
+        self.assertEqual((code, world.keys["rp"]), (1, "old"))
+        self.assertIn("proof: FAILED", text)
+        self.assertEqual(self.go("cut")[0], 1)
+        self.assertNotIn("guard on", world.log)
+        self.assertEqual(world.owner(), "odoo")
+
+
+class OdooKey(unittest.TestCase):
+    KEY = "ab" * 32
+
+    def run_script(self, database="demo", login="rp-forecast", active=True, exists=True, error=None):
+        written, steps = [], []
+
+        class Account:
+            _name = "res.users"
+
+            def __init__(self):
+                self.login, self.active = login, active
+
+            def __setattr__(self, name, value):
+                if name == "password":
+                    if error:
+                        raise error
+                    written.append(value)
+                object.__setattr__(self, name, value)
+
+        shell = mock.Mock()
+        shell.cr.dbname = database
+        shell.cr.commit = lambda: steps.append("commit")
+        shell.ref = lambda name, raise_if_not_found: Account() if exists and name == "perodua_gateway.user_rp_forecast" else None
+        asked = {"database": "demo", "action": "key", "account": "perodua_gateway.user_rp_forecast", "login": "rp-forecast"}
+        text, out, problem = f"SECRET = {self.KEY!r}\n" + (SOURCE / "odoo_key.py").read_text(), io.StringIO(), None
+        with mock.patch.dict(os.environ, RP_CUT=json.dumps(asked)), redirect_stdout(out):
+            try:
+                exec(text, {"env": shell, "__name__": "__main__"})
+            except SystemExit as end:
+                problem = str(end)
+        self.assertNotIn(self.KEY, out.getvalue() + str(problem))
+        return written, steps, out.getvalue(), problem
+
+    def test_odoo_takes_the_key(self):
+        self.assertEqual(self.run_script(), ([self.KEY], ["commit"], 'RP-CUT {"login": "rp-forecast"}\n', None))
+
+    def test_a_stop_writes_nothing_and_does_not_show_the_key(self):
+        cases = [(dict(database="other"), "The App uses another database."), (dict(exists=False), "The App has no active account rp-forecast."),
+                 (dict(active=False), "The App has no active account rp-forecast."), (dict(login="somebody"), "The App has no active account rp-forecast."),
+                 (dict(error=ValueError(f"the value {self.KEY} is wrong")), "The App did not take the key (ValueError).")]
+        for change, reason in cases:
+            with self.subTest(change=change):
+                self.assertEqual(self.run_script(**change), ([], [], "", reason))
 
 
 class Cases(Stage):
@@ -881,6 +1000,13 @@ class Children(unittest.TestCase):
         self.assertLess(calls.monotonic() - begun, 20)
         self.assertEqual((answer.code, answer.out), (calls.LATE, "first\n"))
         self.assertIn("The limit of 1 seconds is over", answer.last())
+
+    def test_the_input_of_a_program_comes_through_a_pipe(self):
+        code = "import os, stat, sys; print(stat.S_ISFIFO(os.fstat(0).st_mode), sys.stdin.read())"
+        for text in ("the input", ""):
+            self.assertEqual(self.run("pipe", [sys.executable, "-c", code], 30, text).out, f"True {text}\n")
+        self.assertEqual(self.run("deaf", ["true"], 30, "x" * 10**6).code, 0)
+        self.assertEqual(self.run("slow", ["sleep", "60"], 1, "x" * 10**6).code, calls.LATE)
 
     def test_a_call_that_cannot_run_is_an_error_with_a_text(self):
         with self.assertRaisesRegex(rules.Wrong, "no-such-program does not run: No such file"):

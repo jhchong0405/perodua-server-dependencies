@@ -77,6 +77,7 @@ last_line() { printf '%s' "${OUT##*$'\n'}"; }
 gateway() { server sh -c "cd /opt/$1 && docker compose --profile gateway ${*:2} odoo"; }
 batches() { gateway "$1" logs --no-log-prefix 2>&1 || true; }
 arrives() { [[ $(batches "$1") == *"batch $2 $3 taken"* ]]; }
+proven() { service tool gateway; [[ $CODE == 0 ]]; }
 worker_says() { [[ $(server docker logs --tail 1 "$(container worker)" 2>&1) == *"$1"* ]]; }
 rp_sql() { server docker exec "$(container db)" psql -U rp_owner -d rp -qAtc "$1"; }
 container() { server docker ps -q --filter "label=com.docker.compose.project=${2:-perodua-rp}" --filter "label=com.docker.compose.service=$1"; }
@@ -206,6 +207,7 @@ printf 'RP_WORKER=on\nRP_GATEWAY_URL=http://odoo:8069/perodua/api/v1\nRP_WORKER_
 printf 'RP_WORKER=off\n' > "$LAB/server/worker-off"
 for name in dev uat; do printf '%s-feed@example.com:made-up-%s\n' "$name" "$(openssl rand -hex 16)" > "$LAB/server/$name-key"; done
 printf 'one\ntwo\n' > "$LAB/server/wrong-key"
+printf 'dev-feed@example.com:other-%s\n' "$(openssl rand -hex 16)" > "$LAB/server/other-key"
 printf '{"event": "copies_approve"}' > "$LAB/server/result.json"
 printf '12\n7\n' > "$LAB/server/users"
 printf '9\n' > "$LAB/server/users-uat"
@@ -466,6 +468,12 @@ check 'the worker needs the odoo container of its App' eval '[[ $CODE == 1 ]] &&
 WORKS=0
 ! server docker run --rm --network none --entrypoint python "$REFRESH_B" -m rp.forecast.worker --help > /dev/null 2>&1 || WORKS=1
 for app in app app-uat; do gateway "$app" up -d > /dev/null 2>&1 || stop "The Gateway of /opt/$app does not start"; done
+check 'the App takes the saved key and refuses a wrong one' eval 'wait_for 60 proven && has "takes the saved key of dev-feed@example.com"'
+save_key other-key perodua-rp
+service tool gateway
+check 'a saved key that the App refuses is an error' eval '[[ $CODE == 1 ]] && has "Odoo refuses the saved key of dev-feed@example.com"'
+check 'the proof leaves no container' equal "$(server docker ps -aq --filter volume=perodua-rp_gateway)" ''
+save_key dev-key perodua-rp
 if ((WORKS == 0)); then
     service update --config /lab/worker-on --release /lab/b.env
     check 'an image without a worker is named, and nothing changes' eval '[[ $CODE == 1 ]] && has "has no worker, and RP_WORKER is on" && same_api'

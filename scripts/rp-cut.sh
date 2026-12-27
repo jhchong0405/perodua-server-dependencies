@@ -12,6 +12,7 @@ COMMAND='' DOMAIN='' PROJECT='' NON_INTERACTIVE=0 GIVEN=() PASSED=()
 usage() {
     cat <<'HELP'
 Usage, on the App server:
+       sudo bash rp-cut.sh key    --domain D --project P [--dry-run]
        sudo bash rp-cut.sh check  --domain D --project P --rights FILE [--at HH:MM]
                                   [--owner-decision "TEXT"] [--dry-run]
        sudo bash rp-cut.sh cut    --domain D --project P --backup FILE
@@ -26,6 +27,11 @@ Gives one domain of Odoo to the RP service, or brings it back.
 --project  The RP service, as in rp-service.sh: perodua-rp (the App of /dev) or
            perodua-rp-uat (the App of /uat).
 
+key        Makes the key with which RP signs in to the App, for the domain forecast. It
+           writes the key into Odoo and into the volume of rp-service.sh. Then it proves
+           the key: Odoo must take it and refuse a wrong one. No person sees the key. The
+           same command again makes a new key on both sides. It refuses while RP owns
+           the domain.
 check      Reads each point that must be right before a cut, and prints one line for
            each point: GO or STOP, and the reason. It changes nothing. When all other
            points are GO, it makes a dry run of the load if there is none of this day.
@@ -101,6 +107,7 @@ allowed() {
     done
 }
 case $COMMAND in
+    key) allowed --dry-run ;;
     check) allowed --rights --at --owner-decision --dry-run ;;
     cut) allowed --backup --owner-decision --dry-run ;;
     abort) allowed --dry-run ;;

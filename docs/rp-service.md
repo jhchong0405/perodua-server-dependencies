@@ -251,18 +251,18 @@ With `RP_WORKER=off` the service is the same as without a worker.
 
 ### Switch it on
 
-1. Make the account of RP in the App, and put its login and password into a file with one
-   line `login:password`. Only root must be able to read the file.
-2. Save the key, then remove the file:
+1. Make the key of the account of RP in the App:
 
    ```bash
-   sudo bash rp-service.sh gateway-key < FILE
+   sudo bash rp-cut.sh key --domain forecast --project perodua-rp
    sudo bash rp-service.sh status
    ```
 
-   `status` must show `Gateway key: there`. No command shows the key. A new key needs no
-   restart.
-3. Write a file with these two lines and update the service:
+   The command writes a new key into Odoo and into the volume `gateway` of this service, and
+   it proves the key. No person sees the key: see
+   [The key of the Gateway](rp-cut.md#the-key-of-the-gateway). `status` must show
+   `Gateway key: there`. A new key needs no restart.
+2. Write a file with these two lines and update the service:
 
    ```
    RP_WORKER=on
@@ -281,11 +281,14 @@ With `RP_WORKER=off` the service is the same as without a worker.
 | --- | --- |
 | A release with a worker | The files or the image of an older release do not have it |
 | `RP_GATEWAY_URL` | There is no default |
-| The key | Run `gateway-key` |
+| The key | Run `rp-cut.sh key` |
 | The `odoo` container of the App in `RP_APP_DIR` | The worker joins the own network of this App. The name `odoo` is only the App of this service there, so the service of `/dev` cannot reach the App of `/uat` |
 | `RP_WORKER_MEMORY` of free memory | Each worker takes up to 1 GB more. Read it with `free -h` |
 
 A new service needs `install` with `RP_WORKER=off` first.
+
+`gateway-key` saves one line `login:password` from its standard input. `rp-cut.sh key` uses it.
+`tool gateway` proves the saved key at each time, also without a worker.
 
 The worker starts last. `stop`, `update`, `uninstall` and the last step of `restore` stop it
 before the database. A refresh does not stop it: the worker waits by itself. When the worker
@@ -331,6 +334,7 @@ the standard error.
 | `tool guard on\|off\|state --domain D [--wait N]` | Stops or permits the writes of the App on the tables of the domain `forecast`, `seasons` or `demand`. It prints `on` or `off` |
 | `tool comparison [--last]` | Compares all forecasts of both sides, or shows the last report of the worker. It ends with 0 (equal), 4 (a difference, or the App refuses a change) or 1 (not compared) |
 | `tool proof show`, `tool proof add FILE` | Shows the proof of the forecasts, or adds the result of two copies |
+| `tool gateway` | Asks the Gateway of the App for a batch that does not exist, with the saved key and then with a wrong key. It ends with 0 only when the App takes the first and refuses the second |
 | `tool sql runs` | `{"open": 0, "names": []}`: the open runs of RP |
 | `tool sql waiting` | `{"rows": 0, "codes": {}, "refused": 0, "waiting": 0, "decisions": 0}`: `waiting` is the sum of the rows and the decisions on their way to the App. `refused` and `codes` are the rows that the App refused |
 | `tool sql owner` | `{"forecast": {"owner": "rp", "since": "2026-12-27T05:00:00Z"}}`: the owner of each domain in RP |
@@ -338,7 +342,7 @@ the standard error.
 | `api stop`, `api start` | Takes the pages of RP away and back. The worker goes on |
 | `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused |
 
-`tool sql` only reads and needs no lock. All other commands of this table end with 3 while
+`tool sql` and `tool gateway` only read and need no lock. All other commands of this table end with 3 while
 another command of the same service runs.
 
 ## Switch the refresh timer off and on

@@ -5,7 +5,6 @@ import signal
 import subprocess
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryFile
 from time import monotonic, sleep
 from typing import NamedTuple
 
@@ -15,7 +14,7 @@ from rules import Wrong
 HERE = Path(__file__).resolve().parent
 ROOT = Path("/")
 PAUSE = 1.0
-LATE, BUSY, DIFFERENT = 124, 3, 4
+LATE, BUSY, DIFFERENT, USAGE = 124, 3, 4, 2
 GRACE, LAST_GRACE = 100, 10
 QUICK = 90
 HIGH = 100
@@ -103,19 +102,18 @@ class Runner:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         places = [self.folder / f"{name}.{kind}" for kind in ("out", "err")]
         child = None
-        with open(places[0], "wb") as out, open(places[1], "wb") as err, TemporaryFile() as given:
-            given.write(text.encode())
-            given.seek(0)
+        with open(places[0], "wb") as out, open(places[1], "wb") as err:
             try:
                 child = subprocess.Popen(
                     [str(word) for word in words],
-                    stdin=given,
+                    stdin=subprocess.PIPE,
                     stdout=out,
                     stderr=err,
                     start_new_session=True,
                     pass_fds=self.held,
                 )
-                code = child.wait(self.left(seconds))
+                child.communicate(text.encode(), self.left(seconds))
+                code = child.returncode
             except subprocess.TimeoutExpired:
                 self.end(child)
                 code = LATE
@@ -177,22 +175,22 @@ class Service:
         self.folder = folder
         self.project = project
 
-    def call(self, name, *words, seconds=QUICK):
+    def call(self, name, *words, seconds=QUICK, text=""):
         script = self.folder / "rp-service.sh"
         if not script.is_file():
             raise Silent(f"There is no RP service in {self.folder}")
-        return self.run(name, ["bash", script, *words, "--project", self.project, "--dir", self.folder], seconds)
+        return self.run(name, ["bash", script, *words, "--project", self.project, "--dir", self.folder], seconds, text)
 
-    def good(self, name, *words, seconds=QUICK, fine=(0,)):
+    def good(self, name, *words, seconds=QUICK, fine=(0,), text=""):
         while True:
-            answer = self.call(name, *words, seconds=seconds)
+            answer = self.call(name, *words, seconds=seconds, text=text)
             if answer.code in fine:
                 return answer
-            text = f"rp-service.sh {' '.join(map(str, words))} ended with {answer.code}: {answer.last()}"
+            reason = f"rp-service.sh {' '.join(map(str, words))} ended with {answer.code}: {answer.last()}"
             if answer.code != BUSY:
-                raise Wrong(text)
+                raise Wrong(reason)
             if self.run.is_late():
-                raise Occupied(text)
+                raise Occupied(reason)
             self.run.rest(10)
 
     def guard(self, action, domain, wait=30):
@@ -242,6 +240,15 @@ class Service:
 
     def close(self, domain):
         return self.good("close", "owner", domain, "odoo", seconds=300)
+
+    def save_key(self, login, secret):
+        return self.good("gateway-key", "gateway-key", text=f"{login}:{secret}\n")
+
+    def prove_key(self, *words):
+        answer = self.good("gateway", "tool", "gateway", *words, seconds=2 * QUICK, fine=(0, USAGE))
+        if answer.code:
+            raise Wrong(f"The RP service in {self.folder} is of an older kit. First run rp-service.sh update from this kit")
+        return answer.out.strip().rpartition("\n")[2]
 
     def timer(self, action, name):
         return self.good("timer", "timer", action, name, seconds=300)
@@ -332,15 +339,17 @@ class App:
             raise Wrong(f"Docker does not show the image of the App in {self.folder}")
         return found
 
-    def ask(self, script, command, seconds, **request):
+    def ask(self, script, command, seconds, secret="", **request):
         _, project = self.container("--all")
         self.run("clear", ["docker", "rm", "--force", self.name], QUICK)
         words = ["docker", "compose", "--project-name", project, "--file", self.folder / "compose.yml"]
         words += ["run", "--rm", "--no-deps", "-T", "--name", self.name]
         for value in (*OFF, "RP_CUT=" + json.dumps({"database": self.database, **request})):
             words += ["-e", value]
-        name = f"app-{request['action']}"
-        answer = self.run(name, [*words, "odoo", *command], seconds, (HERE / script).read_text())
+        name, text = f"app-{request['action']}", (HERE / script).read_text()
+        if secret:
+            text = f"SECRET = {secret!r}\n{text}"
+        answer = self.run(name, [*words, "odoo", *command], seconds, text)
         for line in reversed(answer.out.splitlines()):
             if line.startswith(MARK):
                 return json.loads(line[len(MARK) :])
@@ -351,6 +360,9 @@ class App:
 
     def look(self, domain):
         return self.tables("look", domain)
+
+    def account(self, domain, name):
+        return self.tables("account", domain, account=name)
 
     def number_above(self, floor, gap):
         return self.tables("number", "forecast", floor=floor, gap=gap)
@@ -364,3 +376,6 @@ class App:
     def give(self, domain, owner, address):
         command = ("bash", "-c", SHELL)
         return self.ask("odoo_owner.py", command, 300, action="owner", domain=domain, owner=owner, address=address)
+
+    def take_key(self, name, login, secret):
+        return self.ask("odoo_key.py", ("bash", "-c", SHELL), 300, secret, action="key", account=name, login=login)

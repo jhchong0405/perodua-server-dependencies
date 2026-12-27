@@ -83,6 +83,7 @@ Usage, on the App server:
        sudo bash rp-service.sh tool proof show
        sudo bash rp-service.sh tool proof add FILE [--dry-run]
        sudo bash rp-service.sh tool sql runs|waiting|owner|number
+       sudo bash rp-service.sh tool gateway [--dry-run]
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
 Every command also takes --project NAME (default $PROJECT), --dir DIR (default
@@ -159,7 +160,7 @@ gateway-key
            Takes one line login:password from the standard input: the account of the
            App for the forecasts of RP. Only the user of the containers can read the
            file in the volume gateway. No command shows the key, and a new key needs
-           no restart.
+           no restart. rp-cut.sh key makes this key and gives it to this command.
 alarms     Reads the alarms of the worker and the last comparison one time, writes
            reports/alarms.json and prints one line for each change.
 api        stop takes the pages of RP away, and start brings them back. The worker
@@ -175,6 +176,9 @@ tool       guard       Stops or permits the writes of the App on the tables of o
            sql         Prints one JSON line: the open runs of RP (runs), the rows that wait
                        for the App (waiting), the owner and the time of each domain (owner)
                        or the highest forecast number (number). It only reads.
+           gateway     Asks the Gateway of the App for a batch that does not exist, with the
+                       saved key and then with a wrong key, from the network of the App. It
+                       ends with 0 only when the App takes the first and refuses the second.
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
@@ -568,6 +572,7 @@ gateway_key() {
     folder=$(gateway_folder) || return 1
     [[ -n $folder && -s $folder/key ]]
 }
+make_key() { printf 'sudo bash rp-cut.sh key --domain forecast --project %s' "$PROJECT"; }
 app_containers() {
     docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter "label=com.docker.compose.service=$1"
 }
@@ -598,7 +603,7 @@ check_worker() {
     [[ -n $RP_GATEWAY_URL ]] \
         || die "RP_WORKER is on, and RP_GATEWAY_URL is empty. Put RP_GATEWAY_URL=$GATEWAY into the file of --config. Nothing was changed"
     gateway_key \
-        || die "RP_WORKER is on, and the key of the Gateway is missing. $(installed || printf 'First run %s with RP_WORKER=off. ' "$(how install)")Run: $(how gateway-key) < FILE. Nothing was changed"
+        || die "RP_WORKER is on, and the key of the Gateway is missing. $(installed || printf 'First run %s with RP_WORKER=off. ' "$(how install)")Run: $(make_key). Nothing was changed"
     find_app_network
     running=$(containers worker) || die 'Docker does not answer. Nothing was changed'
     [[ -n $running ]] || reason=$(memory_problem)
@@ -1544,12 +1549,32 @@ tool_proof() {
     run_tool proof --ledger "/reports/$LEDGER" "${ARGS[1]}" "${more[@]}" || code=$?
     ((code == 0)) || die "The proof failed with exit $code (above)"
 }
-cmd_tool() {
-    if [[ ${ARGS[0]} == sql ]]; then
-        open_deployment
-        ask "${ARGS[1]}" || die "The RP database did not answer the question ${ARGS[1]} (above)"
+tool_gateway() {
+    local folder=/run/rp/gateway
+    RP_GATEWAY_URL=${RP_GATEWAY_URL:-$GATEWAY}
+    find_app_network
+    have_image "$RP_REFRESH_IMAGE" || die "The image $RP_REFRESH_IMAGE is not on this server. Run: $(how update)"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: tool gateway would ask %s in the network %s with the saved key and with a wrong key. Nothing was changed.\n' \
+            "$RP_GATEWAY_URL" "$APP_NETWORK"
         return 0
     fi
+    gateway_key || die "The key of the Gateway is missing. Run: $(make_key)"
+    quick docker run --rm --init --interactive --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --network "$APP_NETWORK" --volume "${PROJECT}_gateway:$folder:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
+        - gateway-proof "$RP_GATEWAY_URL" "$folder/key" < "$CHECKS" || exit 1
+}
+cmd_tool() {
+    case ${ARGS[0]} in
+        sql)
+            open_deployment
+            ask "${ARGS[1]}" || die "The RP database did not answer the question ${ARGS[1]} (above)"
+            return 0 ;;
+        gateway)
+            open_deployment
+            tool_gateway
+            return 0 ;;
+    esac
     lock
     open_deployment
     "tool_${ARGS[0]}"
@@ -1793,7 +1818,8 @@ case $COMMAND in
             comparison) allowed --last ;;
             proof) allowed --dry-run ;;
             sql) allowed ;;
-            *) usage_error 'tool needs guard, comparison, proof or sql' ;;
+            gateway) allowed --dry-run ;;
+            *) usage_error 'tool needs guard, comparison, proof, sql or gateway' ;;
         esac ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
@@ -1817,9 +1843,9 @@ elif [[ $COMMAND == tool ]]; then
         'guard on'|'guard off'|'guard state')
             [[ $DOMAIN =~ ^(forecast|seasons|demand)$ ]] || usage_error 'tool guard needs --domain forecast, seasons or demand'
             [[ -z $GUARD_WAIT || $GUARD_WAIT =~ ^[1-9][0-9]{0,2}$ ]] || usage_error '--wait must be a number of seconds, 1-999' ;;
-        comparison|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number') ;;
+        comparison|gateway|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number') ;;
         'proof add '?*) ((${#ARGS[@]} == 3)) || usage_error 'tool proof add needs one file' ;;
-        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number, gateway' ;;
     esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
