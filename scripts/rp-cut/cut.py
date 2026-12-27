@@ -147,12 +147,16 @@ class Job:
     def moved(self):
         since = self.state.facts.get("since") if self.state.is_open() else None
         since = since or self.app.look(self.domain)["since"]
+        end = monotonic() + QUESTION
         while True:
             try:
                 found = self.service.owner(self.domain)
                 break
             except Wrong as error:
-                self.wait(f"RP does not say who owns {rules.NAMES[self.domain]}: {error}", 10)
+                text = f"RP does not say who owns {rules.NAMES[self.domain]}: {error}"
+                if monotonic() >= end:
+                    raise Wrong(text) from error
+                self.wait(text, 10)
         return found["owner"] == "rp" and rules.same_second(found["since"], since)
 
 
@@ -555,6 +559,8 @@ def load_ended(job):
 
 
 def not_moved(job):
+    if job.app.look(job.domain)["owner"] != "rp":
+        return "RP is not the owner, because Odoo never gave it the domain"
     if job.moved():
         text = f"Go on with {job.how('cut')}, or bring it back with {job.how('back')}"
         raise Moved(f"RP owns {rules.NAMES[job.domain]} already. {text}")
@@ -853,7 +859,7 @@ def cut_failed(job, failure):
             job.state.end("failed", cause)
             job.say(f"The cut stops here. {error}")
             job.say(f"Nobody can change {rules.NAMES[job.domain]} in Odoo now. When RP answers, run {job.how('cut')}")
-            job.say(f"When RP stays away, run {job.how('back', ' --rp-lost')}")
+            name_lost(job)
             return 1
     if moved:
         job.state.end("failed", cause)
@@ -887,9 +893,15 @@ def abort_all(job):
             return 1
         job.state.end("failed", cause)
         job.say(f"The abort stops at the step {failure.step}. Correct the cause, then run {job.how('abort')}")
+        if failure.step == "look":
+            name_lost(job)
         return 1
     job.state.end("done", cause)
     return 0
+
+
+def name_lost(job):
+    job.say(f"When RP stays away, run {job.how('back', ' --rp-lost')}")
 
 
 def abort(job):
@@ -989,7 +1001,7 @@ def begin_lost(job):
 
 
 def back_failed(job, failure, lost):
-    cause = f"{failure.step}: {failure}"
+    cause, kept = f"{failure.step}: {failure}", False
     if not lost and not job.state.is_done("close"):
         job.run.limit(QUESTION)
         try:
@@ -1001,6 +1013,8 @@ def back_failed(job, failure, lost):
     job.state.end("failed", cause)
     job.say(f"The way back stops at the step {failure.step}, and it is not complete")
     job.say(f"Correct the cause, then run {job.how('back', ' --rp-lost' if lost else '')}. It goes on at this step")
+    if kept is None:
+        name_lost(job)
     return 1
 
 
