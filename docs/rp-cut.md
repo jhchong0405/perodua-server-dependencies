@@ -109,6 +109,10 @@ sudo bash rp-cut.sh check --domain D --project P --rights REPORT --at 18:00 --ow
 into `state.json` and needs no option. With another text, `cut` refuses. `status` shows it.
 A new check needs the option again.
 
+One decision is for one cut. The check is used when its cut starts, also when this cut goes
+back by itself or with `back`. A cut that stopped goes on with its decision. For another cut,
+make a new check with the decision.
+
 The first load of all, and the first load after a release of RP with a migration, are not good
 loads for the proof: there is no earlier load of the same release. The next load can be good.
 

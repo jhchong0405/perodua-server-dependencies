@@ -833,6 +833,43 @@ class Decision(DecisionCase):
         self.assertIn(f"Owner decision: {DECISION}", self.cut_on(TURN[0]))
         self.assert_rp_owns()
 
+    def test_a_decision_is_for_one_cut_only(self):
+        def way_back():
+            self.cut_on(TURN[0], "--backup", self.made)
+            self.go("back", now=f"{TURN[0]}T18:12:00+08:00")
+
+        def failed_cut():
+            self.set(fail={"refresh": [1, 1]})
+            self.cut_on(TURN[0], "--backup", self.made, code=1)
+
+        for first in (way_back, failed_cut):
+            with self.subTest(first=first.__name__):
+                self.change(json.loads(json.dumps({**WORLD, "proof": FIRST_NIGHT})))
+                shutil.rmtree(self.place, ignore_errors=True)
+                self.check(TURN[0], "--owner-decision", DECISION)
+                self.cut_on(TURN[0], "--backup", self.made, "--dry-run")
+                self.assertNotIn("used", self.go("status"))
+                first()
+                self.assert_odoo_owns()
+                again = dict(code=1, now=f"{TURN[0]}T18:20:00+08:00")
+                text = self.go("cut", "--backup", self.made, **again)
+                self.assertIn(f"The owner decision is for one cut only. The cut of {TURN[0]} 18:00:05 +0800 used it", text)
+                self.assertEqual(self.changes(), [])
+                self.assert_odoo_owns()
+                self.assertIn(f"used by the cut of {TURN[0]} 18:00:05 +0800", self.go("status"))
+                self.set(fail={})
+                self.check(TURN[0], "--owner-decision", DECISION)
+                self.cut_on(TURN[0], "--backup", self.made)
+                self.assert_rp_owns()
+
+    def test_a_check_without_a_decision_is_as_before(self):
+        self.check(DAY)
+        self.set(fail={"refresh": [1, 1]})
+        self.cut_on(DAY, "--backup", self.made, code=1)
+        self.set(fail={})
+        self.go("cut", "--backup", self.made, now=f"{DAY}T18:20:00+08:00")
+        self.assert_rp_owns()
+
     def test_the_decision_covers_only_the_month_and_the_nights(self):
         cases = [
             ("proof", lambda: self.set(proof={**FIRST_NIGHT, "wrong": ["approve"]}), "does not cover a wrong event: approve"),

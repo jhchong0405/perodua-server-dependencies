@@ -454,6 +454,8 @@ def evidence_of(job):
     found, now = rules.read_json(path), rules.now()
     if found.get("schema") != CHECKS or found.get("result") != "GO":
         raise Wrong(f"The last check, {found.get('time')}, says {found.get('result')}. Run {job.how('check')}")
+    if found.get("used"):
+        raise Wrong(f"The owner decision is for one cut only. The cut of {found['used']} used it. Run {job.how('check')} with the decision again")
     if now - rules.moment(found["time"]) > rules.CHECK_AGE:
         raise Wrong(f"The last check is of {found['time']}, more than 12 hours ago. Run {job.how('check')}")
     if (found["commit"], found["image"]) != (commit(job), job.app.image()[0]):
@@ -475,6 +477,16 @@ def take_decision(job, held, name):
     job.decision = kept
     if kept:
         job.say(f"Owner decision: {kept}")
+
+
+def use_decision(job, evidence):
+    if not decision_in(evidence):
+        return
+    path = job.folder / "check.json"
+    try:
+        state.write(path, {**evidence, "used": rules.shown(rules.now())})
+    except OSError as error:
+        raise Wrong(f"Cannot write {path}: {error.strerror}. The cut does not start. Nothing was changed") from error
 
 
 def timer_off(job):
@@ -965,6 +977,7 @@ def cut(job):
             show(job, cut_steps(job))
             return 0
         job.keep_settings()
+        use_decision(job, evidence)
         names = ("load_seconds", "closed_minutes", "commit", "image")
         job.state.begin("cut", backup=made, **{name: evidence[name] for name in names}, **decision_in(evidence))
         job.say(f"The cut {job.state.data['run']} starts. Backup of Odoo: {made['name']}, {made['size']} bytes, {made['time']}")
@@ -1244,6 +1257,8 @@ def check_line(job):
     text = f"{found['result']}, {found['time']}, {rules.long(age.total_seconds())} old, for a cut at {found['at']}"
     if kept := found.get("owner_decision"):
         text += f", owner decision: {kept}"
+    if found.get("used"):
+        text += f", used by the cut of {found['used']}"
     return text + (". It is too old for a cut" if age > rules.CHECK_AGE else "")
 
 
