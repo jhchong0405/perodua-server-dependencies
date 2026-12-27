@@ -421,7 +421,8 @@ def evidence_of(job):
 def timer_off(job):
     if "night" not in job.state.facts:
         was = "off" if (job.options.rp_dir / "refresh-timer-off").exists() else "on"
-        job.state.note(night=was)
+        if not job.state.note(night=was):
+            raise Wrong(f"The script cannot save in {job.state.path} that the nightly load is {was}. The nightly load did not change")
     job.service.timer("off", "refresh")
     return "off"
 
@@ -932,6 +933,7 @@ def back(job):
         job.hold(OWN_LOCK[job.project])
     if not goes_on:
         found = begin_lost(job) if lost else begin_back(job)
+        before = job.state.data if job.state.is_open() else None
     if job.options.dry_run:
         show(job, steps)
         job.tell("Text for the users before the way back:", rules.closing_text(job.domain))
@@ -940,7 +942,7 @@ def back(job):
         job.say(f"The way back of {job.state.data['begun']} goes on")
         job.state.go_on()
     else:
-        job.state.begin("back", **found)
+        job.state.begin("back", before=before, **found)
     try:
         go(job, steps)
     except Failed as failure:
@@ -958,18 +960,33 @@ def back(job):
     return 0
 
 
+def owned_by_rp(job):
+    found = job.app.look(job.domain)
+    if found["owner"] == "rp":
+        return found
+    text = f"The owner in Odoo is {found['owner'] or 'odoo'}. There is nothing to bring back"
+    if found["guards"] or job.state.is_open():
+        text += f". An older try is not at its end. Run {job.how('abort')}"
+    raise Wrong(text)
+
+
+def night_before(job):
+    held = job.state
+    if held.is_open() and "night" in held.facts and not held.is_done("timer-on"):
+        return {"night": held.facts["night"]}
+    return {}
+
+
 def begin_back(job):
     job.run.limit(60)
-    found = job.app.look(job.domain)
-    if found["owner"] != "rp":
-        raise Wrong(f"The owner in Odoo is {found['owner'] or 'odoo'}. There is nothing to bring back")
+    found = owned_by_rp(job)
     try:
         rp = job.service.owner(job.domain)
     except Wrong as error:
         raise Wrong(f"RP does not answer: {error}. When RP cannot start again, add --rp-lost") from error
     if rp["owner"] != "rp" or not rules.same_second(rp["since"], found["since"]):
         raise Wrong(f"RP is not the owner in its own database. Run {job.how('abort')}")
-    return {}
+    return night_before(job)
 
 
 def begin_lost(job):
@@ -983,9 +1000,7 @@ def begin_lost(job):
             f"RP answers, and its owner record says {rp['owner'] or 'odoo'}. Run {job.how('back')}."
             f" When the way back cannot use this RP, first run {job.kit('stop')}"
         )
-    found = job.app.look(job.domain)
-    if found["owner"] != "rp":
-        raise Wrong(f"The owner in Odoo is {found['owner'] or 'odoo'}. There is nothing to bring back")
+    found = owned_by_rp(job)
     held, last = job.state.data.get("facts", {}), found["feed"]
     if last and not rules.same_second(last["epoch"], found["since"]):
         last = None
@@ -996,8 +1011,7 @@ def begin_lost(job):
         job.say(f"At that time {last['waiting']} changes waited in RP and {last['refused']} were refused. They are lost")
     else:
         job.say("Odoo has no report of RP since the cut. Each change that a user made in RP is lost")
-    night = {"night": held["night"]} if job.state.is_open() and "night" in held else {}
-    return {"lost": True, "highest": held.get("highest") or 0, "feed": last, "since": found["since"], **night}
+    return {"lost": True, "highest": held.get("highest") or 0, "feed": last, "since": found["since"], **night_before(job)}
 
 
 def back_failed(job, failure, lost):
@@ -1030,8 +1044,13 @@ def reopen(job, cause):
         job.say(f"RP is still the owner, and its pages did not come back: {error}")
         job.say(f"Run {job.kit('api start')}, and then {job.how('back')}")
         return 1
+    before = job.state.data["before"]
     job.state.end("undone", cause)
     job.say("The way back did not take place. RP is still the owner, and the users work in RP")
+    if before:
+        job.state.file_away()
+        job.state.put(before)
+        job.say(f"The {before['command']} of {before['begun']} is not at its end. Go on with {job.how(before['command'])}")
     return 1
 
 

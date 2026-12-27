@@ -63,10 +63,12 @@ class State:
     def save(self):
         try:
             write(self.path, self.data)
+            return True
         except OSError as error:
             if self.command != "abort" and not self.data["steps"]:
                 raise Wrong(f"Cannot write {self.path}: {error.strerror}") from error
             print(f"WARNING: cannot write {self.path}: {error.strerror}", file=sys.stderr)
+            return False
 
     def file_away(self):
         place = self.folder / "runs"
@@ -99,7 +101,7 @@ class State:
 
     def note(self, **facts):
         self.facts.update(facts)
-        self.save()
+        return self.save()
 
     def put(self, data):
         self.data = data or {}
