@@ -48,7 +48,8 @@ volume holds it. A new key needs no restart.
 | `rp: FAILED` | Odoo has the new key. RP can have the old one | The same command again |
 | `proof: FAILED` | Both sides have the new key. Odoo refuses it, or the Gateway does not answer | Correct the cause that the line names, then the same command again |
 
-Each run makes a new key on both sides, and nothing else is necessary. The command refuses
+Each run makes a new key on both sides, and nothing else is necessary. After a killed run,
+the command says `BUSY` until the last program of that run is at its end. The command refuses
 while RP owns the domain, because RP sends with the present key. To read if the present key
 works, run `sudo bash rp-service.sh tool gateway --project P`. For a new key, first bring the
 domain back with section 6.

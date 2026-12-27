@@ -1217,6 +1217,10 @@ class Key(CutCase):
                 for path, data in files.items():
                     self.assertNotIn(form.encode(), data, path)
 
+    def wait_for_the_last_program(self):
+        with open(self.fs / "root/grey-oracle.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+
     def assert_a_new_run_is_enough(self):
         self.set(fail={}, fail_after={}, kill={}, refuses=False)
         self.assertIn("Odoo and RP have a new key", self.key())
@@ -1361,6 +1365,7 @@ class Key(CutCase):
                 with self.subTest(key=key, when=when):
                     self.set(kill={key: when})
                     self.key(code=-9)
+                    self.wait_for_the_last_program()
                     self.assert_a_new_run_is_enough()
 
     def test_a_dry_run_makes_no_key(self):
