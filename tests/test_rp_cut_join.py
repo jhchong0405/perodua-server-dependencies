@@ -38,10 +38,10 @@ class Join(kit.WorkerCase):
         self.set_state(gateway=server.address)
         return server
 
-    def job(self, **changes):
+    def job(self, dry_run=False, **changes):
         settings = {"RP_WORKER": "off", **rules.read_pairs(self.dir / "rp-service.env"), **changes}
         return SimpleNamespace(settings=settings, service=self.service, run=self.runner, project=kit.PROJECT, decision=DECISION,
-                               options=SimpleNamespace(rp_dir=self.dir), at=rules.now(), address="https://rp.example.com/rp",
+                               options=SimpleNamespace(rp_dir=self.dir, dry_run=dry_run), domain="forecast", at=rules.now(), address="https://rp.example.com/rp",
                                kit=lambda words: f"sudo bash rp-service.sh {words}", how=lambda words: f"sudo bash rp-cut.sh {words}")
 
     def answer(self, found, code=0):
@@ -62,6 +62,10 @@ class Join(kit.WorkerCase):
     def test_the_check_reads_the_state_of_the_worker(self):
         server = self.gateway()
         self.assertEqual(cut.point_worker(self.job()), f"the worker runs. {kit.PROVED}")
+        asked = list(server.asked)
+        self.assertIn("The key has no proof yet", cut.point_worker(self.job(dry_run=True)))
+        self.assertEqual(server.asked, asked)
+        cut.release_with_worker(self.job())
         server.key = "rp-feed@example.com:another"
         text = self.wrong(cut.point_worker, self.job())
         self.assertIn("rp-service.sh tool gateway ended with 1: ERROR: Odoo refuses the saved key of rp-feed@example.com (HTTP 401)", text)
