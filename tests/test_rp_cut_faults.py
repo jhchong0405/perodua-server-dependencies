@@ -821,6 +821,30 @@ class Cases(Stage):
             self.assertEqual((code, world.owner()), (0, "odoo"), text)
             self.assertGreater(world.odoo["number"], given)
 
+    def test_no_step_starts_when_the_state_cannot_be_saved(self):
+        cases = [("cut", "guard", "guard on", "odoo"), ("cut", "load", "refresh", "odoo"), ("cut", "backup", "backup", "rp"), ("back", "close", "owner forecast odoo", "rp")]
+        for command, step, key, owner in cases:
+            with self.subTest(command=command, step=step):
+                world = self.new_world()
+                if command == "back":
+                    self.do_a_cut()
+                    world.log.clear()
+                real = world.write
+
+                def write(save, path, value, world=world, real=real, step=step, command=command):
+                    if step in value.get("steps", {}) and value["command"] == command:
+                        world.dead.add("disk")
+                    real(save, path, value)
+
+                with mock.patch.object(world, "write", write):
+                    code, text = self.go(command)
+                self.assertEqual((code, world.owner(), world.is_night_off()), (1, owner, False), text)
+                self.assertNotIn(key, world.log)
+                self.assertIn("No space left on device", text)
+                world.dead.clear()
+                history = "\n".join(self.follow(code, text))
+                self.assertFalse(self.is_open(), history)
+
     def test_rp_starts_again_after_a_loss_without_open_pages(self):
         world = self.new_world()
         self.lose_rp()

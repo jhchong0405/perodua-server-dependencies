@@ -106,6 +106,7 @@ When one of these is wrong and cannot be corrected, use section 6.
 | RP does not say if it is the owner | It asks for 3 minutes and stops with the guard on. Nobody can change the domain | When RP answers: `rp-cut.sh cut`. When RP stays away: section 7 |
 | The guard or the owner in Odoo changed while a cut was stopped | It starts no load. Everything goes back, or the text names the command for the guard | Do what the text says |
 | The script was stopped or killed | The state file has the step | The same command again |
+| The state file cannot be written | `cut` and `back` start no new step. `abort` and `back --rp-lost` go on | Make room on the disk, then do what the text says |
 | A load ran while a way back was stopped, and RP is the owner again | `back` starts again at its first step | Nothing |
 | You want to stop a cut | - | `sudo kill -TERM PID` (the number is in `/run/lock/perodua-rp-cut-P.lock`), then `rp-cut.sh abort` |
 

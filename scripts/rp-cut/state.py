@@ -60,12 +60,12 @@ class State:
     def is_begun(self, name):
         return name in self.data.get("steps", {})
 
-    def save(self):
+    def save(self, *, is_necessary=False):
         try:
             write(self.path, self.data)
             return True
         except OSError as error:
-            if self.command != "abort" and not self.data["steps"]:
+            if is_necessary:
                 raise Wrong(f"Cannot write {self.path}: {error.strerror}") from error
             print(f"WARNING: cannot write {self.path}: {error.strerror}", file=sys.stderr)
             return False
@@ -93,7 +93,7 @@ class State:
             "steps": {},
             "facts": facts,
         }
-        self.save()
+        self.save(is_necessary=command != "abort")
 
     def go_on(self):
         self.data.update(result="running", ended=None, pid=os.getpid())
@@ -116,7 +116,8 @@ class State:
             held.update(state=state, started=rules.shown(rules.now()), ended=None, tries=held["tries"] + 1)
         else:
             held.update(state=state, ended=rules.shown(rules.now()), seconds=seconds, found=found)
-        self.save()
+        can_go_blind = self.command == "abort" or self.facts.get("lost")
+        self.save(is_necessary=state == "started" and not can_go_blind)
 
     def forget_steps(self, *names):
         for name in names or tuple(self.data["steps"]):
@@ -124,4 +125,4 @@ class State:
 
     def end(self, result, cause=None):
         self.data.update(result=result, ended=rules.shown(rules.now()), cause=cause or self.data["cause"])
-        self.save()
+        return self.save()

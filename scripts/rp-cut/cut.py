@@ -853,11 +853,11 @@ def go(job, steps):
         if job.state.is_done(step.name):
             job.say(f"{step.name}: done before")
             continue
-        job.state.step(step.name, "started")
         job.say(f"{step.name}: starts. Wanted: {step.wanted}. Limit: {rules.long(step.seconds)}")
         job.run.limit(step.seconds)
         begun = monotonic()
         try:
+            job.state.step(step.name, "started")
             found = step.work(job)
         except Stopped:
             job.state.step(step.name, "stopped", None, round(monotonic() - begun, 1))
@@ -1001,7 +1001,8 @@ def abort_all(job):
         if failure.step == "look":
             name_lost(job)
         return 1
-    job.state.end("done", cause)
+    if not job.state.end("done", cause):
+        job.say(f"This end is not saved. When the disk has room, run {job.how('abort')} first")
     return 0
 
 
