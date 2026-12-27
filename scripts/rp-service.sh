@@ -288,7 +288,7 @@ worker_on() { [[ $RP_WORKER == on ]]; }
 compose_in() {
     local directory=$1 more=()
     shift
-    ! worker_on || more=(--profile worker)
+    if worker_on && [[ $1 != run && $1 != exec ]]; then more=(--profile worker); fi
     "${LIMIT[@]}" docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
         --file "$directory/beside.yml" --file "$directory/service.yml" "${more[@]}" "$@"
 }

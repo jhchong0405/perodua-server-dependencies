@@ -2106,6 +2106,7 @@ class Worker(WorkerCase):
         self.with_worker()
         self.ok("refresh")
         self.assertEqual({args[0] for args in self.docker() if "worker1" in args}, set())
+        self.assertEqual({call["worker"] for name in ("run", "exec") for call in self.actions(name)}, {False})
         self.assertIn("worker1", json.loads(self.state.read_text())["running"])
 
     def test_off_removes_the_worker(self):
