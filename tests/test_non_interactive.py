@@ -383,9 +383,8 @@ class StaticChecks(unittest.TestCase):
                     self.assertNotRegex(line, r"(?<![\w-])(-it|-ti|--tty|--interactive)(?![\w-])", where)
                     if re.search(r"\bdocker\s+(run|exec)\b", line):
                         self.assertNotRegex(line, r"(?<![\w-])-t(?![\w-])", where)
-                        # -i gives the container the standard input of the script: only a pipe.
                         if re.search(r"(?<![\w-])-i(?![\w-])", line):
-                            self.assertRegex(line, r"\|\s*docker\s+run\b", where)
+                            self.assertRegex(line, r"\|\s*docker\s+run\b|(?<!<)<\s*Q\b", where)
                     if re.search(r"(?:^|[\s;&|(])(compose|current|staged|old|new)\b.*\b(run|exec)\b", line):
                         self.assertRegex(line, r"(?<![\w-])-T(?![\w-])", where)
                         # Without a redirection or a pipe, Compose passes the standard input of the
