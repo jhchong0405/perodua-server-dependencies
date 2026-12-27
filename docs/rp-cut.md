@@ -138,7 +138,8 @@ correct it in RP. The next nightly load must show the owner `odoo` and 0 differe
 Use this only when RP cannot start again, or when it runs with a restored backup. Odoo
 refuses the reports of a restored RP.
 
-1. If a restored RP runs, stop it: `sudo bash rp-service.sh stop --project P`.
+1. If RP still runs, or a restored RP runs, stop it: `sudo bash rp-service.sh stop --project P`.
+   Step 2 refuses while RP answers.
 2. Bring the domain back without RP:
 
    ```bash
@@ -146,19 +147,21 @@ refuses the reports of a restored RP.
    ```
 
 3. If the folder of the RP service is lost and the script has no saved settings, add
-   `--config FILE` with the settings of the service.
+   `--config FILE` with the settings of the service. The script refuses the settings of the
+   other service.
 
 Odoo goes on with the last rows that RP sent. The script prints the time of the last
 report and the number of rows that waited then. Ask the users for the changes after it.
 The new numbers of Odoo start 1,000,000 higher, so that no number of RP comes again.
 
-RP still has its old owner record. Before a user opens RP again:
+RP still has its old owner record. With this record its pages take changes, and the next
+load removes them. So first start only the database of RP, then load, and open the pages last:
 
 ```bash
-sudo bash rp-service.sh update --project P
-sudo bash rp-service.sh api stop --project P
+sudo docker compose --project-name P --project-directory /opt/P --env-file /opt/P/compose.env \
+    --file /opt/P/beside.yml --file /opt/P/service.yml up --detach --no-deps db
 sudo bash rp-service.sh refresh --project P
-sudo bash rp-service.sh api start --project P
+sudo bash rp-service.sh update --project P
 ```
 
 ## 8. Season Events

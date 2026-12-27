@@ -149,7 +149,7 @@ def load(found):
         wrong("the load runs without the owner rp or without the guard")
     if not (RP / "refresh-timer-off").exists():
         wrong("the nightly load is on during the load")
-    rp.update(owner=odoo["owner"], since=odoo["since"].replace("+00:00", "Z"), number=max(rp["number"], odoo["highest"]))
+    rp.update(owner=odoo["owner"], since=odoo["since"].replace("+00:00", "Z"), number=max(odoo["highest"], odoo["number"]))
     odoo["feed"] = report_of(odoo["since"]) if found["sends"] else None
 
 
@@ -195,6 +195,9 @@ def ask(found, question):
 
 
 def compare(found):
+    if (found["odoo"]["owner"], found["rp"]["owner"]) != ("rp", "rp"):
+        print("There is no comparison. RP must own the forecasts in RP and in Odoo.")
+        return 1
     different = found["rp"]["different"]
     rows = found["odoo"]["rows"]
     print("a line of the container")
@@ -295,6 +298,8 @@ def events():
     apply = args[-1] == "--apply"
 
     def work(found):
+        if found["odoo"]["owner"] != "rp":
+            sys.exit("RP does not own the Season Events. Odoo has the right rows.")
         if apply:
             found["rp"].update(owner="odoo", since="2026-12-15T11:00:00Z")
         return {"state": "written" if apply else "read only", **found["events"]}
@@ -1088,6 +1093,10 @@ class Lost(CutCase):
 
     def test_the_way_back_without_the_folder_of_rp(self):
         shutil.rmtree(self.rp)
+        text = self.go("back", "--rp-lost", code=1)
+        self.assertIn(f"first run sudo docker stop $(sudo docker ps --quiet --filter label=com.docker.compose.project={PROJECT})", text)
+        self.assertEqual(self.changes(), [])
+        self.set("rp", pages=False)
         text = self.go("back", "--rp-lost")
         self.assertIn("Docker stops the containers", text)
         self.assertEqual(self.changes(), ["docker stop", "app number", "app guard_off", "app owner"])

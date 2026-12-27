@@ -20,6 +20,7 @@ PROJECTS = ("perodua-rp", "perodua-rp-uat")
 OWN_LOCK = {"perodua-rp": calls.ROLL_LOCKS[0], "perodua-rp-uat": calls.ROLL_LOCKS[1]}
 BACKUP_TIMES = {"perodua-rp": "01:00", "perodua-rp-uat": "01:15"}
 NEEDED = ("RP_HOST", "RP_PREFIX", "RP_PORT", "RP_APP_DIR", "RP_SOURCE_DATABASE")
+PLACE = ("RP_APP_DIR", "RP_SOURCE_DATABASE")
 FREE_ROOM = 3 * 1024 * rules.MEGABYTE
 MEMORY_ROOM = 1024 * rules.MEGABYTE
 CUT_SECONDS = 45 * 60
@@ -89,7 +90,29 @@ class Job:
         found = {"RP_BACKUP_TIME": BACKUP_TIMES[self.project], "RP_WORKER": "off", "RP_REFRESH_LIMIT": "60", **found}
         if missing := [name for name in NEEDED if not found.get(name)]:
             raise Wrong(f"The settings of the RP service have no {missing[0]}")
+        if self.options.config:
+            self.check_place(found)
         return found
+
+    def known_settings(self, project):
+        folder = self.options.rp_dir if project == self.project else self.options.rp_dir.parent / project
+        if (file := folder / "rp-service.env").is_file():
+            return file, rules.read_pairs(file)
+        for domain in DOMAINS:
+            if (file := self.options.dir / project / domain / "settings.json").is_file():
+                return file, rules.read_json(file)
+        return None, {}
+
+    def check_place(self, found):
+        for project in PROJECTS:
+            file, known = self.known_settings(project)
+            is_same = all(known.get(name) == found[name] for name in PLACE)
+            if file and is_same != (project == self.project):
+                raise Wrong(
+                    f"{self.options.config} names the database {found['RP_SOURCE_DATABASE']} of the App in {found['RP_APP_DIR']}."
+                    f" {file} says that {project} has {known.get('RP_SOURCE_DATABASE')} of {known.get('RP_APP_DIR')}."
+                    f" These are not the settings of {self.project}. Nothing was changed"
+                )
 
     def keep_settings(self):
         state.write(self.folder / "settings.json", self.settings)
@@ -1076,16 +1099,28 @@ def begin_back(job):
     return night_before(job)
 
 
+def end_of_rp(job):
+    if (job.options.rp_dir / "rp-service.sh").is_file():
+        return job.kit("stop")
+    return f"sudo docker stop $(sudo docker ps --quiet --filter {calls.PROJECT_LABEL}{job.project})"
+
+
 def begin_lost(job):
     for _ in range(3):
         try:
             rp = job.service.owner(job.domain)
-        except Wrong:
+        except Wrong as error:
+            silence = str(error)
             job.run.rest(10)
             continue
         raise Wrong(
             f"RP answers, and its owner record says {rp['owner'] or 'odoo'}. Run {job.how('back')}."
             f" When the way back cannot use this RP, first run {job.kit('stop')}"
+        )
+    if job.service.answers(job.settings) == "401":
+        raise Wrong(
+            f"RP still answers its users, so it is not lost. Its owner record cannot be read: {silence}. Correct the cause, then run"
+            f" {job.how('back')}. When the way back cannot use this RP, first run {end_of_rp(job)}"
         )
     found = owned_by_rp(job)
     held, last = job.state.data.get("facts", {}), found["feed"]
@@ -1098,7 +1133,8 @@ def begin_lost(job):
         job.say(f"At that time {last['waiting']} changes waited in RP and {last['refused']} were refused. They are lost")
     else:
         job.say("Odoo has no report of RP since the cut. Each change that a user made in RP is lost")
-    return {"lost": True, "highest": held.get("highest") or 0, "feed": last, "since": found["since"], **night_before(job)}
+    highest = max(held.get("highest") or 0, found.get("number") or 0)
+    return {"lost": True, "highest": highest, "feed": last, "since": found["since"], **night_before(job)}
 
 
 def back_failed(job, failure, lost):

@@ -768,6 +768,81 @@ class Cases(Stage):
                 self.assertEqual((code, world.loads, world.owner()), (wanted, 1, "odoo"), text)
                 self.assertEqual("no cut started" in text, bool(wanted), text)
 
+    def test_rp_that_still_answers_its_users_is_not_lost(self):
+        world = self.new_world()
+        self.do_a_cut()
+        real, script = world.refuses, world.rp_dir / "rp-service.sh"
+        with mock.patch.object(world, "refuses", lambda call, words: call.key == "tool sql owner" or real(call, words)):
+            code, text = self.go("back", "--rp-lost")
+        self.assertEqual((code, world.owner(), world.rp["up"]), (1, "rp", True), text)
+        self.assertIn("RP still answers its users", text)
+        self.assertIn("sudo bash rp-service.sh stop --project perodua-rp", text)
+        script.unlink()
+        code, text = self.go("back", "--rp-lost")
+        self.assertEqual((code, world.owner(), world.rp["up"]), (1, "rp", True), text)
+        self.assertIn("sudo docker stop $(sudo docker ps --quiet --filter label=com.docker.compose.project=perodua-rp)", text)
+        world.rp["up"] = False
+        code, text = self.go("back", "--rp-lost")
+        self.assertEqual((code, world.owner()), (0, "odoo"), text)
+
+    def test_settings_of_another_app_are_refused(self):
+        def config(path, **changes):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            values = {**SETTINGS, "RP_APP_DIR": self.world.tmp / "app", **changes}
+            path.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
+            return str(path)
+
+        for is_saved in (True, False):
+            with self.subTest(is_saved=is_saved):
+                world = self.new_world()
+                self.do_a_cut()
+                (world.rp_dir / "rp-service.env").unlink()
+                world.rp["up"] = False
+                other = dict(RP_APP_DIR="/opt/perodua-app-uat", RP_SOURCE_DATABASE="uat")
+                if not is_saved:
+                    (world.place / PROJECT / "forecast" / "settings.json").unlink()
+                    config(world.rp_dir.parent / "perodua-rp-uat" / "rp-service.env", **other)
+                world.log.clear()
+                code, text = self.go("back", "--rp-lost", "--config", config(world.tmp / "uat.env", **other))
+                self.assertEqual((code, world.log, world.odoo["owner"]), (1, [], "rp"), text)
+                self.assertIn("/opt/perodua-app-uat", text)
+                code, text = self.go("back", "--rp-lost", "--config", config(world.tmp / "dev.env"))
+                self.assertEqual((code, world.owner()), (0, "odoo"), text)
+
+    def test_the_numbers_after_a_second_loss_are_above_those_of_rp(self):
+        world = self.new_world()
+        for given in (90, 1_000_120):
+            world.start = START - timedelta(seconds=world.time)
+            world.rp.update(up=True, pages=True, owner="odoo")
+            self.do_a_cut()
+            self.assertLess(world.rp["number"], given)
+            world.rp.update(up=False, number=given)
+            code, text = self.go("back", "--rp-lost")
+            self.assertEqual((code, world.owner()), (0, "odoo"), text)
+            self.assertGreater(world.odoo["number"], given)
+
+    def test_rp_starts_again_after_a_loss_without_open_pages(self):
+        world = self.new_world()
+        self.lose_rp()
+        code, text = self.go("back", "--rp-lost")
+        self.assertEqual((code, world.owner(), world.rp["owner"]), (0, "odoo", "rp"), text)
+        guide = (SOURCE.parents[1] / "docs/rp-cut.md").read_text()
+        part = guide.partition("RP still has its old owner record")[2].partition("## 8.")[0]
+        commands = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").splitlines()
+        changes = {
+            "rp-service.sh update": dict(up=True, pages=True), "rp-service.sh api stop": dict(pages=False), "rp-service.sh api start": dict(pages=True),
+            "up --detach --no-deps db": dict(up=True, pages=False),
+        }
+        for command in commands:
+            if "rp-service.sh refresh" in command:
+                self.assertTrue(world.rp["up"], command)
+                world.take_rows()
+            else:
+                world.rp.update(next(change for words, change in changes.items() if words in command))
+            self.assertFalse(world.do_both_take_changes(), command)
+        self.assertEqual((world.rp["up"], world.rp["pages"], world.rp["owner"]), (True, True, "odoo"))
+
+
 class Children(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp())
