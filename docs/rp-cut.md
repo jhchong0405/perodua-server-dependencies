@@ -72,10 +72,11 @@ users. Send this text one hour before the start.
    sudo bash rp-cut.sh cut --domain D --project P --backup FILE
    ```
 
-The cut needs a check with `GO` of the last 12 hours, with the same releases. It holds
-the locks of the rolls. It then does these steps: nightly load off, guard on, owner
-`rp` in Odoo, load, pages open, nightly load on, report of RP in Odoo, backup of RP,
-comparison, alarms on. At the end it prints the second text for the users.
+The cut needs a check with `GO` of the last 12 hours, with the same releases. It reads
+both again at the start time. It holds the locks of the rolls. It then does these
+steps: nightly load off, guard on, owner `rp` in Odoo, load, pages open, nightly load
+on, report of RP in Odoo, backup of RP, comparison, alarms on. At the end it prints the
+second text for the users.
 
 **Why there is no second backup of Odoo after the guard.** After the guard, no user can
 change the domain in Odoo. The cut itself writes only the guard and the owner record
@@ -102,7 +103,8 @@ When one of these is wrong and cannot be corrected, use section 6.
 | --- | --- | --- |
 | A step fails before RP is the owner | It tries the load one more time if the time permits. Then everything goes back by itself, with exit 1 | Send the text of `text-for-users.txt`. Correct the cause, then start with `check` |
 | A step fails after RP is the owner | It stops. The users work in RP | Correct the cause, then `rp-cut.sh cut`. It goes on at this step |
-| RP does not say if it is the owner | It stops with the guard on. Nobody can change the domain | When RP answers: `rp-cut.sh cut`. When RP stays away: section 7 |
+| RP does not say if it is the owner | It asks for 3 minutes and stops with the guard on. Nobody can change the domain | When RP answers: `rp-cut.sh cut`. When RP stays away: section 7 |
+| The guard or the owner in Odoo changed while a cut was stopped | It starts no load. Everything goes back, or the text names the command for the guard | Do what the text says |
 | The script was stopped or killed | The state file has the step | The same command again |
 | You want to stop a cut | - | `sudo kill -TERM PID` (the number is in `/run/lock/perodua-rp-cut-P.lock`), then `rp-cut.sh abort` |
 
@@ -122,7 +124,9 @@ For `forecast`, it waits for the open runs and for the rows that RP still sends.
 takes the pages of RP away, compares both sides, and closes the domain in RP. It puts
 the numbers of Odoo above those of RP, and Odoo is the owner again. The pages are closed
 for some minutes. When a step fails before RP is closed, the pages of RP open again and
-RP stays the owner. After that point, the same command goes on.
+RP stays the owner. A cut that was open before it is open again: go on with it when the
+cause is corrected. After that point, the same command goes on. When RP stays away in the
+middle of a way back, use section 7.
 
 A difference stops the way back. Read it with `rp-service.sh tool comparison --last` and
 correct it in RP. The next nightly load must show the owner `odoo` and 0 differences.
