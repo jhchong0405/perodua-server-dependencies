@@ -1191,6 +1191,47 @@ class Status(CutCase):
         self.assert_rp_owns()
 
 
+class Twice(CutCase):
+    def begin(self, *words, **options):
+        command = self.script(*words, **options)
+        begun = subprocess.Popen(command, env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(begun.stdout.close)
+        self.addCleanup(begun.kill)
+        return begun
+
+    def test_of_copies_that_start_at_the_same_time_one_works(self):
+        self.ready()
+        begun = [self.begin("cut", "--backup", self.made) for _ in range(4)]
+        found = {copy.communicate(timeout=180)[0]: copy.returncode for copy in begun}
+        self.assertEqual(sorted(copy.returncode for copy in begun), [0, 3, 3, 3], found)
+        self.assertEqual(self.changes(), CUT)
+        self.assertFalse((self.tmp / "violations").exists())
+        self.assert_rp_owns()
+
+    def test_no_other_command_runs_beside_a_cut(self):
+        self.ready()
+        shutil.copytree(self.folder(), self.place / SECOND / self.domain)
+        self.set(pause={"refresh": 25})
+        running = self.begin("cut", "--backup", self.made)
+        end = time.monotonic() + 90
+        while "refresh" not in ((self.tmp / "log").read_text().splitlines() if (self.tmp / "log").exists() else []) and time.monotonic() < end:
+            time.sleep(0.05)
+        cases = [(["cut", "--backup", self.made], PROJECT, "another rp-cut.sh runs"), (["abort"], PROJECT, "another rp-cut.sh runs"),
+                 (["back"], PROJECT, "another rp-cut.sh runs"), (["back", "--rp-lost"], PROJECT, "another rp-cut.sh runs"),
+                 (["check"], PROJECT, "another rp-cut.sh runs"), (["cut", "--backup", self.made], SECOND, "A roll holds /root/grey-oracle.lock")]
+        for words, project, reason in cases:
+            with self.subTest(words=words[0], project=project):
+                other = self.begin(*words, project=project)
+                self.assertIn(reason, other.communicate(timeout=60)[0])
+                self.assertEqual(other.returncode, 3)
+        self.assertIsNone(running.poll())
+        text = running.communicate(timeout=180)[0]
+        self.assertEqual(running.returncode, 0, text)
+        self.assertEqual(self.changes(), CUT)
+        self.assertFalse((self.tmp / "violations").exists())
+        self.assert_rp_owns()
+
+
 def new_bash():
     found = subprocess.run(["bash", "-c", "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))"], capture_output=True, text=True)
     return found.returncode == 0 and int(found.stdout) >= 404
