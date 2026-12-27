@@ -28,8 +28,8 @@ the forecasts, see [The key](#the-key-of-the-gateway). Exit codes: 0 done,
 ### The key of the Gateway
 
 RP sends the forecasts to Odoo with the account `rp-forecast`. This account has no password
-until this command makes one. Run it after the `update` of the RP service with this kit, and
-before `RP_WORKER=on`:
+until this command makes one. Run it after the `update` of the RP service with this kit and a
+release that has a worker, and before `RP_WORKER=on`:
 
 ```bash
 sudo bash rp-cut.sh key --domain forecast --project P --dry-run

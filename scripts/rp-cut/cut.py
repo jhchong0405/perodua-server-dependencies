@@ -1248,6 +1248,15 @@ def reopen(job, cause):
     return 1
 
 
+def release_with_worker(job):
+    file = job.options.rp_dir / "beside.yml"
+    if not file.is_file() or "  worker:" not in file.read_text().splitlines():
+        raise Wrong(
+            f"The RP service has the release {commit(job)[:12]}, which cannot own {rules.NAMES[job.domain]}: it has no worker."
+            f" First run {job.kit('update')} with a later release"
+        )
+
+
 def key_points(job, wanted):
     held, name = job.state, rules.NAMES[job.domain]
     if held.is_open():
@@ -1261,6 +1270,7 @@ def key_points(job, wanted):
     kinds = {kind.strip() for kind in (found["kinds"] or "").split(",")}
     if not found["consumer"] or found["source"] != wanted.source or not wanted.kinds <= kinds:
         raise Wrong(f"The account {wanted.login} cannot send {name}: Odoo has the source {found['source']} and the kinds {found['kinds']} for it")
+    release_with_worker(job)
     odoo, rp = job.look()["owner"], job.service.owner(job.domain)["owner"]
     if "rp" in (odoo, rp):
         raise Wrong(

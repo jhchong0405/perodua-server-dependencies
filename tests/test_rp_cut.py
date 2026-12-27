@@ -624,6 +624,7 @@ class CutCase(unittest.TestCase):
         (self.tmp / "driver.py").write_text(DRIVER)
         (self.rp / "rp-service.sh").write_text(f'exec "{self.tmp}/bin/rp-service" "$@"\n')
         (self.rp / "release.env").write_text(f"RP_COMMIT={COMMIT}\n")
+        (self.rp / "beside.yml").write_text("services:\n  worker:\n    image: refresh\n")
         (self.fs / "proc/meminfo").write_text("MemTotal: 16000000 kB\nMemAvailable:    8000000 kB\n")
         (self.tmp / "domain").write_text(self.domain)
         self.rights, self.made = self.tmp / "rights.json", self.tmp / "backup.txt"
@@ -1327,6 +1328,15 @@ class Key(CutCase):
         self.hold(self.fs / "root/grey-oracle.lock")
         self.key()
         self.assertTrue(self.is_equal())
+
+    def test_a_release_without_a_worker_is_named(self):
+        (self.rp / "beside.yml").write_text("services:\n  api:\n    image: service\n")
+        for more in ((), ("--dry-run",)):
+            with self.subTest(more=more):
+                text = self.key(*more, code=1)
+                self.assertIn(f"The RP service has the release {COMMIT[:12]}, which cannot own Forecast: it has no worker", text)
+                self.assertIn(f"First run sudo bash rp-service.sh update --project {PROJECT} with a later release. No key was made. Nothing was changed", text)
+                self.assertEqual((self.changes(), self.secrets()), ([], []))
 
     def test_odoo_that_does_not_take_the_key(self):
         for place in ("fail", "fail_after"):

@@ -56,6 +56,7 @@ class World:
         (self.rp_dir / "rp-service.sh").write_text("")
         (self.rp_dir / "rp-service.env").write_text("".join(f"{key}={value}\n" for key, value in {**SETTINGS, "RP_APP_DIR": folder / "app"}.items()))
         (self.rp_dir / "release.env").write_text(f"RP_COMMIT={COMMIT}\n")
+        (self.rp_dir / "beside.yml").write_text("services:\n  worker:\n    image: refresh\n")
         (self.fs / "proc/meminfo").write_text("MemAvailable: 8000000 kB\n")
         self.made = folder / "backup.txt"
         self.made.write_text("NAME=/backups/demo-before.dump\nSIZE=1000\nTIME=2026-12-15 17:30:00 +0800\n")
