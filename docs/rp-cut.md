@@ -21,8 +21,43 @@ command, the owner on both sides, the guard and the check. Exit codes: 0 done,
    [The RP service](rp-service.md).
 2. Switch the daily backup of RP on: `rp-service.sh timer on backup --project P`.
    Make one backup.
-3. In the night before the cut, make the rights report with the RP tools
-   `tools/odoo_exit/odoo_rights.py` and `tools/odoo_exit/cut_rights.py`.
+3. In the night before the cut, make the rights report, as below. Make it again after a
+   change of a role.
+
+### The rights report
+
+The report compares the rights of each user in Odoo and in RP. It changes nothing. Put
+these lines into a file and run it with `sudo bash FILE`. For `/dev`, `P` is `perodua-rp`
+and `A` is `/opt/perodua-app-demo`.
+
+```bash
+set -euo pipefail
+umask 077
+P=perodua-rp-uat A=/opt/perodua-app-uat D=forecast
+R=/opt/$P/reports T=$(date +%Y%m%d-%H%M%S)
+N=$(docker ps --filter "label=com.docker.compose.project.working_dir=$A" --filter label=com.docker.compose.service=odoo \
+    --filter label=com.docker.compose.oneoff=False --format '{{.Label "com.docker.compose.project"}}')
+rp() {
+    docker compose --project-name "$P" --project-directory "/opt/$P" --env-file "/opt/$P/compose.env" \
+        --file "/opt/$P/beside.yml" --file "/opt/$P/service.yml" run --rm --no-deps -T "$@" < /dev/null
+}
+exec 9>> "/run/lock/$P.lock"
+flock --wait 900 9
+
+rp --entrypoint cat refresh /srv/tools/odoo_exit/odoo_rights.py \
+    | docker compose --project-name "$N" --file "$A/compose.yml" run --rm --no-deps -T odoo bash -c \
+        'PGPASSWORD="$DB_PASSWORD" exec odoo shell -c /etc/odoo/odoo.conf -d "$DB_NAME" --db_host="$DB_HOST" --db_port="$DB_PORT" --db_user="$DB_USER" --no-http --log-level=warn' \
+        > "$R/rights-odoo-$T.json"
+chown 10001:10001 "$R/rights-odoo-$T.json"
+
+rp --entrypoint python refresh -m tools.odoo_exit.cut_rights --domain "$D" \
+    --odoo "/reports/rights-odoo-$T.json" --report "/reports/rights-$T.json"
+```
+
+The first command reads Odoo, and the second one asks RP. The file for `--rights` is
+`/opt/P/reports/rights-TIME.json`. The file ends with 0 (no difference), 4 (a difference) or
+1 (an error, or another command of `rp-service.sh` ran for 15 minutes). Each difference
+names the number of a user. Correct the role in Odoo, then make a new report.
 
 ## 2. Check
 
@@ -42,16 +77,40 @@ Each point gives one line with `GO` or `STOP`, and the reason:
 | `owner`, `guard` | The owner is `odoo` on both sides, and the guard is off |
 | `runs` | Odoo has no open forecast run and no open demand load |
 | `load` | The last nightly load has 0 differences and closed no page |
-| `proof` | The proof is complete. For `/dev`, 5 good loads in a row are sufficient |
+| `proof` | The proof is complete. For `/dev`, 5 good loads in a row are sufficient. See also [An owner decision](#an-owner-decision) |
 | `rights` | The report is not older than 24 hours at the start, with 0 differences |
 | `backups` | The timer is on, and the last good backup of RP is new |
 | `disk`, `memory` | This server has room for one more load |
-| `month` | Not one of the first three or last three working days of a month. The script does not know public holidays |
+| `month` | Not one of the first three or last three working days of a month. The script does not know public holidays. See also [An owner decision](#an-owner-decision) |
 | `night`, `roll` | No nightly load or backup is near, and no roll runs |
 | `trial` | A dry run of the load of this day is good. `check` makes it when there is none |
 
 The dry run gives the closed time. `check` adds a reserve and prints the text for the
 users. Send this text one hour before the start.
+
+### An owner decision
+
+The owner can permit a cut at the turn of a month and before the proof is complete. Give his
+words to `check`:
+
+```bash
+sudo bash rp-cut.sh check --domain D --project P --rights REPORT --at 18:00 --owner-decision "TEXT"
+```
+
+`TEXT` has 10 characters or more and no line break.
+
+| Point | With a decision |
+| --- | --- |
+| `month` | `GO`. The line has the day and the decision |
+| `proof` | `GO` with one good load or more in a row and no wrong event. The line has the missing events, the number of working days and the decision. A wrong event, no good load, or a proof that cannot be read is a `STOP` |
+| All others | No change |
+
+`check` saves the text in `check.json` and in the log. `cut` takes it from there, writes it
+into `state.json` and needs no option. With another text, `cut` refuses. `status` shows it.
+A new check needs the option again.
+
+The first load of all, and the first load after a release of RP with a migration, are not good
+loads for the proof: there is no earlier load of the same release. The next load can be good.
 
 ## 3. Cut
 

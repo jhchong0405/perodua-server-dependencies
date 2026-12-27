@@ -1660,6 +1660,8 @@ The class `Backups` runs `backup`, `restore` and the timer of the backup with a 
 model of the databases in the fake Docker. `test_rp_image.py` runs `rp-image.sh` with a
 small git repository and a fake Docker (the Mac).
 
+`test_rp_cut.py` and `test_rp_cut_faults.py` run `rp-cut.sh` with stand-ins for Docker, Odoo and `rp-service.sh`.
+
 `check-rp-service.sh` runs `rp-service.sh` on a real engine. Run it on the Mac,
 from the kit repository:
 
