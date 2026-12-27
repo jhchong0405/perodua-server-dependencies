@@ -1307,6 +1307,8 @@ class Tables(unittest.TestCase):
         CREATE TRIGGER rp_domain_owner BEFORE INSERT OR UPDATE OR DELETE ON perodua_season_event FOR EACH ROW EXECUTE FUNCTION rp_exit.domain_guard('seasons');
     """
 
+    MARK = "A throwaway database of the rp-cut tests"
+
     def setUp(self):
         import psycopg2
 
@@ -1315,7 +1317,39 @@ class Tables(unittest.TestCase):
         self.conn = self.connect()
         self.addCleanup(self.conn.close)
         with self.conn, self.conn.cursor() as cursor:
+            self.take_only_an_empty_database(cursor)
             cursor.execute(self.MADE)
+
+    def take_only_an_empty_database(self, cursor):
+        cursor.execute("""SELECT d.datname, shobj_description(d.oid, 'pg_database'), (SELECT count(*) FROM pg_class c JOIN pg_namespace n
+            ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema')
+            FROM pg_database d WHERE d.datname = current_database()""")
+        name, mark, count = cursor.fetchone()
+        if count and mark != self.MARK:
+            raise RuntimeError(f"RP_CUT_PG names {name} with {count} tables and indexes. These tests delete all tables: give an empty database")
+        self.mark(cursor, name, self.MARK)
+
+    def mark(self, cursor, name, text):
+        from psycopg2 import sql
+
+        cursor.execute(sql.SQL("COMMENT ON DATABASE {} IS {}").format(sql.Identifier(name), sql.Literal(text)))
+
+    def test_a_database_with_other_tables_is_refused(self):
+        def name_it(text):
+            with self.conn, self.conn.cursor() as cursor:
+                self.mark(cursor, self.conn.info.dbname, text)
+
+        name_it(None)
+        self.addCleanup(name_it, self.MARK)
+        other = Tables("test_look")
+        self.addCleanup(other.doCleanups)
+        with self.conn, self.conn.cursor() as cursor:
+            cursor.execute("CREATE TABLE kept(id int)")
+        with self.assertRaisesRegex(RuntimeError, "These tests delete all tables"):
+            other.setUp()
+        with self.conn, self.conn.cursor() as cursor:
+            cursor.execute("SELECT to_regclass('public.kept') IS NOT NULL")
+            self.assertTrue(cursor.fetchone()[0])
 
     def ask(self, action, domain="forecast", **more):
         with self.conn, self.conn.cursor() as cursor:
