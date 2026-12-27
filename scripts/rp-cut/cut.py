@@ -247,6 +247,9 @@ def point_worker(job):
     if not re.search(r"^Gateway key:\s+there", text, re.MULTILINE):
         raise Wrong(f"The key of the Gateway is missing. Run {job.how('key')}")
     try:
+        if job.options.dry_run:
+            job.service.prove_key("--dry-run")
+            return "the worker runs, and the key of the Gateway is there. The key has no proof yet: --dry-run makes no sign-in"
         return f"the worker runs. {job.service.prove_key()}"
     except Wrong as error:
         raise Wrong(f"{sentence(error)}. When Odoo refuses the saved key, run {job.how('key')}") from error

@@ -823,6 +823,8 @@ class Check(CutCase):
         text = self.check("--dry-run", code=4)
         self.assertEqual([name for name, (result, _) in self.points(text).items() if result == "STOP"], ["trial"])
         self.assertFalse((self.folder() / "check.json").exists())
+        self.assertIn("The key has no proof yet: --dry-run makes no sign-in", self.points(text)["worker"][1])
+        self.assertEqual([line for line in self.log() if line.startswith("tool gateway")], ["tool gateway --dry-run"])
 
 
 class DecisionCase(CutCase):
@@ -1170,6 +1172,7 @@ class Cut(CutCase):
         before = self.world()
         text = self.cut_dry("cut", "--backup", self.made)
         self.assertIn("load      RP is the owner, with the rows of Odoo", text)
+        self.assertEqual([line for line in self.log() if line.startswith("tool gateway")], ["tool gateway --dry-run"])
         self.assertEqual((self.world(), self.changes()), (before, []))
         self.assertFalse((self.folder() / "state.json").exists())
         self.assertFalse((self.folder() / "log").exists())

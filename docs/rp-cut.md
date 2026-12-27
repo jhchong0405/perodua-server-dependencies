@@ -119,7 +119,7 @@ Each point gives one line with `GO` or `STOP`, and the reason:
 | --- | --- |
 | `state` | No earlier command is open |
 | `service`, `app` | RP answers, and the App has the release that can give a domain away |
-| `worker` | The worker runs, and the proof of [the key](#the-key-of-the-gateway) is good now: Odoo takes the saved key and refuses a wrong one |
+| `worker` | The worker runs, and the proof of [the key](#the-key-of-the-gateway) is good now: Odoo takes the saved key and refuses a wrong one. `--dry-run` makes no sign-in, so it does not prove the key |
 | `owner`, `guard` | The owner is `odoo` on both sides, and the guard is off |
 | `runs` | Odoo has no open forecast run and no open demand load |
 | `load` | The last nightly load has 0 differences and closed no page |
