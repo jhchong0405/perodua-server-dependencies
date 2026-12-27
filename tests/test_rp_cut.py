@@ -680,7 +680,7 @@ class Check(CutCase):
             ("runs", lambda: self.set("odoo", demand_loads=1), "1 demand loads are open in Odoo"),
             ("guard", lambda: self.set("odoo", guard=True), "The guard is on"),
             ("load", lambda: self.report.update(pages=pages), "differences on 1 pages"),
-            ("proof", lambda: self.set(proof={**PROOF, "complete": False}), "The proof is not complete"),
+            ("proof", lambda: self.set(proof={**PROOF, "complete": False, "missing": ["copies_iddi"]}), "The proof is not complete"),
             ("rights", lambda: self.right.update(differences=[{"user": 7}]), "1 differences between RP and Odoo"),
             ("backups", (self.rp / "backup-timer-on").unlink, "The daily backup of RP is off"),
             ("disk", lambda: self.settings(RP_FREE_DISK="9999999g"), "MB necessary"),
