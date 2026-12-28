@@ -245,10 +245,13 @@ correct it in RP. The next nightly load must show the owner `odoo` and 0 differe
 
 ## 7. When RP does not run any more
 
-Use this when RP cannot start again, or when its data is lost or wrong. Do not restore a
-backup of RP: `rp-service.sh restore` refuses while RP owns a domain, because the changes
-after the backup would be lost, numbers would come a second time, and old values would go to
-Odoo. This section and its `refresh` replace the restore.
+Use this only when RP cannot start again, or when section 6 cannot use its data. While RP
+works, use section 6. Here the changes that Odoo did not get are lost, and also all changes
+of Season Events since the cut.
+
+Do not restore a backup of RP: `rp-service.sh restore` refuses while RP owns a domain, because
+the changes after the backup would be lost, numbers would come a second time, and old values
+would go to Odoo. This section and its last commands replace the restore.
 
 1. If RP still runs, stop it: `sudo bash rp-service.sh stop --project P`.
    Step 2 refuses while RP answers.
@@ -275,6 +278,9 @@ sudo docker compose --project-name P --project-directory /opt/P --env-file /opt/
 sudo bash rp-service.sh refresh --project P
 sudo bash rp-service.sh update --project P
 ```
+
+When Odoo owns the domain already and only RP says `rp`, there is nothing to bring back, and
+`back` refuses. Then do only step 1 and these last commands.
 
 ## 8. Season Events
 

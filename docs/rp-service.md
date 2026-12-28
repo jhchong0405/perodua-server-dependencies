@@ -387,8 +387,16 @@ older file. The file has:
 give numbers a second time and send old values to Odoo. So `restore` first asks Odoo and RP
 for the owner of each domain. When one owner is not `odoo`, or when an answer is missing, it
 names the owners and the right way, ends with 1 and changes nothing. `--dry-run` says the
-same, and no option goes around it. The right way is `rp-cut.sh back --rp-lost` and then a
-`refresh`: see section 7 of [Give a domain to the RP service](rp-cut.md).
+same, and no option goes around it. The right way is in
+[Give a domain to the RP service](rp-cut.md):
+
+| Owner in Odoo | RP | The right way |
+| --- | --- | --- |
+| `rp` | Works, or can start again with `update` | Section 6: `rp-cut.sh back`. It brings the changes of RP to Odoo |
+| `rp` | Cannot start again, or cannot be used | Section 7: `rp-cut.sh back --rp-lost`. The changes that Odoo did not get are lost |
+| `odoo` | Says `rp` | Only step 1 and the last commands of section 7. The pages open last, because a refresh removes the changes that a user makes there |
+| `odoo` | Does not run | Start only the database of RP, as in section 7. Then run `restore` again |
+| No answer | Each state | Correct Odoo. Then run `restore` again |
 
 `restore` takes the path of a file, or its name in the folder `backups`. It does these
 steps:
