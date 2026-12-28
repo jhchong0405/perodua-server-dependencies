@@ -76,7 +76,7 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_HUB_BASE` | The same hub on this server, for the public keys |
 | `RP_APP_DIR` | The folder of the App: its web image, its database host and its password file |
 | `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads. The database must be the `DB_NAME` of the App in `RP_APP_DIR` |
-| `RP_DB_MEMORY` | The memory limit of the database, 4g or more. One list or one record of Job Order takes about 1.5 GB for one or two seconds, and a refresh takes about 2 GB in its step `check`. Above the limit the kernel stops the database: the refresh fails, and the pages are away for some seconds |
+| `RP_DB_MEMORY` | The memory limit of the database, 4g or more. With as many rows as `/dev`, a refresh needs more than 1 GB in its step `documents`. Above the limit the kernel stops the database: the refresh fails, the pages keep the old data, and they are away for some seconds |
 | The other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
 | `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped. A service with a proof of the forecasts (`reports/forecast-proof.json`) needs 120, because the proof is a part of the refresh |
