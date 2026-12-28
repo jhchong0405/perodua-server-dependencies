@@ -401,6 +401,24 @@ uat restore /lab/damaged.tar.gz
 check 'a damaged file changes nothing' eval '[[ $CODE == 1 ]] && has "The running data stays" && equal "$(later_table rp)" t'
 service restore "$UAT_DIR/backups/$FILE" --dry-run
 check 'the first service refuses the backup of the second one' eval '[[ $CODE == 1 ]] && has "is from the project $UAT"'
+KEPT_FILES=$(server sh -c "find $UAT_DIR -type f -exec sha256sum {} + | sort")
+source_sql "SET ROLE odoo; CREATE TABLE perodua_domain_owner(domain text, owner text); INSERT INTO perodua_domain_owner VALUES ('forecast', 'rp'), ('seasons', 'odoo')" perodua_uat > /dev/null
+for more in '' --dry-run; do
+    uat restore "$FILE" $more
+    check "no restore starts while Odoo says that RP owns a domain ($more)" eval \
+        '[[ $CODE == 1 ]] && has "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. A restore needs" && has "back --domain forecast --project $UAT --rp-lost, then" && equal "$(later_table rp)" t'
+done
+source_sql 'ALTER TABLE perodua_domain_owner RENAME COLUMN owner TO gone' perodua_uat > /dev/null
+uat restore "$FILE"
+check 'no restore starts without the answer of Odoo' eval '[[ $CODE == 1 ]] && has "Owner in Odoo: no answer. Owner in RP: odoo. " && equal "$(later_table rp)" t'
+source_sql "ALTER TABLE perodua_domain_owner RENAME COLUMN gone TO owner; UPDATE perodua_domain_owner SET owner = 'odoo'" perodua_uat > /dev/null
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    uat_sql rp "INSERT INTO rp.domain_owner VALUES (gen_random_uuid(), 'forecast', 'rp', now())"
+    uat restore "$FILE"
+    check 'no restore starts while RP says that it owns a domain' eval '[[ $CODE == 1 ]] && has "Owner in RP: forecast rp. A restore needs" && equal "$(later_table rp)" t'
+    uat_sql rp "UPDATE rp.domain_owner SET owner = 'odoo'"
+fi
+check 'a refused restore changes no file' equal "$(server sh -c "find $UAT_DIR -type f -exec sha256sum {} + | sort")" "$KEPT_FILES"
 uat restore "$FILE"
 check 'restore puts the backup into service and keeps the data before it' eval '[[ $CODE == 0 ]] && equal "$(later_table rp)" f && equal "$(later_table rp_previous)" t'
 check 'the restored database has the same tables, rights and policies' equal "$(uat_schema)" "$SCHEMA"

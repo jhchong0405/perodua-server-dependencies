@@ -1657,7 +1657,8 @@ host. The class `Projects` runs two services on one server: own names and files,
 load at a time, an older script of the other service, and shared images at a purge.
 Its `UNITS` and `SETTINGS` are the texts of the first service, which must not change.
 The class `Backups` runs `backup`, `restore` and the timer of the backup with a small
-model of the databases in the fake Docker. `test_rp_image.py` runs `rp-image.sh` with a
+model of the databases in the fake Docker. A stand-in of `psycopg` gives the owners of the
+domains in Odoo, which `restore` reads first. `test_rp_image.py` runs `rp-image.sh` with a
 small git repository and a fake Docker (the Mac).
 
 `test_rp_cut.py` and `test_rp_cut_faults.py` run `rp-cut.sh` with stand-ins for Docker, Odoo and `rp-service.sh`.
@@ -1680,8 +1681,8 @@ locks, the limit of the free disk space, the user list, the keys, an update that
 `allow` on a stopped service, the secrets in `docker inspect`, logs (of a refresh container too) and files, and
 the uninstall with its images. A second service with its own App runs beside the first
 one: the check refuses two loads at one time, makes a backup, restores it into the
-running service and into a new database server, refuses a damaged file and a file of the
-other service, and compares the containers, units and files of the first service before
+running service and into a new database server, refuses a damaged file, a file of the
+other service and each restore while an owner is not `odoo` or Odoo does not say it, and compares the containers, units and files of the first service before
 and after. `RP_CHECK_SERVICE` with `RP_CHECK_REFRESH`, and `RP_CHECK_WEB`, name real
 images in place of the stand-ins.
 

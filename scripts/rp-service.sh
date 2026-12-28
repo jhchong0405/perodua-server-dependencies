@@ -140,7 +140,9 @@ restore    Takes one of these files, by its path or by its name in the folder $B
            list, and then puts it into service as a refresh does. All users sign in
            again. The running data stays when a step fails. --dry-run stops before
            the swap and removes the new database. The next refresh replaces the
-           restored data again.
+           restored data again. While RP owns a domain, a restore loses changes. So
+           it first asks Odoo and RP for the owner of each domain. It refuses, also
+           with --dry-run, when one owner is not odoo or when an answer is missing.
 timer      off stops the nightly timer of the refresh and keeps this choice until
            timer on. The timer of the keys does not change. After on, the timer
            starts immediately when it missed a refresh. When the service is
@@ -1226,6 +1228,41 @@ swap_in() {
     ((${#names[@]} == 0)) || drop_archives "${names[@]}" || true
     return 1
 }
+owners_text() {
+    cat <<'SQL'
+SET default_transaction_read_only = on;
+SELECT 'SELECT DISTINCT domain, owner FROM rp.domain_owner ORDER BY 1, 2' WHERE to_regclass('rp.domain_owner') IS NOT NULL \gexec
+SQL
+}
+owners_in() {
+    local LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    if [[ $1 == Odoo ]]; then
+        run_once --entrypoint python refresh -c "$(< "$CHECKS")" owners
+    elif database_runs; then
+        owners_text | rp_sql rp
+    else
+        printf 'ERROR: The database of the RP service does not answer. To start it: %s\n' "$(how update)" >&2
+        return 1
+    fi
+}
+need_owner_odoo() {
+    local side found said='' stop=0 domains='' name way=''
+    for side in Odoo RP; do
+        if owners_in "$side" > "$TEMP_DIR/owners"; then
+            found=$(awk '$2 != "odoo" { print $1 }' "$TEMP_DIR/owners" | sort -u)
+            [[ -z $found ]] || stop=1
+            said+="Owner in $side: $(awk '{ text = text (NR > 1 ? ", " : "") $1 " " $2 } END { print NR ? text : "odoo" }' "$TEMP_DIR/owners"). "
+        else
+            found=D stop=1
+            said+="Owner in $side: no answer. "
+        fi
+        [[ $side == RP ]] || domains=$found
+    done
+    [[ $domains != D ]] || domains=${found:-D}
+    ((stop)) || return 0
+    for name in $domains; do way+="sudo bash rp-cut.sh back --domain $name --project $PROJECT --rp-lost, then "; done
+    die "${said}A restore needs the owner odoo for each domain on both sides. While RP is the owner, a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. The restore did not start, and nothing was changed. The right way: $way$(how refresh). All steps are in docs/rp-cut.md, section 7"
+}
 cmd_restore() {
     local started file=${ARGS[0]} name reason work='The restore' stays='The running data stays.' RECORD=last-restore LIMIT=(till_end)
     lock
@@ -1235,6 +1272,7 @@ cmd_restore() {
     [[ -f $file && -r $file ]] || die "Cannot read $file. The restore did not start. $stays"
     name=${file##*/}
     hold_loads "$started" "The restore did not start. $stays"
+    need_owner_odoo
     need_database "$started" restore
     END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     reason=$(disk_problem "$DEPLOY_DIR")

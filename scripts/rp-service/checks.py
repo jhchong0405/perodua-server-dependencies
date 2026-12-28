@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import re
 import secrets
 import sys
@@ -15,6 +16,7 @@ checks.py rows                    (the data of pg_restore on the standard input)
 checks.py roles FILE [ROLE]...    (the roles that the server has)
 checks.py gateway-key             (one line login:password on the standard input)
 checks.py gateway-proof URL FILE  (the address of the Gateway and the saved key)
+checks.py owners                  (the owner of each domain in the App, in the container refresh)
 checks.py alarms-since FILE
 checks.py alarms-text FILE
 checks.py alarms FILE NEW STATE LOG COMPARISON
@@ -43,6 +45,7 @@ NO_BATCH_CODE = "GATEWAY.BATCH_NOT_FOUND"
 REFUSED = 401
 ANSWER_SECONDS = 30
 ANSWER_LIMIT = 64 * 1024
+OWNERS = "public.perodua_domain_owner"
 ALARMS = "rp.alarms/1"
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
 ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+)(?:: ?(.*))?")
@@ -263,6 +266,27 @@ def gateway_proof(root, path):
     return f"Odoo takes the saved key of {login} and refuses a wrong key."
 
 
+def owners():
+    import psycopg
+
+    place = {
+        "host": os.environ["SOURCE_HOST"],
+        "port": os.environ["SOURCE_PORT"],
+        "user": os.environ["SOURCE_USER"],
+        "dbname": os.environ["SOURCE_DATABASE"],
+        "password": Path(os.environ["SOURCE_PASSWORD_FILE"]).read_text().rstrip("\r\n"),
+    }
+    try:
+        with psycopg.connect(**place, connect_timeout=ANSWER_SECONDS) as conn:
+            conn.read_only = True
+            if conn.execute(f"SELECT to_regclass('{OWNERS}')").fetchone()[0] is None:
+                return None
+            found = conn.execute(f"SELECT domain, owner FROM {OWNERS} ORDER BY domain").fetchall()
+    except psycopg.Error as error:
+        raise ValueError(f"The database of the App does not say who owns each domain: {error}") from error
+    return "\n".join(f"{domain} {owner}" for domain, owner in found) or None
+
+
 def alarm_file(path):
     try:
         found = json.loads(Path(path).read_text())
@@ -377,6 +401,8 @@ def main(arguments):
         return gateway_key(sys.stdin.buffer)
     if len(arguments) == 3 and arguments[0] == "gateway-proof":
         return gateway_proof(*arguments[1:])
+    if arguments == ["owners"]:
+        return owners()
     if len(arguments) == 2 and arguments[0] == "alarms-since":
         return alarm_file(arguments[1]).get("read_to") or None
     if len(arguments) == 2 and arguments[0] == "alarms-text":

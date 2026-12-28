@@ -61,6 +61,7 @@ STOP_WORKER = ["stop", "-t", "30", "worker1"]
 UAT_ISSUER = ISSUER.replace("/dev/", "/uat/")
 JWK = {"kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256", "n": "u" * 342, "e": "AQAB"}
 ARCHIVE = "ab" * 32
+OWNERS_RUN = [*RUN, "--entrypoint", "python", "refresh", "-c"]
 RESTORE_DSN = "RP_ADMIN_DSN=host=db dbname=rp_restore user=rp_owner passfile=/run/rp/pgpass"
 SETTINGS = [
     "RP_HOST", "RP_PREFIX", "RP_PORT", "RP_ISSUER", "RP_HUB_BASE", "RP_APP_DIR", "RP_SOURCE_DATABASE", "RP_COMPANY",
@@ -185,6 +186,8 @@ def query(name, text):
     found = databases()
     if state["psql"]:
         return "", state["psql"]
+    if "to_regclass('rp.domain_owner')" in text:
+        return state["rp_owners"] or "", 0 if state["rp_owners"] is not None else 2
     if "default_transaction_read_only" in text or "IN SHARE ROW EXCLUSIVE MODE" in text:
         return told(text), 0
     out = ""
@@ -282,6 +285,13 @@ elif args[:1] == ["compose"]:
         given = args[4] + "/reports/.proof-result.json"
         if os.path.exists(given):
             entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
+    elif action[:8] == ["run", "--detach", "--no-deps", "-T", "--entrypoint", "python", "refresh", "-c"]:
+        values = dict(line.split("=", 1) for line in entry["values"].splitlines())
+        source = {f"SOURCE_{name}": values[f"RP_SOURCE_{name}"] for name in ("HOST", "PORT", "USER", "DATABASE", "PASSWORD_FILE")}
+        asked = subprocess.run([sys.executable, *action[7:]], env={**os.environ, **source}, capture_output=True, text=True)
+        entry["action"] = action[:8] + action[9:]
+        out, state["once"], state["tool"], state["result"], state["tool_out"] = "run1\n", ["run1"], ["owners"], asked.returncode, asked.stdout
+        sys.stderr.write(asked.stderr)
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"]:
         out, state["once"], state["tool"] = "run1\n", ["run1"], []
         state["result"] = state["refresh"] if action[4] == "refresh" else state["access"]
@@ -410,6 +420,44 @@ with open(os.environ["FAKE_LOG"], "a") as log:
 json.dump(state, open(path, "w"))
 sys.stdout.write(out)
 sys.exit(status)
+'''
+FAKE_PSYCOPG = r'''import json, os
+
+
+class Error(Exception):
+    pass
+
+
+class Found:
+    def __init__(self, rows):
+        self.fetchall, self.fetchone = lambda: rows, lambda: rows[0]
+
+
+class Connection:
+    read_only = False
+
+    def __init__(self, owners):
+        self.owners = owners
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def execute(self, text):
+        assert self.read_only and "public.perodua_domain_owner" in text, text
+        if "to_regclass" in text:
+            return Found([[None if self.owners == "no table" else "perodua_domain_owner"]])
+        return Found(self.owners)
+
+
+def connect(**given):
+    state = json.load(open(os.environ["FAKE_STATE"]))
+    assert given["password"] == os.environ["WANTED_PASSWORD"], "another password"
+    if state["odoo_owners"] is None:
+        raise Error(f"connection to {given['host']} port {given['port']} refused: {given['dbname']} for {given['user']}")
+    return Connection(state["odoo_owners"])
 '''
 FAKE_CURL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -831,7 +879,7 @@ class ServiceCase(unittest.TestCase):
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
-            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "owner_row": "1 rp 0 0 0\n",
+            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
                      str(self.tmp / "app-uat"): {"id": "odoo2", "project": "app-uat", "networks": [["shared", "odoo"], ["app-uat_default", "odoo"]]}}}))
@@ -841,12 +889,15 @@ class ServiceCase(unittest.TestCase):
                            ("systemctl", FAKE_SYSTEMCTL)):
             (fakes / name).write_text(text)
             (fakes / name).chmod(0o755)
+        (self.tmp / "modules").mkdir()
+        (self.tmp / "modules" / "psycopg.py").write_text(FAKE_PSYCOPG)
         self.lock = lock_path(PROJECT)
         for name in (PROJECT, f"{PROJECT}-keys", SECOND, f"{SECOND}-keys", LOADS):
             self.addCleanup(lock_path(name).unlink, missing_ok=True)
         self.env = dict(os.environ, PATH=f"{fakes}:{os.environ['PATH']}", FAKE_LOG=str(self.log), FAKE_STATE=str(self.state),
                         FAKE_LOCK=str(self.lock), FAKE_LOADS=str(lock_path(LOADS)), PERODUA_RP_WAIT="0", PERODUA_RP_STEADY="0",
-                        FAKE_VOLUMES=str(self.tmp / "volumes"), RP_WEB_IMAGE="from-the-environment")
+                        FAKE_VOLUMES=str(self.tmp / "volumes"), PYTHONPATH=str(self.tmp / "modules"), PYTHONDONTWRITEBYTECODE="1",
+                        WANTED_PASSWORD=PASSWORD, RP_WEB_IMAGE="from-the-environment")
         self.outputs = []
         self.project = []
 
@@ -2669,9 +2720,9 @@ class Backups(ServiceCase):
         output = self.ok("restore", name)
         self.assertIn("The new database has the rows of the backup in 2 tables.", output)
         self.assertIn(f"The RP service shows the data of the backup of {self.record('last-backup')['STARTED'][:10]}", output)
-        run, = self.actions("run")
-        self.assertEqual(run["action"], [*RUN, "--env", RESTORE_DSN, "migrate"])
-        self.assertEqual((run["lock"], run["loads"]), ("held", "held"))
+        question, run = self.actions("run")
+        self.assertEqual((question["action"], run["action"]), ([*OWNERS_RUN, "owners"], [*RUN, "--env", RESTORE_DSN, "migrate"]))
+        self.assertEqual({(call["lock"], call["loads"]) for call in (question, run)}, {("held", "held")})
         steps = [(call["action"][call["action"].index("--dbname") + 1], call.get("sql", "")) for call in self.actions("exec") if "--dbname" in call["action"]]
         order = [next((number for number, (name, sql) in enumerate(steps) if (name, text in sql) == (database, True)), None) for database, text in (
             ("postgres", "CREATE DATABASE rp_restore"), ("rp_restore", "count(*) FROM %I.%I"), ("rp_restore", "UPDATE rp.credential"),
@@ -2702,7 +2753,69 @@ class Backups(ServiceCase):
         self.assertIn("The running data did not change", self.ok("restore", name, "--dry-run"))
         self.assertEqual((self.files(), self.databases()), (before, found))
         self.assertEqual(json.loads(self.state.read_text())["roles"], ["rp_owner"])
-        self.assertEqual(len(self.actions("run")), 1)
+        self.assertEqual([call["action"][-1] for call in self.actions("run")], ["owners", "migrate"])
+
+    def test_a_restore_is_refused_while_rp_owns_a_domain_or_an_answer_is_missing(self):
+        self.loaded()
+        name = self.backup()
+        self.change_data(**{"rp.part": 9})
+        before, found = self.files(), self.databases()
+        both, odoo = [["forecast", "rp"], ["seasons", "odoo"]], [["forecast", "odoo"], ["seasons", "odoo"]]
+        rp = "forecast rp\nseasons odoo\n"
+        back = "sudo bash rp-cut.sh back --domain {} --project perodua-rp --rp-lost, then "
+        for owners, told, said, way in (
+            (both, rp, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", back.format("forecast")),
+            (both, "", "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. ", back.format("forecast")),
+            ([["demand", "rp"], ["seasons", "rp"]], rp, "Owner in Odoo: demand rp, seasons rp. Owner in RP: forecast rp, seasons odoo. ",
+             back.format("demand") + back.format("seasons")),
+            (odoo, rp, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", ""),
+            ("no table", rp, "Owner in Odoo: odoo. Owner in RP: forecast rp, seasons odoo. ", ""),
+            (None, "", "Owner in Odoo: no answer. Owner in RP: odoo. ", back.format("D")),
+            (None, rp, "Owner in Odoo: no answer. Owner in RP: forecast rp, seasons odoo. ", back.format("forecast")),
+            (None, None, "Owner in Odoo: no answer. Owner in RP: no answer. ", back.format("D")),
+            (odoo, None, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: no answer. ", ""),
+            (both, None, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: no answer. ", back.format("forecast")),
+        ):
+            with self.subTest(odoo=owners, rp=told):
+                self.set_state(odoo_owners=owners, rp_owners=told)
+                errors = [self.refused(1, "restore", name, *more) for more in ((), ("--dry-run",))]
+                self.assertEqual(errors[0], errors[1])
+                self.assertIn(f"ERROR: {said}A restore needs the owner odoo for each domain on both sides.", errors[0])
+                self.assertIn("a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. "
+                              f"The restore did not start, and nothing was changed. The right way: {way}sudo bash rp-service.sh refresh. "
+                              "All steps are in docs/rp-cut.md, section 7\n", errors[0])
+                self.assertEqual((self.files(), self.databases()), (before, found))
+                self.assertEqual([call["action"][-1] for call in self.actions("run")], ["owners"])
+        self.set_state(odoo_owners=odoo, rp_owners="forecast odoo\n")
+        self.ok("restore", name, "--dry-run")
+        self.ok("restore", name)
+        self.assertEqual(self.databases()["rp"]["rows"], {"rp.empty": 0, "rp.part": 3})
+
+    def test_a_restore_asks_odoo_also_when_the_database_of_rp_does_not_run(self):
+        self.loaded()
+        name = self.backup()
+        self.ok("stop")
+        before = self.files()
+        self.set_state(odoo_owners=[["forecast", "rp"]])
+        for more in ((), ("--dry-run",)):
+            error = self.refused(1, "restore", name, *more)
+            self.assertIn("The database of the RP service does not answer. To start it: sudo bash rp-service.sh update\n", error)
+            self.assertIn("Owner in Odoo: forecast rp. Owner in RP: no answer. A restore needs", error)
+        self.assertEqual(self.files(), before)
+
+    def test_the_second_service_names_itself_when_it_refuses_a_restore(self):
+        self.second()
+        self.loaded()
+        name = self.backup()
+        self.set_state(odoo_owners=[["seasons", "rp"]])
+        self.assertIn(f"The right way: sudo bash rp-cut.sh back --domain seasons --project {SECOND} --rp-lost, "
+                      f"then sudo bash rp-service.sh refresh --project {SECOND}. ", self.refused(1, "restore", name))
+
+    def test_no_option_goes_around_the_owner(self):
+        for option in ("--force", "--with-roll-lock", "--confirm"):
+            with self.subTest(option=option):
+                self.assertRegex(self.refused(2, "restore", "x.tar.gz", option, *(["x"] if option == "--confirm" else [])),
+                                 "Unknown option|does not belong to restore")
 
     def test_a_restore_that_fails_keeps_the_running_data(self):
         self.loaded()
@@ -2777,7 +2890,8 @@ class Backups(ServiceCase):
             with self.subTest(file=file.name):
                 self.assertIn(message, self.refused(1, "restore", file))
                 self.assertEqual(self.databases(), found)
-                self.assertEqual((self.actions("run"), self.actions("up")), ([], []))
+                self.assertLessEqual({call["action"][-1] for call in self.actions("run")}, {"owners"})
+                self.assertEqual(self.actions("up"), [])
 
     def test_a_purge_keeps_the_backups_and_a_new_install_takes_one(self):
         self.loaded()
