@@ -245,10 +245,12 @@ correct it in RP. The next nightly load must show the owner `odoo` and 0 differe
 
 ## 7. When RP does not run any more
 
-Use this only when RP cannot start again, or when it runs with a restored backup. Odoo
-refuses the reports of a restored RP.
+Use this when RP cannot start again, or when its data is lost or wrong. Do not restore a
+backup of RP: `rp-service.sh restore` refuses while RP owns a domain, because the changes
+after the backup would be lost, numbers would come a second time, and old values would go to
+Odoo. This section and its `refresh` replace the restore.
 
-1. If RP still runs, or a restored RP runs, stop it: `sudo bash rp-service.sh stop --project P`.
+1. If RP still runs, stop it: `sudo bash rp-service.sh stop --project P`.
    Step 2 refuses while RP answers.
 2. Bring the domain back without RP:
 

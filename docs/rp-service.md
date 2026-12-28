@@ -238,8 +238,9 @@ seconds to give the first answer (`PERODUA_RP_WAIT`).
 
 A release that changed the RP database cannot go back to an older image on the
 same data. In that case run `uninstall --purge --confirm perodua-rp`, `install`
-with the old `release.env`, `refresh` and `allow`. When RP has data of its own, run
-`restore` with a backup that the old release made in place of `refresh`.
+with the old `release.env`, `refresh` and `allow`. Do not do this while RP owns a domain:
+the purge removes its data, and `restore` then refuses the backup. First bring the domain back
+(section 6 of [Give a domain to the RP service](rp-cut.md)).
 
 ## The worker
 
@@ -382,6 +383,13 @@ older file. The file has:
 | `archives/` | The archives that the database names |
 | `about`, `SHA256SUMS` | The project, the source database, the commit and the time; the hash of each part |
 
+**While RP owns a domain, there is no restore.** It would lose the changes after the backup,
+give numbers a second time and send old values to Odoo. So `restore` first asks Odoo and RP
+for the owner of each domain. When one owner is not `odoo`, or when an answer is missing, it
+names the owners and the right way, ends with 1 and changes nothing. `--dry-run` says the
+same, and no option goes around it. The right way is `rp-cut.sh back --rp-lost` and then a
+`refresh`: see section 7 of [Give a domain to the RP service](rp-cut.md).
+
 `restore` takes the path of a file, or its name in the folder `backups`. It does these
 steps:
 
@@ -411,7 +419,7 @@ sudo bash rp-service.sh timer off backup
 and the number of files. The files are on the disk of the App server: copy one to another
 server when the data must survive the loss of that disk. `uninstall --purge` keeps each
 file in the folder `backups`, also a file with a name of your own. A new `install` in the
-same folder and then `restore FILE` bring the data back.
+same folder and then `restore FILE` bring the data back, when Odoo owns each domain.
 
 ## A second service for /uat
 
@@ -637,4 +645,5 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Pages:    away` | Somebody ran `api stop`. Run `sudo bash rp-service.sh api start` |
 | `RP_REFRESH_LIMIT=60 is below 120` | Put `RP_REFRESH_LIMIT=120` into a file and run `update --config FILE` |
 | `Backup: failed` | Read the message, or `sudo journalctl -u perodua-rp-backup.service`. Correct the cause, then run `backup`. The older files stay |
+| `A restore needs the owner odoo` in a message of `restore` | RP owns a domain, or an answer is missing. The message names both owners and the right way |
 | `Restore: failed` | The pages keep the data. The message names the step: a changed file, different rows, or a release that is older than the backup |
