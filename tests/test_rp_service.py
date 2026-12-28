@@ -2761,7 +2761,7 @@ class Backups(ServiceCase):
 
     def follow(self, command):
         if command.startswith("sudo bash rp-service.sh "):
-            return self.ok(*command.split()[3:])
+            return self.ok(*command.split()[3:], *(["--release", self.release] if command.endswith(" update") else []))
         done = subprocess.run(command.removeprefix("sudo ").split(), env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, command + done.stderr)
         return done.stdout
