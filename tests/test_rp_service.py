@@ -2791,8 +2791,9 @@ class Backups(ServiceCase):
         name = self.backup()
         self.ok("stop")
         self.set_state(odoo_owners=[["forecast", "odoo"]], rp_owners="forecast rp\n")
-        way = self.refused(1, "restore", name).partition("start only the database of RP: ")[2].partition(". Then run the restore again")[0]
-        self.follow(way)
+        error = self.refused(1, "restore", name)
+        self.assertIn("start only the database of RP: ", error)
+        self.follow(error.partition("start only the database of RP: ")[2].partition(". Then run the restore again")[0])
         self.assertEqual(self.runs(), ["db1"])
         self.assertIn("Only RP still says rp. ", self.refused(1, "restore", name))
         self.set_state(rp_owners="forecast odoo\n")
