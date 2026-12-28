@@ -278,7 +278,7 @@ elif args[:1] == ["compose"]:
             json.dump(state, open(path, "w"))
             time.sleep(50)
         if status == 0:
-            state[KEYS[args[2]]] = IDS[args[2]] + ["worker" + IDS[args[2]][0][-1]] * entry["worker"]
+            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + ["worker" + IDS[args[2]][0][-1]] * entry["worker"]
             state["halted"][args[2]] = []
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and action[4] == "refresh" and action[5] in TOOLS:
         out, state["once"], state["tool"], state["result"] = "run1\n", ["run1"], action[5:], state["tool_code"]
@@ -2755,6 +2755,49 @@ class Backups(ServiceCase):
         self.assertEqual(json.loads(self.state.read_text())["roles"], ["rp_owner"])
         self.assertEqual([call["action"][-1] for call in self.actions("run")], ["owners", "migrate"])
 
+    def database_alone(self):
+        return (f"sudo docker compose --project-name {PROJECT} --project-directory {self.dir} --env-file {self.dir}/compose.env "
+                f"--file {self.dir}/beside.yml --file {self.dir}/service.yml up --detach --no-deps db")
+
+    def follow(self, command):
+        if command.startswith("sudo bash rp-service.sh "):
+            return self.ok(*command.split()[3:])
+        done = subprocess.run(command.removeprefix("sudo ").split(), env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, command + done.stderr)
+        return done.stdout
+
+    def runs(self):
+        return json.loads(self.state.read_text())["running"]
+
+    def test_the_way_after_the_loss_of_rp_opens_the_pages_after_the_refresh(self):
+        self.loaded()
+        name = self.backup()
+        self.set_state(odoo_owners=[["forecast", "odoo"]], rp_owners="forecast rp\n")
+        way = self.refused(1, "restore", name).partition("open the pages last: ")[2].partition(". See docs/")[0].split(", then ")
+        part = (SOURCE.parents[1] / "docs/rp-cut.md").read_text().partition("RP still has its old owner record")[2].partition("## 8.")[0]
+        block = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").replace("/opt/P", str(self.dir)).replace(" --project P", "")
+        self.assertEqual(way[1:], [" ".join(line.split()).replace("name P ", f"name {PROJECT} ") for line in block.splitlines()])
+        seen = []
+        for command in way:
+            self.follow(command)
+            if "refresh" in command:
+                self.set_state(rp_owners="forecast odoo\n")
+            seen.append(self.runs())
+        self.assertEqual(seen, [[], ["db1"], ["db1"], ["db1", "api1", "web1"]])
+        self.ok("restore", name)
+
+    def test_a_restore_goes_on_when_only_the_database_of_rp_starts(self):
+        self.loaded()
+        name = self.backup()
+        self.ok("stop")
+        self.set_state(odoo_owners=[["forecast", "odoo"]], rp_owners="forecast rp\n")
+        way = self.refused(1, "restore", name).partition("start only the database of RP: ")[2].partition(". Then run the restore again")[0]
+        self.follow(way)
+        self.assertEqual(self.runs(), ["db1"])
+        self.assertIn("Only RP still says rp. ", self.refused(1, "restore", name))
+        self.set_state(rp_owners="forecast odoo\n")
+        self.ok("restore", name)
+
     def test_a_restore_is_refused_while_rp_owns_a_domain_or_an_answer_is_missing(self):
         self.loaded()
         name = self.backup()
@@ -2762,19 +2805,27 @@ class Backups(ServiceCase):
         before, found = self.files(), self.databases()
         both, odoo = [["forecast", "rp"], ["seasons", "odoo"]], [["forecast", "odoo"], ["seasons", "odoo"]]
         rp = "forecast rp\nseasons odoo\n"
-        back = "sudo bash rp-cut.sh back --domain {} --project perodua-rp --rp-lost, then "
+        back = "sudo bash rp-cut.sh back --domain {} --project perodua-rp, then "
+        refresh = ("sudo bash rp-service.sh refresh. This brings the changes of RP to Odoo: docs/rp-cut.md, section 6. Only when RP cannot start "
+                   "again or cannot be used, do section 7. The changes that Odoo did not get are then lost")
+        first = "First start RP: sudo bash rp-service.sh update. Then "
+        silent = "Correct the error above, so that Odoo answers. Then run the restore again"
+        alone = self.database_alone()
+        last = ("Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: sudo bash rp-service.sh stop, "
+                f"then {alone}, then sudo bash rp-service.sh refresh, then sudo bash rp-service.sh update. See docs/rp-cut.md, section 7")
         for owners, told, said, way in (
-            (both, rp, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", back.format("forecast")),
-            (both, "", "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. ", back.format("forecast")),
-            ([["demand", "rp"], ["seasons", "rp"]], rp, "Owner in Odoo: demand rp, seasons rp. Owner in RP: forecast rp, seasons odoo. ",
-             back.format("demand") + back.format("seasons")),
-            (odoo, rp, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", ""),
-            ("no table", rp, "Owner in Odoo: odoo. Owner in RP: forecast rp, seasons odoo. ", ""),
-            (None, "", "Owner in Odoo: no answer. Owner in RP: odoo. ", back.format("D")),
-            (None, rp, "Owner in Odoo: no answer. Owner in RP: forecast rp, seasons odoo. ", back.format("forecast")),
-            (None, None, "Owner in Odoo: no answer. Owner in RP: no answer. ", back.format("D")),
-            (odoo, None, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: no answer. ", ""),
-            (both, None, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: no answer. ", back.format("forecast")),
+            (both, rp, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", back.format("forecast") + refresh),
+            (both, "", "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. ", back.format("forecast") + refresh),
+            ([["forecast", "rp"], ["seasons", "rp"]], rp, "Owner in Odoo: forecast rp, seasons rp. Owner in RP: forecast rp, seasons odoo. ",
+             back.format("forecast") + back.format("seasons") + refresh),
+            (odoo, rp, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", last),
+            ("no table", rp, "Owner in Odoo: odoo. Owner in RP: forecast rp, seasons odoo. ", last),
+            (None, "", "Owner in Odoo: no answer. Owner in RP: odoo. ", silent),
+            (None, rp, "Owner in Odoo: no answer. Owner in RP: forecast rp, seasons odoo. ", silent),
+            (None, None, "Owner in Odoo: no answer. Owner in RP: no answer. ", silent),
+            (odoo, None, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: no answer. ",
+             f"Correct the error above, or start only the database of RP: {alone}. Then run the restore again"),
+            (both, None, "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: no answer. ", first + back.format("forecast") + refresh),
         ):
             with self.subTest(odoo=owners, rp=told):
                 self.set_state(odoo_owners=owners, rp_owners=told)
@@ -2782,8 +2833,7 @@ class Backups(ServiceCase):
                 self.assertEqual(errors[0], errors[1])
                 self.assertIn(f"ERROR: {said}A restore needs the owner odoo for each domain on both sides.", errors[0])
                 self.assertIn("a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. "
-                              f"The restore did not start, and nothing was changed. The right way: {way}sudo bash rp-service.sh refresh. "
-                              "All steps are in docs/rp-cut.md, section 7\n", errors[0])
+                              f"The restore did not start, and nothing was changed. The right way: {way}\n", errors[0])
                 self.assertEqual((self.files(), self.databases()), (before, found))
                 self.assertEqual([call["action"][-1] for call in self.actions("run")], ["owners"])
         self.set_state(odoo_owners=odoo, rp_owners="forecast odoo\n")
@@ -2799,7 +2849,7 @@ class Backups(ServiceCase):
         self.set_state(odoo_owners=[["forecast", "rp"]])
         for more in ((), ("--dry-run",)):
             error = self.refused(1, "restore", name, *more)
-            self.assertIn("The database of the RP service does not answer. To start it: sudo bash rp-service.sh update\n", error)
+            self.assertIn("The database of the RP service does not run\n", error)
             self.assertIn("Owner in Odoo: forecast rp. Owner in RP: no answer. A restore needs", error)
         self.assertEqual(self.files(), before)
 
@@ -2808,7 +2858,7 @@ class Backups(ServiceCase):
         self.loaded()
         name = self.backup()
         self.set_state(odoo_owners=[["seasons", "rp"]])
-        self.assertIn(f"The right way: sudo bash rp-cut.sh back --domain seasons --project {SECOND} --rp-lost, "
+        self.assertIn(f"The right way: sudo bash rp-cut.sh back --domain seasons --project {SECOND}, "
                       f"then sudo bash rp-service.sh refresh --project {SECOND}. ", self.refused(1, "restore", name))
 
     def test_no_option_goes_around_the_owner(self):

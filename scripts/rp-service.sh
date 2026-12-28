@@ -1241,27 +1241,46 @@ owners_in() {
     elif database_runs; then
         owners_text | rp_sql rp
     else
-        printf 'ERROR: The database of the RP service does not answer. To start it: %s\n' "$(how update)" >&2
+        printf 'ERROR: The database of the RP service does not run\n' >&2
         return 1
     fi
 }
+start_database_alone() {
+    printf 'sudo docker compose --project-name %s --project-directory %s --env-file %s/compose.env --file %s/beside.yml --file %s/service.yml up --detach --no-deps db' \
+        "$PROJECT" "$DEPLOY_DIR" "$DEPLOY_DIR" "$DEPLOY_DIR" "$DEPLOY_DIR"
+}
+way_to_odoo() {
+    local silent=$1 name
+    shift
+    if [[ $silent == *Odoo* ]]; then
+        printf 'Correct the error above, so that Odoo answers. Then run the restore again'
+    elif (($#)); then
+        [[ -z $silent ]] || printf 'First start RP: %s. Then ' "$(how update)"
+        for name; do printf 'sudo bash rp-cut.sh back --domain %s --project %s, then ' "$name" "$PROJECT"; done
+        printf '%s. This brings the changes of RP to Odoo: docs/rp-cut.md, section 6. Only when RP cannot start again or cannot be used, do section 7. The changes that Odoo did not get are then lost' \
+            "$(how refresh)"
+    elif [[ -n $silent ]]; then
+        printf 'Correct the error above, or start only the database of RP: %s. Then run the restore again' "$(start_database_alone)"
+    else
+        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s, then %s. See docs/rp-cut.md, section 7' \
+            "$(how stop)" "$(start_database_alone)" "$(how refresh)" "$(how update)"
+    fi
+}
 need_owner_odoo() {
-    local side found said='' stop=0 domains='' name way=''
+    local side found said='' silent='' stop=0 domains=()
     for side in Odoo RP; do
         if owners_in "$side" > "$TEMP_DIR/owners"; then
             found=$(awk '$2 != "odoo" { print $1 }' "$TEMP_DIR/owners" | sort -u)
             [[ -z $found ]] || stop=1
+            [[ -z $found || $side == RP ]] || mapfile -t domains <<< "$found"
             said+="Owner in $side: $(awk '{ text = text (NR > 1 ? ", " : "") $1 " " $2 } END { print NR ? text : "odoo" }' "$TEMP_DIR/owners"). "
         else
-            found=D stop=1
+            stop=1 silent+=" $side"
             said+="Owner in $side: no answer. "
         fi
-        [[ $side == RP ]] || domains=$found
     done
-    [[ $domains != D ]] || domains=${found:-D}
     ((stop)) || return 0
-    for name in $domains; do way+="sudo bash rp-cut.sh back --domain $name --project $PROJECT --rp-lost, then "; done
-    die "${said}A restore needs the owner odoo for each domain on both sides. While RP is the owner, a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. The restore did not start, and nothing was changed. The right way: $way$(how refresh). All steps are in docs/rp-cut.md, section 7"
+    die "${said}A restore needs the owner odoo for each domain on both sides. While RP is the owner, a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. The restore did not start, and nothing was changed. The right way: $(way_to_odoo "$silent" "${domains[@]}")"
 }
 cmd_restore() {
     local started file=${ARGS[0]} name reason work='The restore' stays='The running data stays.' RECORD=last-restore LIMIT=(till_end)

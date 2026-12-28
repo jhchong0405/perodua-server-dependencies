@@ -406,7 +406,7 @@ source_sql "SET ROLE odoo; CREATE TABLE perodua_domain_owner(domain text, owner 
 for more in '' --dry-run; do
     uat restore "$FILE" $more
     check "no restore starts while Odoo says that RP owns a domain ($more)" eval \
-        '[[ $CODE == 1 ]] && has "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. A restore needs" && has "back --domain forecast --project $UAT --rp-lost, then" && equal "$(later_table rp)" t'
+        '[[ $CODE == 1 ]] && has "Owner in Odoo: forecast rp, seasons odoo. Owner in RP: odoo. A restore needs" && has "back --domain forecast --project $UAT, then" && ! has "--rp-lost" && equal "$(later_table rp)" t'
 done
 source_sql 'ALTER TABLE perodua_domain_owner RENAME COLUMN owner TO gone' perodua_uat > /dev/null
 uat restore "$FILE"
@@ -416,9 +416,22 @@ if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
     uat_sql rp "INSERT INTO rp.domain_owner VALUES (gen_random_uuid(), 'forecast', 'rp', now())"
     uat restore "$FILE"
     check 'no restore starts while RP says that it owns a domain' eval '[[ $CODE == 1 ]] && has "Owner in RP: forecast rp. A restore needs" && equal "$(later_table rp)" t'
-    uat_sql rp "UPDATE rp.domain_owner SET owner = 'odoo'"
 fi
 check 'a refused restore changes no file' equal "$(server sh -c "find $UAT_DIR -type f -exec sha256sum {} + | sort")" "$KEPT_FILES"
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    WAY=${OUT##*then sudo docker compose } WAY=${WAY%%, then *}
+    uat stop
+    read -r -a WAY <<< "$WAY"
+    run docker compose "${WAY[@]}"
+    check 'the way that the refusal names starts only the database' eval \
+        '[[ $CODE == 0 ]] && equal "$(server docker ps --filter "label=com.docker.compose.project=$UAT" --format "{{.Label \"com.docker.compose.service\"}}")" db'
+    wait_for 60 uat_sql rp 'SELECT 1' || stop 'The database of the second service does not start'
+    uat restore "$FILE"
+    check 'no restore starts while only the database runs and says rp' eval '[[ $CODE == 1 ]] && has "Owner in RP: forecast rp. A restore needs"'
+    uat_sql rp "UPDATE rp.domain_owner SET owner = 'odoo'"
+    uat update --release /lab/a.env
+    check 'the pages of the second service come back after it' equal "$(answers http://127.0.0.1:18763/uat-rp/uiux/api/session/me)" 401
+fi
 uat restore "$FILE"
 check 'restore puts the backup into service and keeps the data before it' eval '[[ $CODE == 0 ]] && equal "$(later_table rp)" f && equal "$(later_table rp_previous)" t'
 check 'the restored database has the same tables, rights and policies' equal "$(uat_schema)" "$SCHEMA"
