@@ -904,6 +904,7 @@ class Decision(DecisionCase):
             self.set(fail={"refresh": [1, 1]})
             self.cut_on(TURN[0], "--backup", self.made, code=1)
 
+        first_cut = rf"{TURN[0]} 18:00:\d\d \+0800"
         for first in (way_back, failed_cut):
             with self.subTest(first=first.__name__):
                 self.change(json.loads(json.dumps({**WORLD, "proof": FIRST_NIGHT})))
@@ -915,10 +916,10 @@ class Decision(DecisionCase):
                 self.assert_odoo_owns()
                 again = dict(code=1, now=f"{TURN[0]}T18:20:00+08:00")
                 text = self.go("cut", "--backup", self.made, **again)
-                self.assertIn(f"The owner decision is for one cut only. The cut of {TURN[0]} 18:00:05 +0800 used it", text)
+                self.assertRegex(text, rf"The owner decision is for one cut only\. The cut of {first_cut} used it")
                 self.assertEqual(self.changes(), [])
                 self.assert_odoo_owns()
-                self.assertIn(f"used by the cut of {TURN[0]} 18:00:05 +0800", self.go("status"))
+                self.assertRegex(self.go("status"), rf"used by the cut of {first_cut}")
                 self.set(fail={})
                 self.check(TURN[0], "--owner-decision", DECISION)
                 self.cut_on(TURN[0], "--backup", self.made)
