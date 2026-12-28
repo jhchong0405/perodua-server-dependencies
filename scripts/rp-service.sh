@@ -31,28 +31,35 @@ LEFTOVER="SELECT 'DROP DATABASE rp_restore WITH (FORCE)' FROM pg_database WHERE 
 NOBODY=999999999999
 DB_NEEDS=4
 API=/uiux/api
+GATEWAY=http://odoo:8069/perodua/api/v1
+LEDGER=forecast-proof.json PROOF_LIMIT=120
+DIFFERENT=2 WITH_DIFFERENCE=4
+STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
-          RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP)
+          RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL)
+LATER=(RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
 RP_DB_MEMORY=4g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
 RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
 RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
+RP_WORKER=off RP_WORKER_MEMORY=1g RP_GATEWAY_URL=
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
 RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE=''
-SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER=''
+SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER='' APP_NETWORK=''
 APP_FILES=(beside.yml beside.conf.template bootstrap.sql)
 GENERATION=("${APP_FILES[@]}" service.yml launch.py checks.py release.env rp-service.sh rp-service.env compose.env)
 UNITS=() TIMERS=()
-CHOICE=refresh-timer-off BACKUP_CHOICE=backup-timer-on
+CHOICE=refresh-timer-off BACKUP_CHOICE=backup-timer-on ALARMS_CHOICE=alarms-timer-on
 RECORD=last-refresh BACKUPS=backups
 BACKUP_FILES=(about database.dump database.sql roles.sql rows)
 SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-TEMP_DIR='' STAGE='' COPY='' ONCE=0 UNDO=0 MADE=0 NEW_ROLES=() ARGS=() GIVEN=()
+NO_CALCULATE=0 WITH_ROLL_LOCK=0 DOMAIN='' GUARD_WAIT='' ONLY_LAST=0
+TEMP_DIR='' STAGE='' COPY='' LENT='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -60,13 +67,23 @@ Usage, on the App server:
        sudo bash rp-service.sh install [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
-       sudo bash rp-service.sh refresh [--timer] [--dry-run]
-       sudo bash rp-service.sh backup [--timer] [--dry-run]
+       sudo bash rp-service.sh refresh [--timer | --with-roll-lock] [--no-calculate] [--dry-run]
+       sudo bash rp-service.sh backup [--timer | --with-roll-lock] [--dry-run]
        sudo bash rp-service.sh restore FILE [--dry-run]
-       sudo bash rp-service.sh timer on|off [refresh|backup] [--dry-run]
+       sudo bash rp-service.sh timer on|off [refresh|backup|alarms] [--dry-run]
        sudo bash rp-service.sh keys [--dry-run]
        sudo bash rp-service.sh allow FILE [--dry-run]
        sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
+       sudo bash rp-service.sh gateway-key [--dry-run] < FILE
+       sudo bash rp-service.sh alarms [--dry-run]
+       sudo bash rp-service.sh api stop|start [--dry-run]
+       sudo bash rp-service.sh owner forecast odoo [--dry-run]
+       sudo bash rp-service.sh tool guard on|off|state --domain DOMAIN [--wait N] [--dry-run]
+       sudo bash rp-service.sh tool comparison [--last]
+       sudo bash rp-service.sh tool proof show
+       sudo bash rp-service.sh tool proof add FILE [--dry-run]
+       sudo bash rp-service.sh tool sql runs|waiting|owner|number
+       sudo bash rp-service.sh tool gateway [--dry-run]
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
 Every command also takes --project NAME (default $PROJECT), --dir DIR (default
@@ -84,6 +101,10 @@ update     The same on an installed service, with new images, settings or files.
            last good one runs again. After timer off, install and update start only
            the timer of the keys. After a change of RP_ISSUER nobody can sign in
            until allow: the numbers of the users are other persons on another hub.
+           With RP_WORKER=on the service also runs the worker: it calculates the
+           forecast runs of RP and sends the forecasts to the App. It needs the key
+           of gateway-key, the address RP_GATEWAY_URL and RP_WORKER_MEMORY of free
+           memory. The worker starts last and stops before the database.
 --project  The service: ${PROJECTS[0]} (the App of /dev) or ${PROJECTS[1]} (the App of
            /uat). Each one has its own folder, containers, networks, volumes, database,
            port, timers, locks, users and settings. Without --config, an install takes
@@ -91,9 +112,9 @@ update     The same on an installed service, with new images, settings or files.
            other, such as the default ones.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
-status     The release, the address, the keys, the number of users, the last
-           refresh, the last good backup, the timers, the memory limits and the
-           containers.
+status     The release, the address, the keys, the number of users, the worker, its
+           open alarms, the last refresh, the last good backup, the timers, the
+           memory limits and the containers.
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
            while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, while
@@ -105,23 +126,30 @@ refresh    Loads a new RP database from the database of the App and puts it into
            --timer is for the nightly timer: it waits up to 15 minutes for another
            command, and it does nothing when the last good refresh ended less than
            $((TIMER_FRESH / 3600)) hours ago. The timer starts at RP_REFRESH_TIME and again $TIMER_AGAIN hours later.
+           --no-calculate leaves out the calculation of all forecasts after the swap.
+           --with-roll-lock is for a caller that holds the lock of the rolls itself.
+           The command checks that one of the two locks is held, and goes on.
 backup     Writes one file with the RP database, its roles without their passwords, and
            its archives into the folder $BACKUPS (mode 0700) of the service. It keeps
            the newest RP_BACKUP_KEEP files. It starts only when a refresh can start,
            and it has the same time limit. --timer is for the daily timer, which is
-           off by default.
+           off by default. --with-roll-lock is the same as for refresh.
 restore    Takes one of these files, by its path or by its name in the folder $BACKUPS.
            It loads the file into a new database, compares the number of rows of each
            table, brings that database to the running release with the present user
            list, and then puts it into service as a refresh does. All users sign in
            again. The running data stays when a step fails. --dry-run stops before
            the swap and removes the new database. The next refresh replaces the
-           restored data again.
+           restored data again. While RP owns a domain, a restore loses changes. So
+           it first asks Odoo and RP for the owner of each domain. It refuses, also
+           with --dry-run, when one owner is not odoo or when an answer is missing.
 timer      off stops the nightly timer of the refresh and keeps this choice until
            timer on. The timer of the keys does not change. After on, the timer
            starts immediately when it missed a refresh. When the service is
            stopped, on removes only the choice, and update starts the timer.
            With backup, the command switches the daily timer of the backup.
+           With alarms, it switches the timer that runs alarms each 5 minutes. It is
+           off by default.
 keys       Reads the public keys of the hub from the App on this server. A
            failure keeps the present file.
 allow      Reads the numbers of the Odoo users who may sign in, separated by line
@@ -130,6 +158,29 @@ hub-entry  Prints the new value of perodua_client_stable.oidc_clients: the prese
            value from the standard input with the client rp. It writes nothing and
            stops when an entry of the input is not valid or would change. It needs no
            root on a computer without the service.
+gateway-key
+           Takes one line login:password from the standard input: the account of the
+           App for the forecasts of RP. Only the user of the containers can read the
+           file in the volume gateway. No command shows the key, and a new key needs
+           no restart. rp-cut.sh key makes this key and gives it to this command.
+alarms     Reads the alarms of the worker and the last comparison one time, writes
+           reports/alarms.json and prints one line for each change.
+api        stop takes the pages of RP away, and start brings them back. The worker
+           goes on.
+owner      Gives the domain forecast back to odoo in the RP database. It needs api stop,
+           no open run and no row that waits for the App or that the App refused.
+tool       guard       Stops or permits the writes of the App on the tables of one
+                       DOMAIN (forecast, seasons or demand), or shows on or off. It
+                       waits up to N seconds for the open transactions.
+           comparison  Compares each forecast of RP and of the App, and ends with
+                       $WITH_DIFFERENCE for a difference. --last shows the last report of the worker.
+           proof       Shows the proof of the forecasts, or adds the result FILE to it.
+           sql         Prints one JSON line: the open runs of RP (runs), the rows that wait
+                       for the App (waiting), the owner and the time of each domain (owner)
+                       or the highest forecast number (number). It only reads.
+           gateway     Asks the Gateway of the App for a batch that does not exist, with the
+                       saved key and then with a wrong key, from the network of the App. It
+                       ends with 0 only when the App takes the first and refuses the second.
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
@@ -141,7 +192,7 @@ uninstall  Removes the containers, the networks, the timers and the program file
 KIT_NO_PULL=1 in the environment: install and update use only images that are on
            this server.
 Exit codes: 0 done; 1 error; 2 usage; 3 another command, a load of the other
-project or a roll runs.
+project or a roll runs; $WITH_DIFFERENCE tool comparison found a difference.
 HELP
 }
 
@@ -154,6 +205,8 @@ how() { printf 'sudo bash rp-service.sh %s%s' "$1" "$SELECT"; }
 cleanup() {
     ((ONCE == 0)) || remove_runs || warn 'A container of the RP service could not be stopped'
     ((MADE == 0)) || drop_restored || warn 'The database rp_restore stays on the disk. The next refresh or restore removes it'
+    ((${#PAUSED[@]} == 0)) || wake_worker || warn "The worker does not run. Run: $(how update)"
+    [[ -z $LENT ]] || rm -f -- "${LENT:?}"
     [[ -z $COPY ]] || rm -rf -- "${COPY:?}"
     ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
@@ -229,15 +282,21 @@ hold_loads() {
     if text=$(old_neighbour); then give_up failed "$1" 1 "$text $2"; fi
     exec 7>> "$(lock_file "$LOADS")"
     flock -w "$seconds" 7 || give_up skipped "$1" 3 "A refresh, a backup or a restore of the other RP service runs. $2"
-    if text=$(roll_lock); then give_up skipped "$1" 3 "A roll holds $text. $2"; fi
+    if text=$(roll_lock); then
+        ((WITH_ROLL_LOCK)) || give_up skipped "$1" 3 "A roll holds $text. $2"
+    elif ((WITH_ROLL_LOCK)); then
+        give_up failed "$1" 1 "Nobody holds ${ROLL_LOCKS[*]} now, and --with-roll-lock needs a caller that holds the lock of the rolls. $2"
+    fi
 }
 has_systemd() { [[ -d /run/systemd/system ]]; }
 
+worker_on() { [[ $RP_WORKER == on ]]; }
 compose_in() {
-    local directory=$1
+    local directory=$1 more=()
     shift
+    if worker_on && [[ $1 != run && $1 != exec ]]; then more=(--profile worker); fi
     "${LIMIT[@]}" docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
-        --file "$directory/beside.yml" --file "$directory/service.yml" "$@"
+        --file "$directory/beside.yml" --file "$directory/service.yml" "${more[@]}" "$@"
 }
 compose() { compose_in "$DEPLOY_DIR" "$@"; }
 project_items() { docker "$@" --filter "label=com.docker.compose.project=$PROJECT"; }
@@ -248,6 +307,41 @@ quick() {
     return "$code"
 }
 runs() { quick docker ps --all --quiet --filter label=com.docker.compose.oneoff=True --filter "label=com.docker.compose.project=$PROJECT"; }
+containers() {
+    quick docker ps "${@:2}" --quiet --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.project=$PROJECT"
+}
+stop_worker() {
+    local found ids=()
+    found=$(containers worker "$@") || return 1
+    [[ -n $found ]] || return 0
+    mapfile -t ids <<< "$found"
+    quick docker stop -t 30 "${ids[@]}" > /dev/null || return 1
+    [[ ${1:-} != --all ]] || quick docker rm --force "${ids[@]}" > /dev/null
+}
+pause_worker() {
+    local found
+    found=$(containers worker) || return 1
+    [[ -z $found ]] || mapfile -t PAUSED <<< "$found"
+    stop_worker
+}
+wake_worker() {
+    local ids=("${PAUSED[@]}")
+    PAUSED=()
+    ((${#ids[@]} == 0)) || quick docker start "${ids[@]}" > /dev/null
+}
+worker_life() {
+    local id
+    id=$(containers worker --all) || return 1
+    [[ -n $id && $id != *$'\n'* ]] || return 1
+    quick docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$id"
+}
+worker_steady() {
+    local life
+    life=$(worker_life) || return 1
+    [[ $life == 'running '* ]] || return 1
+    sleep "$STEADY_SECONDS"
+    [[ $(worker_life) == "$life" ]]
+}
 remove_runs() {
     local found ids=()
     found=$(runs) || return 1
@@ -333,7 +427,7 @@ choose_project() {
         RP_APP_DIR=/opt/perodua-app-uat RP_SOURCE_DATABASE=perodua_uat
         RP_REFRESH_TIME=03:30 RP_FREE_DISK=15g RP_BACKUP_TIME=01:15
     fi
-    UNSAVED=$(pairs RP_BACKUP_TIME RP_BACKUP_KEEP)
+    UNSAVED=$(pairs "${LATER[@]}")
 }
 folder_project() {
     local name
@@ -380,6 +474,7 @@ problem() {
     local issuer="^https://($label\\.)+$label(:[0-9]{1,5})?(/[a-z0-9-]+)*$API/oidc\$"
     local base='^http://127\.0\.0\.1:[1-9][0-9]{0,4}(/[a-z0-9-]+)*$'
     local memory='^([1-9][0-9]{0,4})([mg])$' path='^/[A-Za-z0-9._/-]+$'
+    local gateway="^(http://$label:[1-9][0-9]{0,4}/perodua/api/v1)?\$"
     case $1 in
         RP_HOST) [[ $value =~ $host ]] || echo 'a full host name in lower case' ;;
         RP_PREFIX) [[ $value =~ $prefix ]] || echo 'one path segment, such as /rp' ;;
@@ -402,6 +497,8 @@ problem() {
             fi ;;
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
+        RP_WORKER) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
+        RP_GATEWAY_URL) [[ $value =~ $gateway ]] || echo "the address of the Gateway in the network of the App, such as $GATEWAY" ;;
         RP_BACKUP_KEEP) [[ $value =~ $number ]] && ((value <= 365)) || echo 'a number of files, 1-365' ;;
         RP_REFRESH_TIME|RP_BACKUP_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
     esac
@@ -414,6 +511,10 @@ check_settings() {
     done
 }
 
+name_low_limit() {
+    [[ ! -f $DEPLOY_DIR/reports/$LEDGER ]] || ((RP_REFRESH_LIMIT >= PROOF_LIMIT)) \
+        || warn "RP_REFRESH_LIMIT=$RP_REFRESH_LIMIT is below $PROOF_LIMIT, and a refresh of this service also makes the proof of the forecasts. Above the limit the refresh is stopped, and the proof of that night is lost. Put RP_REFRESH_LIMIT=$PROOF_LIMIT into a file and run $(how update) --config FILE"
+}
 name_low_memory() {
     local size=${RP_DB_MEMORY%[mg]}
     [[ $RP_DB_MEMORY == *g ]] || size=$((size / 1024))
@@ -451,12 +552,71 @@ read_app() {
     [[ -f $password && ! -L $password && -s $password ]] || die "$password is not the password file of the App"
     (($(stat -c '0%a' -- "$password") & 4)) \
         || die "The user $IMAGE_UID of the refresh container cannot read $password: the file of the App must have mode 0444 in a folder with mode 0700"
-    id=$(docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter label=com.docker.compose.service=web)
+    id=$(app_containers web)
     [[ -n $id && $id != *$'\n'* ]] || die "The App in $RP_APP_DIR does not run one web container"
     RP_WEB_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$id")
     [[ $RP_WEB_IMAGE =~ $PIN ]] || die "The web container of the App runs $RP_WEB_IMAGE, which has no digest"
 }
 
+memory_problem() {
+    local free need=${RP_WORKER_MEMORY%[mg]}
+    [[ $RP_WORKER_MEMORY == *m ]] || need=$((need * 1024))
+    free=$(free -k | awk '/^Mem:/ { print $7 }') || free=''
+    if [[ ! $free =~ ^[0-9]+$ ]]; then
+        printf 'Cannot read the free memory of the server'
+    elif ((free / 1024 < need)); then
+        printf 'The server has %s MB of free memory, and the worker needs %s MB more (RP_WORKER_MEMORY)' "$((free / 1024))" "$need"
+    fi
+}
+gateway_folder() { quick docker volume inspect --format '{{.Mountpoint}}' "${PROJECT}_gateway" 2> /dev/null; }
+gateway_key() {
+    local folder
+    folder=$(gateway_folder) || return 1
+    [[ -n $folder && -s $folder/key ]]
+}
+make_key() { printf 'sudo bash rp-cut.sh key --domain forecast --project %s' "$PROJECT"; }
+app_containers() {
+    docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter label=com.docker.compose.oneoff=False \
+        --filter "label=com.docker.compose.service=$1"
+}
+find_app_network() {
+    local id project name alias found='' host=${RP_GATEWAY_URL#http://}
+    host=${host%%:*}
+    id=$(app_containers odoo)
+    [[ -n $id && $id != *$'\n'* ]] || die "The App in $RP_APP_DIR does not run one odoo container. Nothing was changed"
+    project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$id")
+    while read -r name alias; do
+        [[ $alias == "$host" && $name != "$found" ]] || continue
+        [[ $(docker network inspect --format '{{index .Labels "com.docker.compose.project"}}' "$name") == "$project" ]] || continue
+        found=$name
+    done < <(docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{range $net.Aliases}}{{$name}} {{.}}{{"\n"}}{{end}}{{end}}' "$id")
+    [[ -n $found ]] || die "RP_GATEWAY_URL=$RP_GATEWAY_URL is not the App in $RP_APP_DIR: that App does not have the name $host in its own network. Use $GATEWAY. Nothing was changed"
+    APP_NETWORK=$found
+}
+check_worker() {
+    local running reason
+    if ! worker_on; then
+        running=$(containers worker) || die 'Docker does not answer. Nothing was changed'
+        [[ -z $running ]] \
+            || warn 'RP_WORKER=off: this update stops the worker. RP then calculates no run and sends no forecast to the App'
+        return 0
+    fi
+    grep -qx '  worker:' "$SOURCE_DIR/beside.yml" \
+        || die "The release ${RP_COMMIT:0:12} has no worker, and RP_WORKER is on. Use a later release, or RP_WORKER=off. Nothing was changed"
+    [[ -n $RP_GATEWAY_URL ]] \
+        || die "RP_WORKER is on, and RP_GATEWAY_URL is empty. Put RP_GATEWAY_URL=$GATEWAY into the file of --config. Nothing was changed"
+    gateway_key \
+        || die "RP_WORKER is on, and the key of the Gateway is missing. $(installed || printf 'First run %s with RP_WORKER=off. ' "$(how install)")Run: $(make_key). Nothing was changed"
+    find_app_network
+    running=$(containers worker) || die 'Docker does not answer. Nothing was changed'
+    [[ -n $running ]] || reason=$(memory_problem)
+    [[ -z ${reason:-} ]] || die "$reason. Nothing was changed. Free some memory, or use RP_WORKER=off"
+}
+check_worker_image() {
+    worker_on || return 0
+    docker run --rm --pull never --network none --entrypoint python "$RP_REFRESH_IMAGE" -m rp.forecast.worker --help > /dev/null 2> "$TEMP_DIR/worker.log" < /dev/null \
+        || die "The image $RP_REFRESH_IMAGE has no worker, and RP_WORKER is on: $(tail -n 1 "$TEMP_DIR/worker.log"). Use a later release, or RP_WORKER=off. The running service did not change"
+}
 have_image() { docker image inspect "$1" > /dev/null 2>&1; }
 pull_image() {
     ! have_image "$1" || return 0
@@ -529,6 +689,7 @@ compose_values() {
     printf '%s\n' "RP_WEB_ORIGIN=https://$RP_HOST" "RP_WEB_PORT=$RP_PORT" "RP_HUB_ISSUER=$RP_ISSUER" RP_HUB_CLIENT=rp \
         "RP_HUB_SUBJECTS=$(users)" "RP_HUB_KEYS_DIR=$DEPLOY_DIR/keys" "RP_SOURCE_HOST=$SOURCE_HOST" "RP_SOURCE_PORT=$SOURCE_PORT" \
         "RP_SOURCE_USER=$SOURCE_USER" "RP_SOURCE_PASSWORD_FILE=$RP_APP_DIR/secrets/db_password"
+    ! worker_on || printf '%s\n' "RP_WORKER_MEMORY=$RP_WORKER_MEMORY" "RP_GATEWAY_URL=$RP_GATEWAY_URL" "RP_APP_NETWORK=$APP_NETWORK"
 }
 new_stage() {
     STAGE=$DEPLOY_DIR/.stage
@@ -556,11 +717,21 @@ answer() {
     curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 --noproxy '*' --header "Host: $RP_HOST" \
         "http://127.0.0.1:$RP_PORT$RP_PREFIX$API/session/me" 2> /dev/null || true
 }
+wait_for_answer() {
+    local end=$((SECONDS + WAIT_SECONDS))
+    until [[ $(answer) == 401 ]]; do
+        ((SECONDS < end)) || return 1
+        sleep 2
+    done
+}
 start() {
     local end LIMIT=(timeout -k 30 "$UP_SECONDS")
+    stop_worker --all || return 1
     compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
+    wait_for_answer || return 1
+    worker_on || return 0
     end=$((SECONDS + WAIT_SECONDS))
-    until [[ $(answer) == 401 ]]; do
+    until worker_steady; do
         ((SECONDS < end)) || return 1
         sleep 2
     done
@@ -615,16 +786,28 @@ unit_text() {
             printf '%s\n' '[Unit]' "Description=Back up the data of $SERVICE" 'After=docker.service' '' '[Service]' Type=oneshot \
                 "$run backup --timer$options" SuccessExitStatus=3 ;;
         backup.timer) night_timer "Back up the data of $SERVICE each night" "$RP_BACKUP_TIME" ;;
+        alarms.service)
+            printf '%s\n' '[Unit]' "Description=Read the alarms of the worker of $SERVICE" 'After=docker.service' '' '[Service]' \
+                Type=oneshot "$run alarms$options" SuccessExitStatus=3 ;;
+        alarms.timer)
+            printf '%s\n' '[Unit]' "Description=Read the alarms of the worker of $SERVICE each 5 minutes" '' '[Timer]' \
+                'OnCalendar=*:2/5' AccuracySec=10s '' '[Install]' WantedBy=timers.target ;;
     esac
 }
 refresh_off() { [[ -e $DEPLOY_DIR/$CHOICE ]]; }
 backup_on() { [[ -e $DEPLOY_DIR/$BACKUP_CHOICE ]]; }
+alarms_on() { [[ -e $DEPLOY_DIR/$ALARMS_CHOICE ]]; }
 choose_units() {
     UNITS=("$PROJECT-refresh.service" "$PROJECT-refresh.timer" "$PROJECT-keys.service" "$PROJECT-keys.timer")
     TIMERS=("$PROJECT-refresh.timer" "$PROJECT-keys.timer")
-    backup_on || return 0
-    UNITS+=("$PROJECT-backup.service" "$PROJECT-backup.timer")
-    TIMERS+=("$PROJECT-backup.timer")
+    if backup_on; then
+        UNITS+=("$PROJECT-backup.service" "$PROJECT-backup.timer")
+        TIMERS+=("$PROJECT-backup.timer")
+    fi
+    if alarms_on; then
+        UNITS+=("$PROJECT-alarms.service" "$PROJECT-alarms.timer")
+        TIMERS+=("$PROJECT-alarms.timer")
+    fi
 }
 write_units() {
     local unit
@@ -683,10 +866,12 @@ plan() {
         printf '  %s %s\n' "$(if have_image "$image"; then echo use; else echo pull; fi)" "$image"
     done
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
+    ! worker_on || printf '  start the worker with %s of memory, in the network %s of the App, for %s\n' "$RP_WORKER_MEMORY" "$APP_NETWORK" "$RP_GATEWAY_URL"
     printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
         "$RP_REFRESH_TIME" "$(again_time "$RP_REFRESH_TIME")"
     ! refresh_off || printf '  keep the timer %s off, by choice\n' "${TIMERS[0]}"
     ! backup_on || printf '  back up at %s KL, and at %s KL when the backup is still missing\n' "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
+    ! alarms_on || printf '  read the alarms of the worker each 5 minutes\n'
     printf 'Nothing was changed.\n'
 }
 
@@ -708,8 +893,10 @@ cmd_deploy() {
     read_release
     read_app
     check_place
+    check_worker
     check_disk_for_pulls
     name_low_memory
+    name_low_limit
     name_other_list
     if ((DRY_RUN)); then
         plan
@@ -723,6 +910,7 @@ cmd_deploy() {
     for image in "$RP_DB_IMAGE" "$RP_SERVICE_IMAGE" "$RP_REFRESH_IMAGE" "$RP_WEB_IMAGE"; do pull_image "$image"; done
     check_revision "$RP_SERVICE_IMAGE"
     check_revision "$RP_REFRESH_IMAGE"
+    check_worker_image
     stage
     publish
     read_keys
@@ -733,6 +921,7 @@ cmd_deploy() {
     [[ -f $DEPLOY_DIR/last-refresh ]] || printf 'Next: %s (the pages have no data yet)\n' "$(how refresh)"
     (($(user_count))) || printf 'Next: %s (nobody can sign in yet)\n' "$(how 'allow FILE')"
     route_listed || printf 'Next: add this line to %s, then run: sudo bash https.sh apply\n  %s\n' "$ROUTES_FILE" "$(route_line)"
+    ! worker_on || alarms_on || printf 'Next: %s (nobody reads the alarms of the worker yet)\n' "$(how 'timer on alarms')"
 }
 
 last() { [[ ! -f $DEPLOY_DIR/$RECORD ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/$RECORD"; }
@@ -776,6 +965,8 @@ cmd_refresh() {
         return 0
     fi
     if ((DRY_RUN)); then report=check.json extra=(--dry-run); fi
+    ((NO_CALCULATE == 0)) || extra+=(--no-calculate)
+    name_low_limit
     hold_loads "$started" 'The refresh did not start, and the running data stays.'
     need_database "$started" refresh
     ((DRY_RUN)) || record running "$started" ''
@@ -1037,6 +1228,60 @@ swap_in() {
     ((${#names[@]} == 0)) || drop_archives "${names[@]}" || true
     return 1
 }
+owners_text() {
+    cat <<'SQL'
+SET default_transaction_read_only = on;
+SELECT 'SELECT DISTINCT domain, owner FROM rp.domain_owner ORDER BY 1, 2' WHERE to_regclass('rp.domain_owner') IS NOT NULL \gexec
+SQL
+}
+owners_in() {
+    local LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    if [[ $1 == Odoo ]]; then
+        run_once --entrypoint python refresh -c "$(< "$CHECKS")" owners
+    elif database_runs; then
+        owners_text | rp_sql rp
+    else
+        printf 'ERROR: The database of the RP service does not run\n' >&2
+        return 1
+    fi
+}
+start_database_alone() {
+    printf 'sudo docker compose --project-name %s --project-directory %s --env-file %s/compose.env --file %s/beside.yml --file %s/service.yml up --detach --no-deps db' \
+        "$PROJECT" "$DEPLOY_DIR" "$DEPLOY_DIR" "$DEPLOY_DIR" "$DEPLOY_DIR"
+}
+way_to_odoo() {
+    local silent=$1 name
+    shift
+    if [[ $silent == *Odoo* ]]; then
+        printf 'Correct the error above, so that Odoo answers. Then run the restore again'
+    elif (($#)); then
+        [[ -z $silent ]] || printf 'First start RP: %s. Then ' "$(how update)"
+        for name; do printf 'sudo bash rp-cut.sh back --domain %s --project %s, then ' "$name" "$PROJECT"; done
+        printf '%s. This brings the changes of RP to Odoo: docs/rp-cut.md, section 6. Only when RP cannot start again or cannot be used, do section 7. The changes that Odoo did not get are then lost' \
+            "$(how refresh)"
+    elif [[ -n $silent ]]; then
+        printf 'Correct the error above, or start only the database of RP: %s. Then run the restore again' "$(start_database_alone)"
+    else
+        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s, then %s. See docs/rp-cut.md, section 7' \
+            "$(how stop)" "$(start_database_alone)" "$(how refresh)" "$(how update)"
+    fi
+}
+need_owner_odoo() {
+    local side found said='' silent='' stop=0 domains=()
+    for side in Odoo RP; do
+        if owners_in "$side" > "$TEMP_DIR/owners"; then
+            found=$(awk '$2 != "odoo" { print $1 }' "$TEMP_DIR/owners" | sort -u)
+            [[ -z $found ]] || stop=1
+            [[ -z $found || $side == RP ]] || mapfile -t domains <<< "$found"
+            said+="Owner in $side: $(awk '{ text = text (NR > 1 ? ", " : "") $1 " " $2 } END { print NR ? text : "odoo" }' "$TEMP_DIR/owners"). "
+        else
+            stop=1 silent+=" $side"
+            said+="Owner in $side: no answer. "
+        fi
+    done
+    ((stop)) || return 0
+    die "${said}A restore needs the owner odoo for each domain on both sides. While RP is the owner, a restore loses the changes after the backup, gives numbers a second time and sends old values to Odoo. The restore did not start, and nothing was changed. The right way: $(way_to_odoo "$silent" "${domains[@]}")"
+}
 cmd_restore() {
     local started file=${ARGS[0]} name reason work='The restore' stays='The running data stays.' RECORD=last-restore LIMIT=(till_end)
     lock
@@ -1046,6 +1291,7 @@ cmd_restore() {
     [[ -f $file && -r $file ]] || die "Cannot read $file. The restore did not start. $stays"
     name=${file##*/}
     hold_loads "$started" "The restore did not start. $stays"
+    need_owner_odoo
     need_database "$started" restore
     END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     reason=$(disk_problem "$DEPLOY_DIR")
@@ -1061,11 +1307,16 @@ cmd_restore() {
         return 0
     fi
     LEAST=$CALL_SECONDS
+    if ! pause_worker; then
+        record failed "$started" 1 "$name"
+        die "The worker could not be stopped, and the restore did not go on. $stays Correct Docker, then run restore again."
+    fi
     if ! swap_in; then
         record failed "$started" 1 "$name"
         die "$work failed in its last step (above). $stays"
     fi
     MADE=0
+    wake_worker || warn "The worker does not run. Run: $(how update)"
     record "done" "$started" 0 "$name"
     retire || warn 'An old database stays on the disk until the next refresh'
     [[ $(answer) == 401 ]] || warn "The RP service does not give its usual answer. Run: $(how status)"
@@ -1073,50 +1324,55 @@ cmd_restore() {
         "$(about TAKEN)"
 }
 
-cmd_backup_timer() {
-    local timer=$1 service=0
+cmd_extra_timer() {
+    local timer=$1 choice=$2 times=$3 kind=${ARGS[1]} service=0
     if [[ ${ARGS[0]} == off ]]; then
         if has_systemd && [[ -f $UNIT_DIR/$timer ]]; then
             systemctl disable --now --quiet "$timer" || die "The timer $timer did not stop. The choice did not change."
             systemctl clean --what=state "$timer" 2> /dev/null || true
         fi
-        rm -f -- "${DEPLOY_DIR:?}/${BACKUP_CHOICE:?}" "${UNIT_DIR:?}/${timer:?}" "${UNIT_DIR:?}/${PROJECT:?}-backup.service"
+        rm -f -- "${DEPLOY_DIR:?}/${choice:?}" "${UNIT_DIR:?}/${timer:?}" "${UNIT_DIR:?}/${PROJECT:?}-${kind:?}.service"
+        [[ $kind != alarms ]] || rm -f -- "${DEPLOY_DIR:?}/reports/alarms.json"
         ! has_systemd || systemctl daemon-reload
-        printf 'The timer %s is off, also after an update. To start it: %s\n' "$timer" "$(how 'timer on backup')"
+        printf 'The timer %s is off, also after an update. To start it: %s\n' "$timer" "$(how "timer on $kind")"
         return 0
     fi
     database_runs || service=$?
     ((service != NO_ANSWER)) || die 'Docker does not answer. The choice did not change.'
-    : > "$DEPLOY_DIR/$BACKUP_CHOICE"
+    : > "$DEPLOY_DIR/$choice"
     if ((service)); then
         printf 'The RP service is stopped. The choice is saved, and update starts the timer %s.\n' "$timer"
         return 0
     fi
-    write_units "$PROJECT-backup.service" "$timer"
+    write_units "$PROJECT-$kind.service" "$timer"
     if has_systemd; then
         systemctl daemon-reload
         if ! systemctl enable --now --quiet "$timer"; then
-            rm -f -- "${DEPLOY_DIR:?}/${BACKUP_CHOICE:?}"
+            rm -f -- "${DEPLOY_DIR:?}/${choice:?}"
             die "The timer $timer did not start. The choice did not change."
         fi
     else
         warn "systemd does not run the timer $timer here: only the choice is saved"
     fi
-    printf 'The timer %s is on: at %s KL, and at %s KL when the backup is still missing.\n' "$timer" "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
+    printf 'The timer %s is on: %s.\n' "$timer" "$times"
 }
 cmd_timer() {
     local timer=${TIMERS[0]} known=0 service=0
-    [[ ${ARGS[1]:-refresh} == refresh ]] || timer=$PROJECT-backup.timer
+    [[ ${ARGS[1]:-refresh} == refresh ]] || timer=$PROJECT-${ARGS[1]}.timer
     lock
     open_deployment
     if ((DRY_RUN)); then
         printf 'DRY-RUN: timer %s would switch the timer %s %s. Nothing was changed.\n' "${ARGS[0]}" "$timer" "${ARGS[0]}"
         return 0
     fi
-    if [[ $timer == "$PROJECT-backup.timer" ]]; then
-        cmd_backup_timer "$timer"
-        return 0
-    fi
+    case ${ARGS[1]:-refresh} in
+        backup)
+            cmd_extra_timer "$timer" "$BACKUP_CHOICE" "at $RP_BACKUP_TIME KL, and at $(again_time "$RP_BACKUP_TIME") KL when the backup is still missing"
+            return 0 ;;
+        alarms)
+            cmd_extra_timer "$timer" "$ALARMS_CHOICE" 'each 5 minutes'
+            return 0 ;;
+    esac
     if [[ ${ARGS[0]} == on ]]; then
         database_runs || service=$?
         ((service != NO_ANSWER)) || die 'Docker does not answer. The choice did not change.'
@@ -1189,6 +1445,225 @@ cmd_hub_entry() {
     python3 "$CHECKS" hub-entry "$RP_HOST" "$RP_PREFIX"
 }
 
+cmd_gateway_key() {
+    local folder
+    [[ ! -t 0 ]] || usage_error 'gateway-key needs one line login:password on the standard input'
+    lock
+    open_deployment
+    if ((DRY_RUN)); then
+        python3 "$CHECKS" gateway-key > /dev/null || die 'Nothing was changed.'
+        printf 'DRY-RUN: gateway-key would save the key in the volume %s_gateway. Nothing was changed.\n' "$PROJECT"
+        return 0
+    fi
+    quick docker volume create --label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=gateway "${PROJECT}_gateway" > /dev/null \
+        || die "The volume ${PROJECT}_gateway was not made. The key was not saved."
+    folder=$(gateway_folder) || folder=''
+    [[ -d $folder ]] || die "The folder of the volume ${PROJECT}_gateway is not on this server. The key was not saved."
+    LENT=$folder/.key.new
+    rm -f -- "$LENT"
+    python3 "$CHECKS" gateway-key > "$LENT" || die 'The key was not saved. A present key stays.'
+    chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT"
+    chmod 0400 -- "$LENT"
+    mv -f -- "$LENT" "$folder/key"
+    LENT=''
+    printf 'The key of the Gateway is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+}
+
+cmd_api() {
+    local id
+    lock
+    open_deployment
+    id=$(containers api --all) || die 'Docker does not answer. Nothing was changed.'
+    [[ -n $id && $id != *$'\n'* ]] || die "The RP service has no container for its pages. Run: $(how update)"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: api %s would %s the container of the pages. Nothing was changed.\n' "${ARGS[0]}" "${ARGS[0]}"
+        return 0
+    fi
+    if [[ ${ARGS[0]} == stop ]]; then
+        quick docker stop -t 30 "$id" > /dev/null || die 'The container of the pages did not stop. Correct Docker.'
+        printf 'The pages of RP are away, and the worker goes on. To bring them back: %s\n' "$(how 'api start')"
+        return 0
+    fi
+    database_runs || die "The database of the RP service does not run. Run: $(how update)"
+    quick docker start "$id" > /dev/null || die "The container of the pages did not start. Run: $(how update)"
+    wait_for_answer || die "The pages of RP do not answer. Run: $(how update)"
+    printf 'The pages of RP are back.\n'
+}
+
+question() {
+    printf '%s\n' 'SET default_transaction_read_only = on;' "SET statement_timeout = '60s';"
+    case $1 in
+        runs) cat <<'SQL' ;;
+SELECT jsonb_build_object('open', count(*), 'names', coalesce(jsonb_agg(name ORDER BY name), '[]'))
+FROM rp.forecast_job WHERE state IN ('queued', 'running');
+SQL
+        waiting) cat <<'SQL' ;;
+SELECT jsonb_build_object('waiting', o.waiting + d.waiting, 'rows', o.waiting, 'decisions', d.waiting, 'refused', o.refused, 'codes',
+    (SELECT coalesce(jsonb_object_agg(c.code, c.count), '{}') FROM (SELECT code, count(*) FROM rp.forecast_outbox WHERE state = 'refused' GROUP BY code) c))
+FROM (SELECT count(*) FILTER (WHERE state <> 'refused') AS waiting, count(*) FILTER (WHERE state = 'refused') AS refused
+    FROM rp.forecast_outbox WHERE state IN ('waiting', 'sent', 'refused')) o,
+    (SELECT count(*) AS waiting FROM rp.forecast_decision WHERE state IN ('waiting', 'sent')) d;
+SQL
+        owner) cat <<'SQL' ;;
+SELECT coalesce(jsonb_object_agg(domain, jsonb_build_object('owner', owner, 'since', to_char(since AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))), '{}')
+FROM rp.domain_owner;
+SQL
+        number) cat <<'SQL' ;;
+SELECT jsonb_build_object('forecast', greatest((SELECT max(forecast_no) FROM rp.projection), (SELECT last_value - (NOT is_called)::int FROM rp.projection_forecast_no_seq)));
+SQL
+        comparison) cat <<'SQL' ;;
+SELECT jsonb_build_object('kind', c.kind, 'started_at', to_char(c.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'different', c.different, 'alarms', coalesce(c.report->'alarms', '{}'))
+FROM rp.forecast_comparison c JOIN rp.domain_owner o ON (o.workspace_id, o.domain, o.owner) = (c.workspace_id, 'forecast', 'rp')
+WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1;
+SQL
+    esac
+}
+ask() {
+    local LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    question "$1" | rp_sql rp
+}
+give_back_text() {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '30s';
+LOCK TABLE rp.domain_owner IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE rp.forecast_job, rp.forecast_outbox, rp.forecast_decision IN SHARE MODE;
+WITH open AS (
+    SELECT (SELECT count(*) FROM rp.forecast_job WHERE state IN ('queued', 'running')) AS runs,
+        (SELECT count(*) FROM rp.forecast_outbox WHERE state IN ('waiting', 'sent'))
+            + (SELECT count(*) FROM rp.forecast_decision WHERE state IN ('waiting', 'sent')) AS waiting,
+        (SELECT count(*) FROM rp.forecast_outbox WHERE state = 'refused') AS refused
+), changed AS (
+    UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
+    WHERE domain = 'forecast' AND owner = 'rp' AND (SELECT runs + waiting + refused FROM open) = 0 RETURNING owner
+)
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'forecast'), 'nobody'), runs, waiting, refused FROM open;
+SQL
+    if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
+}
+cmd_owner() {
+    local pages found changed owner runs waiting refused LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    lock
+    open_deployment
+    database_runs || die "The database of the RP service does not run. Nothing was changed. Run: $(how update)"
+    pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
+    [[ -z $pages ]] || die "The pages of RP are open, and a user can still change a forecast. Run: $(how 'api stop'). Nothing was changed"
+    found=$(give_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the forecasts.'
+    read -r changed owner runs waiting refused <<< "$found"
+    [[ $owner == rp ]] || die "The owner of the forecasts in the RP database is $owner, not rp. Nothing was changed"
+    [[ $changed == 1 ]] \
+        || die "RP has $runs open runs, $waiting rows that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the forecasts, and nothing was changed. See: $(how 'tool sql waiting')"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: owner would give the forecasts back to odoo in the RP database. Nothing was changed.\n'
+        return 0
+    fi
+    printf 'The owner of the forecasts in the RP database is odoo now. RP takes no change of a forecast.\n'
+}
+
+run_tool() {
+    local code=0 LIMIT=(until_end)
+    END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
+    run_once refresh "$@" || code=$?
+    [[ $LEFT != before ]] || die 'The command did not start: the container of an earlier run could not be stopped. Correct Docker, then run it again.'
+    [[ -z $LEFT ]] || warn 'The container of the command could not be stopped. Correct Docker'
+    ((code != TOO_LONG)) || die "The command ran longer than $RP_REFRESH_LIMIT minutes and was stopped"
+    return "$code"
+}
+tool_guard() {
+    local action=${ARGS[1]} code=0 more=()
+    [[ -z $GUARD_WAIT ]] || more=(--wait "$GUARD_WAIT")
+    ((DRY_RUN == 0)) || action=state
+    run_tool guard "$action" --database "$RP_SOURCE_DATABASE" --domain "$DOMAIN" "${more[@]}" || code=$?
+    ((code == 0)) || die "The guard of the domain $DOMAIN: $action failed with exit $code (above)"
+    ((DRY_RUN == 0)) || [[ ${ARGS[1]} == state ]] \
+        || printf 'DRY-RUN: tool guard would switch the guard of the domain %s %s. The line above is its state. Nothing was changed.\n' "$DOMAIN" "${ARGS[1]}"
+}
+tool_comparison() {
+    local code=0 more=()
+    ((ONLY_LAST == 0)) || more=(--last)
+    database_runs || die "The database of the RP service does not run. Run: $(how update)"
+    run_tool comparison "${more[@]}" || code=$?
+    if ((code == DIFFERENT)); then
+        warn 'RP and the App are not equal, or the App refuses a change (above)'
+        exit "$WITH_DIFFERENCE"
+    fi
+    ((code == 0)) || die "The comparison failed with exit $code (above)"
+}
+tool_proof() {
+    local code=0 file=${ARGS[2]:-} folder=$DEPLOY_DIR/reports more=()
+    if [[ ${ARGS[1]} == add ]]; then
+        [[ -f $file && -r $file ]] || die "Cannot read $file. The proof did not change."
+        if ((DRY_RUN)); then
+            printf 'DRY-RUN: tool proof would add %s to %s/%s. Nothing was changed.\n' "$file" "$folder" "$LEDGER"
+            return 0
+        fi
+        LENT=$folder/.proof-result.json
+        install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$file" "$LENT"
+        more=("/reports/${LENT##*/}")
+    elif [[ ! -f $folder/$LEDGER ]]; then
+        die 'There is no proof of the forecasts yet: no refresh wrote it.'
+    fi
+    run_tool proof --ledger "/reports/$LEDGER" "${ARGS[1]}" "${more[@]}" || code=$?
+    ((code == 0)) || die "The proof failed with exit $code (above)"
+}
+tool_gateway() {
+    local folder=/run/rp/gateway
+    RP_GATEWAY_URL=${RP_GATEWAY_URL:-$GATEWAY}
+    find_app_network
+    have_image "$RP_REFRESH_IMAGE" || die "The image $RP_REFRESH_IMAGE is not on this server. Run: $(how update)"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: tool gateway would ask %s in the network %s with the saved key and with a wrong key. Nothing was changed.\n' \
+            "$RP_GATEWAY_URL" "$APP_NETWORK"
+        return 0
+    fi
+    gateway_key || die "The key of the Gateway is missing. Run: $(make_key)"
+    quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --network "$APP_NETWORK" --volume "${PROJECT}_gateway:$folder:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
+        - gateway-proof "$RP_GATEWAY_URL" "$folder/key" < "$CHECKS" || exit 1
+}
+cmd_tool() {
+    case ${ARGS[0]} in
+        sql)
+            open_deployment
+            ask "${ARGS[1]}" || die "The RP database did not answer the question ${ARGS[1]} (above)"
+            return 0 ;;
+        gateway)
+            open_deployment
+            tool_gateway
+            return 0 ;;
+    esac
+    lock
+    open_deployment
+    "tool_${ARGS[0]}"
+}
+
+cmd_alarms() {
+    local file=$DEPLOY_DIR/reports/alarms.json state=off id='' since more=()
+    open_deployment
+    exec 8> "$(lock_file "$PROJECT-alarms")"
+    flock -w 60 8 || busy 'Another command reads the alarms.'
+    : > "$TEMP_DIR/worker.log"
+    printf 'null\n' > "$TEMP_DIR/comparison"
+    if worker_on; then
+        id=$(containers worker --all) || die 'Docker does not answer. The alarms were not read.'
+        id=${id%%$'\n'*} state=missing
+        [[ -z $id ]] || state=$(quick docker inspect --format '{{.State.Status}}' "$id") || die 'Docker does not answer. The alarms were not read.'
+        [[ $state == running ]] || flock -n "$(lock_file "$PROJECT")" true || state=busy
+        since=$(python3 "$CHECKS" alarms-since "$file")
+        [[ -z $since ]] || more=(--since "$since")
+        [[ -z $id ]] || quick docker logs --timestamps "${more[@]}" "$id" > "$TEMP_DIR/worker.log" 2>&1 || die 'The log of the worker cannot be read. The alarms were not read.'
+        ask comparison > "$TEMP_DIR/comparison" || printf 'null\n' > "$TEMP_DIR/comparison"
+    fi
+    python3 "$CHECKS" alarms "$file" "$TEMP_DIR/alarms.json" "$state" "$TEMP_DIR/worker.log" "$TEMP_DIR/comparison"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: alarms would write the result to %s. Nothing was changed.\n' "$file"
+        return 0
+    fi
+    install -m 0644 -- "$TEMP_DIR/alarms.json" "$DEPLOY_DIR/reports/.alarms.new"
+    mv -f -- "$DEPLOY_DIR/reports/.alarms.new" "$file"
+}
+
 record_text() {
     local result started ended good
     [[ -f $DEPLOY_DIR/$RECORD ]] || { printf 'none yet'; return 0; }
@@ -1222,8 +1697,18 @@ timer_text() {
     printf '%s, next run %s' "$(systemctl is-active "$1" 2> /dev/null || true)" \
         "$(systemctl show -p NextElapseUSecRealtime --value "$1" 2> /dev/null || true)"
 }
+worker_text() {
+    local life=''
+    worker_on || { printf 'off'; return 0; }
+    life=$(worker_life) || life=''
+    case $life in
+        'running '*) printf 'on, running since %s' "${life#* }" ;;
+        '') printf 'on, and its container is missing. Run: %s' "$(how update)" ;;
+        *) printf 'on, and its container does not run (%s)' "${life%% *}" ;;
+    esac
+}
 cmd_status() {
-    local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason
+    local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason pages
     open_deployment
     printf 'Release:  commit %s\n' "$RP_COMMIT"
     for key in RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE RP_WEB_IMAGE; do
@@ -1233,6 +1718,9 @@ cmd_status() {
         "$(if route_listed; then echo 'the route is in the table of https.sh'; else echo 'no route in the table of https.sh'; fi)"
     code=$(answer)
     printf 'Answer:   %s (%s)\n' "$code" "$(if [[ $code == 401 ]]; then echo 'correct for a request without a sign-in'; else echo 'expected 401'; fi)"
+    if database_runs && pages=$(containers api) && [[ -z $pages ]]; then
+        printf 'Pages:    away. To bring them back: %s\n' "$(how 'api start')"
+    fi
     printf 'Hub:      %s\n' "$RP_ISSUER"
     if [[ -f $keys ]]; then
         printf 'Keys:     %s, read %s\n' "$(python3 "$CHECKS" keys "$keys" 2> /dev/null || echo 'not valid')" "$(date -r "$keys" '+%Y-%m-%d %H:%M:%S %z')"
@@ -1241,14 +1729,21 @@ cmd_status() {
     fi
     printf 'Users:    %s may sign in\n' "$(user_count)"
     name_other_list
+    printf 'Worker:   %s\n' "$(worker_text)"
+    printf 'Gateway key: %s\n' "$(if gateway_key; then echo there; else echo missing; fi)"
+    if alarms_on || [[ -f $DEPLOY_DIR/reports/alarms.json ]]; then
+        printf 'Alarms:   %s\n' "$(python3 "$CHECKS" alarms-text "$DEPLOY_DIR/reports/alarms.json")"
+    fi
     printf 'Source:   database %s of the App in %s, company %s\n' "$RP_SOURCE_DATABASE" "$RP_APP_DIR" "$RP_COMPANY"
     printf 'Refresh:  %s\n' "$(record_text)"
     printf 'Backup:   %s\n' "$(backup_text)"
     [[ ! -f $DEPLOY_DIR/last-restore ]] || printf 'Restore:  %s\n' "$(restore_text)"
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
     backup_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-backup.timer"
-    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
-        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY"
+    alarms_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-alarms.timer"
+    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s%s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
+        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(! worker_on || printf ', worker %s' "$RP_WORKER_MEMORY")"
+    name_low_limit
     reason=$(disk_problem "$DEPLOY_DIR")
     printf 'Disk:     %s\n' "${reason:-more than $RP_FREE_DISK free}"
     compose ps --all < /dev/null
@@ -1264,6 +1759,7 @@ cmd_stop() {
         return 0
     fi
     stop_timers
+    stop_worker || die 'The worker could not be stopped, and the other containers still run. Correct Docker, then run stop again.'
     ((${#ids[@]} == 0)) || docker stop "${ids[@]}" > /dev/null
     printf 'The RP service is stopped. To start it: %s\n' "$(how update)"
 }
@@ -1293,6 +1789,7 @@ cmd_uninstall() {
         systemctl daemon-reload
         systemctl reset-failed "${UNITS[@]}" 2> /dev/null || true
     fi
+    stop_worker || die 'The worker could not be stopped, and the other containers still run. Correct Docker, then run uninstall again.'
     if ((${#ids[@]})); then
         docker stop "${ids[@]}" > /dev/null
         docker rm --force "${ids[@]}" > /dev/null
@@ -1304,7 +1801,7 @@ cmd_uninstall() {
             ! have_image "$image" || neighbour_has "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
         done
         rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports" "${DEPLOY_DIR:?}/${BACKUPS:?}/.new"
-        for file in subjects last-refresh last-restore images rp-service.env "$CHOICE" "$BACKUP_CHOICE"; do
+        for file in subjects last-refresh last-restore images rp-service.env "$CHOICE" "$BACKUP_CHOICE" "$ALARMS_CHOICE"; do
             rm -f -- "${DEPLOY_DIR:?}/${file:?}"
         done
         rmdir -- "$DEPLOY_DIR/$BACKUPS" 2> /dev/null || true
@@ -1326,7 +1823,7 @@ shift
 case $COMMAND in -h|--help|help) usage; exit 0 ;; esac
 while (($#)); do
     case $1 in
-        --config|--release|--confirm|--project|--dir|--unit-dir)
+        --config|--release|--confirm|--project|--dir|--unit-dir|--domain|--wait)
             (($# >= 2)) || usage_error "Missing value for $1"
             case $1 in
                 --config) CONFIG=$2 ;;
@@ -1335,12 +1832,17 @@ while (($#)); do
                 --project) PROJECT=$2 ;;
                 --dir) DEPLOY_DIR=${2:-.} ;;
                 --unit-dir) UNIT_DIR=$2 ;;
+                --domain) DOMAIN=$2 ;;
+                --wait) GUARD_WAIT=$2 ;;
             esac
             GIVEN+=("$1")
             shift 2 ;;
         --purge) PURGE=1; GIVEN+=("$1"); shift ;;
         --dry-run) DRY_RUN=1; GIVEN+=("$1"); shift ;;
         --timer) TIMER=1; GIVEN+=("$1"); shift ;;
+        --no-calculate) NO_CALCULATE=1; GIVEN+=("$1"); shift ;;
+        --with-roll-lock) WITH_ROLL_LOCK=1; GIVEN+=("$1"); shift ;;
+        --last) ONLY_LAST=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
@@ -1365,8 +1867,18 @@ allowed() {
 }
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
-    refresh|backup) allowed --dry-run --timer ;;
-    keys|stop|allow|timer|restore) allowed --dry-run ;;
+    refresh) allowed --dry-run --timer --with-roll-lock --no-calculate ;;
+    backup) allowed --dry-run --timer --with-roll-lock ;;
+    keys|stop|allow|timer|restore|gateway-key|alarms|api|owner) allowed --dry-run ;;
+    tool)
+        case ${ARGS[0]:-} in
+            guard) allowed --domain --wait --dry-run ;;
+            comparison) allowed --last ;;
+            proof) allowed --dry-run ;;
+            sql) allowed ;;
+            gateway) allowed --dry-run ;;
+            *) usage_error 'tool needs guard, comparison, proof, sql or gateway' ;;
+        esac ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
     uninstall) allowed --confirm --purge --dry-run ;;
@@ -1377,11 +1889,26 @@ if [[ $COMMAND == allow ]]; then
 elif [[ $COMMAND == restore ]]; then
     ((${#ARGS[@]} == 1)) || usage_error 'restore needs one file of the command backup'
 elif [[ $COMMAND == timer ]]; then
-    [[ ${#ARGS[@]} -le 2 && ${ARGS[0]:-} =~ ^(on|off)$ && ${ARGS[1]:-refresh} =~ ^(refresh|backup)$ ]] \
-        || usage_error 'timer needs on or off, and then refresh (the default) or backup'
+    [[ ${#ARGS[@]} -le 2 && ${ARGS[0]:-} =~ ^(on|off)$ && ${ARGS[1]:-refresh} =~ ^(refresh|backup|alarms)$ ]] \
+        || usage_error 'timer needs on or off, and then refresh (the default), backup or alarms'
+elif [[ $COMMAND == api ]]; then
+    [[ ${ARGS[*]} =~ ^(stop|start)$ ]] || usage_error 'api needs stop or start'
+elif [[ $COMMAND == owner ]]; then
+    [[ ${ARGS[*]} == 'forecast odoo' ]] \
+        || usage_error 'owner only gives the domain forecast back: owner forecast odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
+elif [[ $COMMAND == tool ]]; then
+    case ${ARGS[*]} in
+        'guard on'|'guard off'|'guard state')
+            [[ $DOMAIN =~ ^(forecast|seasons|demand)$ ]] || usage_error 'tool guard needs --domain forecast, seasons or demand'
+            [[ -z $GUARD_WAIT || $GUARD_WAIT =~ ^[1-9][0-9]{0,2}$ ]] || usage_error '--wait must be a number of seconds, 1-999' ;;
+        comparison|gateway|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number') ;;
+        'proof add '?*) ((${#ARGS[@]} == 3)) || usage_error 'tool proof add needs one file' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number, gateway' ;;
+    esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
 fi
+((TIMER + WITH_ROLL_LOCK < 2)) || usage_error '--timer and --with-roll-lock do not go together'
 choose_project
 for name in "$DEPLOY_DIR" "$UNIT_DIR"; do
     [[ $name =~ ^/[A-Za-z0-9._/-]+$ && ! -L ${name%/} ]] || usage_error "$name must be an absolute path of letters, digits and . _ - /, and not a symbolic link"
@@ -1394,6 +1921,7 @@ fi
 choose_units
 [[ $WAIT_SECONDS =~ ^[0-9]{1,4}$ && $UP_SECONDS =~ ^[0-9]{1,4}$ && $TIMER_WAIT =~ ^[0-9]{1,4}$ ]] \
     || usage_error 'PERODUA_RP_WAIT, PERODUA_RP_UP and PERODUA_RP_TIMER_WAIT must be a number of seconds'
+[[ $STEADY_SECONDS =~ ^[0-9]{1,3}$ ]] || usage_error 'PERODUA_RP_STEADY must be a number of seconds'
 [[ $MINUTE =~ ^[1-9][0-9]{0,3}$ && $CALL_SECONDS =~ ^[1-9][0-9]{0,3}$ ]] \
     || usage_error 'PERODUA_RP_MINUTE and PERODUA_RP_CALL must be a number of seconds, 1 or more'
 CHECKS=$SOURCE_DIR/checks.py
@@ -1418,6 +1946,11 @@ case $COMMAND in
     timer) cmd_timer ;;
     keys) cmd_keys ;;
     allow) cmd_allow ;;
+    gateway-key) cmd_gateway_key ;;
+    alarms) cmd_alarms ;;
+    api) cmd_api ;;
+    owner) cmd_owner ;;
+    tool) cmd_tool ;;
     stop) cmd_stop ;;
     uninstall) cmd_uninstall ;;
 esac

@@ -6,6 +6,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg
 
 HOST = os.environ.get("RP_WEB_ORIGIN", "").removeprefix("https://")
+TABLES = (
+    "domain_owner(workspace_id uuid, domain text, owner text, since timestamptz)",
+    "forecast_job(name text, state text)",
+    "forecast_outbox(state text, code text)",
+    "forecast_decision(state text)",
+    "forecast_comparison(workspace_id uuid, id bigint, kind text, started_at timestamptz, different int, report jsonb)",
+    "projection(forecast_no bigint)",
+)
 
 
 def connect(dsn):
@@ -45,6 +53,9 @@ def main(action):
             conn.execute("CREATE TABLE IF NOT EXISTS kit_check.part(id int)")
             conn.execute("CREATE SCHEMA IF NOT EXISTS rp")
             conn.execute("CREATE TABLE IF NOT EXISTS rp.archive(hash text)")
+            for table in TABLES:
+                conn.execute(f"CREATE TABLE IF NOT EXISTS rp.{table}")
+            conn.execute("CREATE SEQUENCE IF NOT EXISTS rp.projection_forecast_no_seq")
             conn.execute("GRANT USAGE ON SCHEMA rp TO rp_app")
             conn.execute("GRANT SELECT ON rp.archive TO rp_app")
         access(conn)
