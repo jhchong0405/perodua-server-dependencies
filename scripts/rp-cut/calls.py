@@ -210,7 +210,10 @@ class Service:
         return {"owner": None, "since": None, **self.question("owner").get(domain, {})}
 
     def open_runs(self, domain="forecast"):
-        return self.question("demand")["runs"] if domain == "demand" else self.question("runs")["open"]
+        if domain == "demand":
+            found = self.question("demand")
+            return found["runs"] + found["requests"]
+        return self.question("runs")["open"]
 
     def waiting(self, domain="forecast"):
         found = self.question("demand" if domain == "demand" else "waiting")
@@ -225,7 +228,7 @@ class Service:
     def comparison(self, seconds, domain="forecast"):
         more = [] if domain == "forecast" else ["--domain", domain]
         answer = self.good("comparison", "tool", "comparison", *more, seconds=seconds, fine=(0, DIFFERENT))
-        return rules.judged(answer.code, object_in(answer.out))
+        return rules.judged(answer.code, object_in(answer.out), needs_rows=domain == "demand")
 
     def refresh(self, seconds):
         return self.call("load", "refresh", "--no-calculate", "--with-roll-lock", seconds=seconds)
@@ -377,9 +380,9 @@ class App:
     def end_sessions(self, domain):
         return self.tables("end_sessions", domain)["ended"]
 
-    def give(self, domain, owner, address):
-        command = ("bash", "-c", SHELL)
-        return self.ask("odoo_owner.py", command, 300, action="owner", domain=domain, owner=owner, address=address)
+    def give(self, domain, owner, address, drop=False):
+        command, more = ("bash", "-c", SHELL), {"drop": True} if drop else {}
+        return self.ask("odoo_owner.py", command, 300, action="owner", domain=domain, owner=owner, address=address, **more)
 
     def take_key(self, name, login, secret):
         return self.ask("odoo_key.py", ("bash", "-c", SHELL), 300, secret, action="key", account=name, login=login)

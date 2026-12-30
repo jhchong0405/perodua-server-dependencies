@@ -43,8 +43,9 @@ check      Reads each point that must be right before a cut, and prints one line
                           of tools.odoo_exit.page_rights.
            --history FILE, --month FILE  Only for demand, on a copy with the real rows: the
                           report of tools.odoo_exit.demand_history, and the report of
-                          tools.odoo_exit.demand_month compare. Both must say EQUAL. No
-                          decision passes a difference.
+                          tools.odoo_exit.demand_month compare. Both must say EQUAL and
+                          name the rows that they compared. No decision passes a
+                          difference.
            --at HH:MM     The planned start (default: in one hour).
            --owner-decision "TEXT"  The owner permits a cut at the turn of a month and
                           with a proof that is not complete. TEXT has 10 characters or
@@ -62,7 +63,8 @@ cut        Needs a check with GO of the last 12 hours, and waits for its start t
 abort      Ends a cut that is not complete: Odoo is the owner again. It refuses when RP
            is the owner already.
 back       Brings the domain back to Odoo, on the same day or after weeks. RP first
-           sends its last changes, and both sides must be equal.
+           sends its last changes, and both sides must be equal. For forecast and
+           demand the pages of RP are away during the last comparison.
            --rp-lost  RP does not run any more. Odoo goes on with the last rows that
                       RP sent. It refuses while RP answers.
 status     Shows the last command with its steps, the owners, the guard and the check.

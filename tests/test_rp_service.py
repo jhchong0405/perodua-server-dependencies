@@ -179,7 +179,7 @@ def swap(found):
 def told(text):
     if "UPDATE rp.domain_owner" in text:
         return state["owner_row"]
-    for name, mark in (("demand-comparison", "rp.demand_comparison"), ("demand", "rp.demand_outstanding"), ("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
+    for name, mark in (("demand-records", "rp.demand_load"), ("demand-comparison", "rp.demand_comparison"), ("demand", "rp.demand_outstanding"), ("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
                        ("number", "rp.projection_forecast_no_seq"), ("owner", "rp.domain_owner")):
         if mark in text:
             return state["answers"].get(name, "")
@@ -2480,7 +2480,9 @@ class Cut(WorkerCase):
         for row, message in (("0 rp 2 0 0", "RP has 2 open runs, 0 rows that wait for the App and 0 rows that the App refused"),
                              ("0 rp 0 5 1", "RP has 0 open runs, 5 rows that wait for the App and 1 rows that the App refused"),
                              ("0 odoo 0 0 0", "The owner of the forecasts in the RP database is odoo, not rp"),
-                             ("0 nobody 0 0 0", "The owner of the forecasts in the RP database is nobody, not rp")):
+                             ("0 nobody 0 0 0", "The owner of the forecasts in the RP database is nobody, not rp"),
+                             ("0 rp 0 0 0 rp", "RP owns the demand history too, and it can own it only together with the forecasts. First run: "
+                                               "sudo bash rp-cut.sh back --domain demand --project perodua-rp")):
             for more in ((), ("--dry-run",)):
                 with self.subTest(row=row, more=more):
                     self.set_state(owner_row=row + "\n")
@@ -2576,7 +2578,7 @@ class Cut(WorkerCase):
                 self.assert_no_change()
 
     def test_usage_of_the_commands_of_a_cut(self):
-        for args in (("api",), ("api", "restart"), ("api", "stop", "now"), ("owner",), ("owner", "forecast"), ("owner", "forecast", "rp"), ("owner", "seasons", "odoo"),
+        for args in (("api",), ("api", "restart"), ("api", "stop", "now"), ("owner",), ("owner", "forecast"), ("owner", "forecast", "rp"), ("owner", "seasons", "odoo"), ("owner", "forecast", "odoo", "--after-lost"),
                      ("tool",), ("tool", "guard"), ("tool", "guard", "on"), ("tool", "guard", "on", "--domain", "orders"), ("tool", "guard", "on", "off", "--domain", "forecast"),
                      ("tool", "guard", "on", "--domain", "forecast", "--wait", "soon"), ("tool", "comparison", "now"), ("tool", "comparison", "--domain", "forecast"),
                      ("tool", "proof"), ("tool", "proof", "add"), ("tool", "proof", "add", "one", "two"), ("tool", "proof", "forget"), ("tool", "sql"),
@@ -2881,6 +2883,8 @@ class Backups(ServiceCase):
              back.format("forecast") + back.format("seasons") + refresh),
             (odoo, rp, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", last),
             ("no table", rp, "Owner in Odoo: odoo. Owner in RP: forecast rp, seasons odoo. ", last),
+            (odoo, "demand rp\n", "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: demand rp. ",
+             last.replace("then sudo bash rp-service.sh refresh", "then sudo bash rp-service.sh owner demand odoo --after-lost, then sudo bash rp-service.sh refresh")),
             (None, "", "Owner in Odoo: no answer. Owner in RP: odoo. ", silent),
             (None, rp, "Owner in Odoo: no answer. Owner in RP: forecast rp, seasons odoo. ", silent),
             (None, None, "Owner in Odoo: no answer. Owner in RP: no answer. ", silent),

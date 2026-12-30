@@ -47,7 +47,7 @@ TURN = ("2026-12-30", "2026-12-31", "2027-01-04")
 WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
              "signals": 1, "feed": None, "missing": []},
-    "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "waiting": [], "refused": 0, "up": True, "pages": True,
+    "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "requests": [], "waiting": [], "refused": 0, "up": True, "pages": True,
            "worker": "runs", "key": "there", "different": 0},
     "events": {"same": 3, "changed": [], "added": 0, "removed": []}, "account": ACCOUNT, "keys": {"odoo": "old", "rp": "old"}, "refuses": False,
     "roll": "grey-oracle.lock",
@@ -192,8 +192,12 @@ def domain_of():
 
 
 def give_back(found):
-    if found["rp"]["pages"] and domain_of() != "demand":
+    if found["rp"]["pages"]:
         wrong("RP gives the domain back with open pages")
+    if found["rp"].get("unseen"):
+        wrong("a user could change the domain after its last comparison")
+    if domain_of() == "demand":
+        print("Its demand loads are saved in FILE. 1 of them are drafts.")
     found["rp"].update(owner="odoo", since="2026-12-15T11:00:00Z")
 
 
@@ -207,7 +211,8 @@ def ask(found, question):
         "runs": lambda: {"open": turn(rp["runs"]), "names": []},
         "waiting": lambda: {"waiting": turn(rp["waiting"]), "rows": 0, "decisions": 0, "refused": rp["refused"], "codes": {}},
         "owner": lambda: {**rp.get("others", {}), domain_of(): {"owner": rp["owner"], "since": rp["since"]}},
-        "demand": lambda: {"runs": turn(rp["runs"]), "waiting": turn(rp["waiting"]), "refused": rp["refused"], "codes": {}, "number": rp["number"]},
+        "demand": lambda: {"runs": turn(rp["runs"]), "requests": turn(rp["requests"]), "waiting": turn(rp["waiting"]), "refused": rp["refused"],
+                           "codes": {}, "number": rp["number"]},
         "number": lambda: {"forecast": rp["number"]},
     }[question]()))
 
@@ -254,6 +259,7 @@ def compare(found):
         return 1
     different = found["rp"]["different"]
     rows = found["odoo"]["rows"]
+    found["rp"]["unseen"] = found["rp"]["pages"]
     print("a line of the container")
     print(json.dumps({"different": different, "rows": {"rp": rows, "odoo": rows}, "on_the_way": 0, "refused_by_odoo": 0,
                       "alarms": {"DIFFERENT": "Forecast 7 is not the same."} if different else {}}, indent=2))
@@ -319,6 +325,10 @@ def change_owner(found, asked):
     odoo = found["odoo"]
     if asked["owner"] == "odoo" and odoo["guard"]:
         wrong("the owner is odoo while the guard is on")
+    if asked.get("drop") and (found["rp"]["up"] or asked["domain"] != "demand"):
+        wrong("Odoo drops the changes of a running RP")
+    if asked["owner"] == "odoo" and asked["domain"] == "demand" and not asked.get("drop") and (odoo["feed"] or {}).get("waiting"):
+        sys.exit("Odoo does not have all demand changes of RP. Send them first.")
     odoo.update(owner=asked["owner"], address=asked["address"], since=seconds(datetime.now(timezone.utc)) + "+00:00",
                 signals=odoo["signals"] + 1)
     return {"owner": odoo["owner"], "address": odoo["address"], "since": odoo["since"]}
@@ -339,8 +349,12 @@ def take_guard_off(found, asked):
 def look(found, asked):
     odoo = found["odoo"]
     names = ("owner", "address", "since", "runs", "demand_loads", "rows", "highest", "number", "signals", "feed")
-    owned = sorted([*odoo.get("others", []), *([asked["domain"]] if odoo["owner"] == "rp" else [])])
-    return {**{name: odoo[name] for name in names}, "owned_by_rp": owned, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
+    owners = {**odoo.get("others", {}), **({asked["domain"]: {"owner": odoo["owner"], "since": odoo["since"]}} if odoo["owner"] else {})}
+    if odoo["feed"] and asked["domain"] == "demand":
+        odoo["feed"]["reported_at"] = f"{NOW.astimezone(timezone.utc) + timedelta(minutes=5):%Y-%m-%d %H:%M:%S}"
+        if odoo.get("late"):
+            odoo["feed"].update(odoo["late"].pop(0))
+    return {**{name: odoo[name] for name in names}, "owners": owners, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
 
 
 def app():
@@ -1881,6 +1895,7 @@ class Tables(unittest.TestCase):
         found = self.ask("look")
         self.assertEqual((found["owner"], found["since"], found["guards"], found["runs"]), ("rp", "2026-12-15T10:00:05+00:00", 3, 1))
         self.assertEqual(found["demand_loads"], 2)
+        self.assertEqual(found["owners"], {"forecast": {"owner": "rp", "since": "2026-12-15T10:00:05+00:00"}})
         self.assertEqual((found["rows"], found["highest"], found["number"], found["signals"], found["missing_tables"]), (6, 50, 5, 1, []))
         self.assertEqual({key: found["feed"][key] for key in ("epoch", "last_number", "waiting", "missing")},
                          {"epoch": "2026-12-15T10:00:05Z", "last_number": 7, "waiting": 2, "missing": 0})

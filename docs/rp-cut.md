@@ -275,12 +275,21 @@ load removes them. So first start only the database of RP, then load, and open t
 ```bash
 sudo docker compose --project-name P --project-directory /opt/P --env-file /opt/P/compose.env \
     --file /opt/P/beside.yml --file /opt/P/service.yml up --detach --no-deps db
+sudo bash rp-service.sh owner demand odoo --after-lost --project P
 sudo bash rp-service.sh refresh --project P
 sudo bash rp-service.sh update --project P
 ```
 
+The second command is only for the domain `demand`. It saves the changes that Odoo did not get, the
+demand loads and the requests of the users in `/opt/P/reports/demand-records-TIME.jsonl`, and takes them
+out of the queue of RP. Without it the load refuses while such a change is there. Give the file to the users
+who own the demand history: they make these changes again in Odoo.
+
 When Odoo owns the domain already and only RP says `rp`, there is nothing to bring back, and
 `back` refuses. Then do only step 1 and these last commands.
+
+The changes of the demand history that wait in RP do not stop `back --rp-lost`: Odoo drops them, and only this
+command may do that.
 
 ## 8. Season Events
 
@@ -303,7 +312,9 @@ Before the check:
 1. RP has the Oracle adapter: `RP_ADAPTER_URL` is set, and `rp-service.sh tool adapter` ends with 0.
 2. The account `rp-forecast` of the App has the kind `rp.demand.rows`.
 3. On a copy with the real rows: `tools.odoo_exit.demand_history --report`, and `tools.odoo_exit.demand_month make`
-   two times (owner odoo, then owner rp) and `compare --report`. Both reports must say EQUAL.
+   two times (owner odoo, then owner rp) and `compare --report`. Both reports must say EQUAL and have the form
+   `rp.demand-history/2` and `rp.demand-month/2`. The check also reads their numbers: a report that compared no
+   applied load, no forecast or not the same rows on both sides stops the cut.
 4. The report of `tools.odoo_exit.page_rights` of the last 24 hours. The report of `cut_rights` has no page of this
    domain.
 5. No demand load is open in the App. A Draft counts too.
@@ -319,7 +330,12 @@ sudo bash rp-cut.sh back  --domain demand --project P
   `rp-service.sh tool comparison --domain demand --last`. The alarms tell a later difference as `demand-feed`.
 - After the cut, `rp-service.sh tool demand-source hq` and `rppc` approve the Oracle database. The first Dry-run
   needs this.
-- The way back uses no backup. RP sends its last changes, both sides are equal, RP gives the domain back only when
-  nothing waits, and the App goes on above the numbers of RP. The pages of RP stay open all the time.
+- The way back uses no backup. RP ends its demand loads and the requests of the users and sends its last changes.
+  Then all pages of RP are away for some minutes, Forecast too, so that no change comes after the last
+  comparison. RP gives the domain back only when nothing waits, both sides are equal and the last report in Odoo
+  says that nothing is open. The pages of RP come back immediately after that, and the App goes on above the
+  numbers of RP.
+- The demand loads of RP do not go to the App, and the next load removes them. The way back saves them, the drafts
+  too, in `/opt/P/reports/demand-records-TIME.jsonl`. A person makes a draft again in the App.
 - After the way back, make a new Dry-run in the App before the next Apply.
-- `back --domain forecast` refuses while RP owns the demand, and until one load ran after the demand went back.
+- `back --domain forecast` refuses while RP owns the demand, and until one good load ran after the demand went back.

@@ -482,10 +482,11 @@ the standard error.
 | `tool sql waiting` | `{"rows": 0, "codes": {}, "refused": 0, "waiting": 0, "decisions": 0}`: `waiting` is the sum of the rows and the decisions on their way to the App. `refused` and `codes` are the rows that the App refused |
 | `tool sql owner` | `{"forecast": {"owner": "rp", "since": "2026-12-27T05:00:00Z"}}`: the owner of each domain in RP |
 | `tool sql number` | `{"forecast": 500432}`: the highest number of a forecast in RP |
-| `tool sql demand` | `{"runs": 0, "codes": {}, "number": 814220, "refused": 0, "waiting": 0}`: the demand loads that run in RP, the changes on their way to the App, the refused rows, and the highest number |
+| `tool sql demand` | `{"runs": 0, "codes": {}, "number": 814220, "refused": 0, "waiting": 0, "requests": 0}`: the demand loads that run in RP, the requests of users that RP did not end, the changes on their way to the App, the refused rows, and the highest number |
 | `api stop`, `api start` | Takes the pages of RP away and back. The worker goes on |
-| `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused |
-| `owner demand odoo` | The way back of the demand history. The pages stay open. It needs no demand load that runs, and no change that waits or that the App refused. `rp-cut.sh back --domain demand` does all steps |
+| `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused. It refuses while RP owns the demand history |
+| `owner demand odoo` | The way back of the demand history. It needs `api stop`, no demand load that runs, no request of a user that waits, and no change that waits or that the App refused. It saves the demand loads of RP in `reports/demand-records-TIME.jsonl`, because the next refresh removes them. `rp-cut.sh back --domain demand` does all steps |
+| `owner demand odoo --after-lost` | For a database of RP that comes back after `rp-cut.sh back --domain demand --rp-lost`. It saves the changes that the App did not get in the same file and takes them out of the queue, so that a refresh can run. It refuses while the App says that RP is the owner, and while the pages or the worker of RP run |
 
 `tool sql`, `tool gateway` and `tool adapter` only read and need no lock. All other commands of this table end with 3 while
 another command of the same service runs.

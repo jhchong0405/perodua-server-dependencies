@@ -204,7 +204,7 @@ class World:
 
     def look(self, asked):
         names = ("owner", "address", "since", "rows", "highest", "number", "signals", "feed")
-        return {**{name: self.odoo[name] for name in names}, "runs": 0, "demand_loads": 0, "owned_by_rp": ["forecast"] if self.odoo["owner"] == "rp" else [], "missing_tables": [], "guards": 4 if self.odoo["guard"] else 0}
+        return {**{name: self.odoo[name] for name in names}, "runs": 0, "demand_loads": 0, "owners": {self.domain: {"owner": self.odoo["owner"], "since": self.odoo["since"]}} if self.odoo["owner"] else {}, "missing_tables": [], "guards": 4 if self.odoo["guard"] else 0}
 
     def change_owner(self, asked):
         if asked["owner"] == "odoo" and self.odoo["guard"]:
@@ -975,7 +975,7 @@ class Cases(Stage):
         commands = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").splitlines()
         changes = {
             "rp-service.sh update": dict(up=True, pages=True), "rp-service.sh api stop": dict(pages=False), "rp-service.sh api start": dict(pages=True),
-            "up --detach --no-deps db": dict(up=True, pages=False),
+            "up --detach --no-deps db": dict(up=True, pages=False), "rp-service.sh owner demand odoo --after-lost": {},
         }
         for command in commands:
             if "rp-service.sh refresh" in command:

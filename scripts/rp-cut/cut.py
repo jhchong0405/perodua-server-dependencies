@@ -30,6 +30,7 @@ CUT_SECONDS = 45 * 60
 BACKUP_FRESH = timedelta(hours=30)
 GUARD_TRIES = 3
 CLOSE_TRIES = 5
+REPORT_WAIT = 300
 CARRIED = ("night", "since", "guard_at")
 LOAD_TRIES = 2
 LOST_GAP = 1_000_000
@@ -312,10 +313,19 @@ def point_owner(job):
 
 
 def need_forecast(job):
-    odoo, rp = "forecast" in job.look()["owned_by_rp"], job.service.owner("forecast")["owner"] == "rp"
-    if not odoo or not rp:
-        sides = f"{'rp' if odoo else 'odoo'} in Odoo, {'rp' if rp else 'odoo'} in RP"
+    odoo, rp = owner_of(job.look(), "forecast"), job.service.owner("forecast")
+    if odoo["owner"] != "rp" or rp["owner"] != "rp":
+        sides = f"{odoo['owner'] or 'odoo'} in Odoo, {rp['owner'] or 'odoo'} in RP"
         raise Wrong(f"RP can own the demand only while it owns the forecasts. Owner of the forecasts: {sides}")
+    if not rules.same_second(odoo["since"], rp["since"]):
+        raise Wrong(
+            f"RP says that it owns the forecasts since {rp['since']}, and Odoo gave them at {odoo['since']}. This is an older copy of RP,"
+            " and the load of the cut would drop its changes of the forecasts. First do docs/rp-cut.md, section 7, for the domain forecast"
+        )
+
+
+def owner_of(found, domain):
+    return {"owner": None, "since": None, **found["owners"].get(domain, {})}
 
 
 def point_loads(job):
@@ -797,12 +807,16 @@ def guard_off_in_app(job):
     return f"off, {found['removed']} triggers removed, {ended} sessions of an ended load closed"
 
 
-def owner_odoo(job):
+def owner_odoo_of_lost(job):
+    return owner_odoo(job, drop=job.domain == "demand")
+
+
+def owner_odoo(job, drop=False):
     found = job.app.look(job.domain)
     if found["guards"]:
         raise Wrong(f"The guard is on. The owner stays rp until it is off: {job.kit(f'tool guard off --domain {job.domain}')}")
     if found["owner"] not in (None, "odoo"):
-        job.app.give(job.domain, "odoo", job.address)
+        job.app.give(job.domain, "odoo", job.address, drop)
         found = job.app.look(job.domain)
     if found["owner"] not in (None, "odoo"):
         raise Wrong(f"The owner in Odoo is {found['owner']}")
@@ -834,7 +848,7 @@ def owner_odoo_after_rp(job):
 
 OPEN_RUNS = {
     "forecast": "forecast runs of RP are open. Stop them on the page Forecast Generation Runs",
-    "demand": "demand loads of RP run. Wait for their end on the page Demand Loads",
+    "demand": "demand loads and requests of users are open in RP. Wait for their end on the page Demand Loads",
 }
 WAITING = {"forecast": "waiting", "demand": "demand"}
 
@@ -872,24 +886,46 @@ def number_kept(job):
 
 
 def closed_in_rp(job):
+    said = "odoo"
     if job.service.owner(job.domain)["owner"] == "rp":
-        job.service.close(job.domain)
+        answer = job.service.close(job.domain)
+        said = f"odoo. {answer.last()}" if job.domain == "demand" else said
     found = job.service.owner(job.domain)["owner"]
     if found == "rp":
         raise Wrong("The owner in RP is still rp")
-    return "odoo"
+    return said
+
+
+def received(job):
+    asked, end = rules.now() - timedelta(seconds=1), monotonic() + REPORT_WAIT
+    while True:
+        odoo = job.app.look(job.domain)
+        feed = odoo["feed"] or {}
+        if not rules.same_second(feed.get("epoch"), odoo["since"]) or not feed["reported_at"]:
+            return "Odoo has no report of RP since the cut"
+        left = [f"{feed[name]} {name}" for name in ("waiting", "missing", "refused") if feed[name]]
+        if not left and rules.moment(feed["reported_at"], timezone.utc) >= asked:
+            return "Odoo has each change of RP"
+        text = f"The last report of RP in Odoo is of {feed['reported_at']} UTC and says: {', '.join(left) or 'nothing is open'}"
+        if monotonic() >= end:
+            raise Wrong(f"{text}. No newer one came. Read the log of the worker")
+        job.wait(text, 10)
 
 
 def demand_closed(job):
     for turn in range(1, CLOSE_TRIES + 1):
-        rows_sent(job)
-        if "closed_at" not in job.state.facts:
-            job.state.note(closed_at=rules.shown(rules.now()))
+        if job.owner_in_rp()["owner"] != "rp":
+            return "odoo"
+        if turn > 1:
+            drained(job)
+            compare(job)
+        found = received(job)
         try:
-            return closed_in_rp(job)
+            return f"{found}, owner {closed_in_rp(job)}"
         except Wrong as error:
             if turn == CLOSE_TRIES:
                 raise
+            job.say(f"close: {error}. Next try, after a new comparison")
             job.wait(str(error), 3)
 
 
@@ -980,11 +1016,14 @@ def back_steps(job):
         ]
     if job.domain == "demand":
         return [
-            Step("runs", "0 demand loads run in RP", 3600, runs_ended),
+            Step("runs", "0 demand loads and 0 requests of users in RP", 3600, runs_ended),
             Step("sent", "0 rows wait for Odoo", 3600, rows_sent),
             *first,
+            Step("pages", "the pages of RP are away", 400, pages_away),
+            Step("drain", "0 demand loads, 0 requests, 0 rows wait", 900, drained),
             Step("compare", "0 different", 1200, compare),
-            Step("close", "0 rows wait, owner odoo in RP", 900, demand_closed),
+            Step("close", "Odoo has each change, owner odoo in RP", 1800, demand_closed),
+            Step("return", "the pages of RP answer", 400, pages_back),
             Step("number", "the greatest number of RP", 200, number_kept),
             Step("series", "the numbers of Odoo above those of RP", 200, numbers_above),
             *last,
@@ -1012,7 +1051,7 @@ def lost_steps(job):
         Step("away", "no container of RP runs", 900, rp_away),
         *([Step("series", "the numbers of Odoo above those of RP", 200, numbers_above)] if fed else []),
         Step("guard", "off", 400, guard_off_in_app),
-        Step("owner", "owner odoo in Odoo", 700, owner_odoo),
+        Step("owner", "owner odoo in Odoo", 700, owner_odoo_of_lost),
         Step("timer-on", "the choice for the nightly load is as before", 300, timer_of_lost),
     ]
 
@@ -1221,6 +1260,8 @@ def back(job):
         job.say(f"The way back of {job.state.data['begun']} goes on")
         if lost:
             job.state.forget_steps("away")
+        elif job.domain == "demand" and not job.state.is_done("close") and job.owner_in_rp()["owner"] == "rp":
+            job.state.forget_steps("pages", "drain", "compare")
         job.state.go_on()
     else:
         job.state.begin("back", before=before, **found)
@@ -1236,6 +1277,8 @@ def back(job):
     job.tell("The way back is done. Text for the users:", rules.back_text(job.domain))
     if lost:
         job.say("RP still has its old owner record. Before a user opens RP again, do docs/rp-cut.md, section 7")
+        if job.domain == "demand":
+            job.say("That section saves the changes and the demand loads that Odoo did not get. Without it, the next load of RP refuses")
     else:
         job.say("The next nightly load must say: owner odoo, rows loaded from Odoo, and 0 differences on each page")
     if job.domain == "demand":
@@ -1257,16 +1300,20 @@ def owned_by_rp(job):
 
 def demand_first(job, found):
     name, lost = rules.NAMES["demand"], " --rp-lost" if job.options.rp_lost else ""
-    if "demand" in found["owned_by_rp"]:
+    if owner_of(found, "demand")["owner"] == "rp":
         first = f"sudo bash rp-cut.sh back --domain demand --project {job.project}{lost}"
         raise Wrong(f"RP owns {name} too, and it can own it only together with the forecasts. First run {first}")
 
 
-def load_after_demand(job):
-    name, since = rules.NAMES["demand"], job.service.owner("demand")["since"]
-    if since and rules.moment(since, timezone.utc) > rules.moment(job.report("last.json").get("taken"), timezone.utc):
-        given = rules.shown(rules.moment(since, timezone.utc))
-        raise Wrong(f"{name} went back to Odoo at {given}, and no load ran after it. First run {job.kit('refresh')}")
+def load_after_demand(job, odoo):
+    name, rp = rules.NAMES["demand"], job.service.owner("demand")
+    if rp["owner"] == "rp":
+        raise Wrong(f"RP still says that it owns {name}, and Odoo has it back. First do docs/rp-cut.md, section 7")
+    if not rp["since"] or rules.same_second(rp["since"], odoo["since"]):
+        return
+    report, since = job.report("last.json"), rules.moment(rp["since"], timezone.utc)
+    if report.get("state") != "swapped" or since > rules.moment(report.get("taken"), timezone.utc):
+        raise Wrong(f"{name} went back to Odoo at {rules.shown(since)}, and no good load ran after it. First run {job.kit('refresh')}")
 
 
 def night_before(job):
@@ -1284,7 +1331,7 @@ def begin_back(job):
     except Wrong as error:
         raise Wrong(f"RP does not answer: {error}. When RP cannot start again, add --rp-lost") from error
     if job.domain == "forecast":
-        load_after_demand(job)
+        load_after_demand(job, owner_of(found, "demand"))
     if rp["owner"] != "rp":
         raise Wrong(f"RP is not the owner in its own database. Run {job.how('abort')}")
     if not rules.same_second(rp["since"], found["since"]):

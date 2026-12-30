@@ -30,7 +30,8 @@ ACCOUNT = """SELECT u.login, u.active, p.perodua_gateway_consumer, p.perodua_gat
     FROM public.ir_model_data d JOIN public.res_users u ON u.id = d.res_id JOIN public.res_partner p ON p.id = u.partner_id
     WHERE d.model = 'res.users' AND d.module = %s AND d.name = %s"""
 ACCOUNT_NAMES = ("login", "active", "consumer", "source", "kinds")
-OF_RP = "SELECT coalesce(array_agg(domain::text ORDER BY domain), '{}') FROM public.perodua_domain_owner WHERE owner = 'rp'"
+OWNERS = """SELECT coalesce(jsonb_object_agg(domain, jsonb_build_object('owner', owner,
+        'since', to_char(since, 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'))), '{}') FROM public.perodua_domain_owner"""
 READS = ("look", "account")
 FEED_NAMES = ("epoch", "last_number", "reported_at", "waiting", "refused", "oldest_waiting", "missing")
 TURN, PAUSE = 2, 0.5
@@ -53,7 +54,7 @@ def guards(cursor, domain):
 def look(cursor, asked):
     domain = asked["domain"]
     found = {"missing_tables": [name for name in TABLES[domain] if not has(cursor, name)]}
-    found.update(owner=None, address=None, since=None, owned_by_rp=[], runs=0, demand_loads=0, feed=None, signals=None)
+    found.update(owner=None, address=None, since=None, owners={}, runs=0, demand_loads=0, feed=None, signals=None)
     if has(cursor, "perodua_domain_owner"):
         row = one(
             cursor,
@@ -62,7 +63,7 @@ def look(cursor, asked):
             (domain,),
         )
         found.update(zip(("owner", "address", "since"), row or (None, None, None)))
-        found["owned_by_rp"] = one(cursor, OF_RP)[0]
+        found["owners"] = one(cursor, OWNERS)[0]
     found["guards"] = len(guards(cursor, domain))
     if has(cursor, ROWS[domain]):
         table = sql.Identifier("public", ROWS[domain])

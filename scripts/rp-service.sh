@@ -68,7 +68,7 @@ SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
+NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 AFTER_LOST=0 KEPT='' PERSON='' DATABASE='' OLDER=''
 TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
@@ -89,6 +89,7 @@ Usage, on the App server:
        sudo bash rp-service.sh alarms [--dry-run]
        sudo bash rp-service.sh api stop|start [--dry-run]
        sudo bash rp-service.sh owner forecast|demand odoo [--dry-run]
+       sudo bash rp-service.sh owner demand odoo --after-lost [--dry-run]
        sudo bash rp-service.sh tool guard on|off|state --domain DOMAIN [--wait N] [--dry-run]
        sudo bash rp-service.sh tool comparison [--domain demand] [--last]
        sudo bash rp-service.sh tool proof show
@@ -201,10 +202,15 @@ alarms     Reads the alarms of the worker and the last comparison one time, writ
 api        stop takes the pages of RP away, and start brings them back. The worker
            goes on.
 owner      Gives the domain forecast back to odoo in the RP database. It needs api stop,
-           no open run and no row that waits for the App or that the App refused.
-           With demand it gives the demand history back: no demand load may run, and
-           each change must be in the App. The pages stay open. Use rp-cut.sh back,
-           which does all steps in their order.
+           no open run and no row that waits for the App or that the App refused. It
+           refuses the forecasts while RP owns the demand history. With demand it gives
+           the demand history back: it needs api stop too, no demand load may run, no
+           request of a user may wait, and each change must be in the App. It saves the
+           demand loads of RP in reports/demand-records-TIME.jsonl, because the next
+           refresh removes them. Use rp-cut.sh back, which does all steps in their order.
+           --after-lost is for a database of RP that comes back after rp-cut.sh back
+           --rp-lost: it also saves the changes that the App did not get, and takes them
+           out of the queue. It refuses while the App says that RP is the owner.
 tool       guard       Stops or permits the writes of the App on the tables of one
                        DOMAIN (forecast, seasons or demand), or shows on or off. It
                        waits up to N seconds for the open transactions.
@@ -216,8 +222,8 @@ tool       guard       Stops or permits the writes of the App on the tables of o
            sql         Prints one JSON line: the open runs of RP (runs), the rows that wait
                        for the App (waiting), the owner and the time of each domain (owner)
                        or the highest forecast number (number). It only reads. For the
-                       demand history: its runs, its waiting and refused rows and its highest
-                       number (demand).
+                       demand history: its runs, the requests of users that wait, its waiting
+                       and refused rows and its highest number (demand).
            gateway     Asks the Gateway of the App for a batch that does not exist, with the
                        saved key and then with a wrong key, from the network of the App. It
                        ends with 0 only when the App takes the first and refuses the second.
@@ -1607,8 +1613,9 @@ way_to_odoo() {
     elif [[ -n $silent ]]; then
         printf 'Correct the error above, or start only the database of RP: %s. Then run the restore again' "$(start_database_alone)"
     else
-        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s, then %s. See docs/rp-cut.md, section 7' \
-            "$(how stop)" "$(start_database_alone)" "$(how refresh)" "$(how update)"
+        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s%s, then %s. See docs/rp-cut.md, section 7' \
+            "$(how stop)" "$(start_database_alone)" "$(! grep -qxF 'demand rp' "$TEMP_DIR/owners" || printf '%s, then ' "$(how 'owner demand odoo --after-lost')")" \
+            "$(how refresh)" "$(how update)"
     fi
 }
 need_owner_odoo() {
@@ -1868,6 +1875,7 @@ WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1;
 SQL
         demand) cat <<'SQL' ;;
 SELECT jsonb_build_object('runs', (SELECT count(*) FROM rp.demand_run WHERE state = 'running'),
+    'requests', (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question'),
     'waiting', (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) - r.refused, 'refused', r.refused,
     'codes', (SELECT coalesce(jsonb_object_agg(c.code, c.count), '{}')
         FROM (SELECT coalesce(code, 'none') AS code, count(*) FROM rp.demand_outbox WHERE state = 'refused' GROUP BY 1) c),
@@ -1900,9 +1908,11 @@ WITH open AS (
         (SELECT count(*) FROM rp.forecast_outbox WHERE state = 'refused') AS refused
 ), changed AS (
     UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
-    WHERE domain = 'forecast' AND owner = 'rp' AND (SELECT runs + waiting + refused FROM open) = 0 RETURNING owner
+    WHERE domain = 'forecast' AND owner = 'rp' AND (SELECT runs + waiting + refused FROM open) = 0
+        AND NOT EXISTS (SELECT FROM rp.domain_owner WHERE domain = 'demand' AND owner = 'rp') RETURNING owner
 )
-SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'forecast'), 'nobody'), runs, waiting, refused FROM open;
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'forecast'), 'nobody'), runs, waiting, refused,
+    coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody') FROM open;
 SQL
     if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
 }
@@ -1910,45 +1920,129 @@ demand_back_text() {
     cat <<'SQL'
 BEGIN;
 SET LOCAL lock_timeout = '30s';
+LOCK TABLE rp.domain_owner IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE rp.demand_request, rp.demand_run, rp.demand_outbox IN SHARE ROW EXCLUSIVE MODE;
 WITH open AS (
     SELECT (SELECT count(*) FROM rp.demand_run WHERE state = 'running') AS runs,
+        (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question') AS requests,
         (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) AS waiting,
-        (SELECT count(*) FROM rp.demand_outbox WHERE state = 'refused') AS refused
+        (SELECT count(*) FROM rp.demand_outbox WHERE state = 'refused') AS refused,
+        (SELECT count(*) FROM rp.demand_run WHERE state = 'draft') AS drafts
 ), changed AS (
     UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
-    WHERE domain = 'demand' AND owner = 'rp' AND (SELECT runs + waiting FROM open) = 0 RETURNING owner
+    WHERE domain = 'demand' AND owner = 'rp' AND (SELECT runs + requests + waiting FROM open) = 0 RETURNING owner
 )
-SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody'), runs, waiting - refused, refused FROM open;
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody'),
+    runs, requests, waiting - refused, refused, drafts FROM open;
 SQL
     if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
 }
+demand_lost_text() {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '30s';
+LOCK TABLE rp.domain_owner IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE rp.demand_request, rp.demand_run, rp.demand_outbox, rp.demand_feed_batch, rp.demand_feed IN SHARE ROW EXCLUSIVE MODE;
+CREATE TEMP TABLE left_open ON COMMIT DROP AS
+SELECT (SELECT count(*) FROM rp.demand_run WHERE state IN ('draft', 'running')) AS runs,
+    (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question') AS requests,
+    (SELECT count(*) FROM rp.demand_outbox WHERE state IN ('waiting', 'sent', 'refused')) AS changes;
+UPDATE rp.demand_outbox SET state = 'replaced', ended_at = clock_timestamp(), code = NULL, detail = NULL,
+    body = CASE WHEN move IS NOT NULL THEN body END WHERE state IN ('waiting', 'sent', 'refused');
+UPDATE rp.demand_feed_batch SET state = 'refused', ended_at = clock_timestamp(), body = NULL, code = 'RP.LOST',
+    detail = 'The App took the demand history back without RP.' WHERE state = 'open';
+UPDATE rp.demand_feed SET missing = '{}' WHERE cardinality(missing) > 0;
+WITH changed AS (
+    UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp() WHERE domain = 'demand' AND owner = 'rp' RETURNING owner
+)
+SELECT (SELECT count(*) FROM changed), runs, requests, changes FROM left_open;
+SQL
+    if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
+}
+demand_records_text() {
+    cat <<'SQL'
+SET default_transaction_read_only = on;
+SET statement_timeout = '60s';
+SELECT json_build_object('table', 'demand_load', 'row', row_to_json(r)) FROM rp.demand_load r ORDER BY r.number;
+SELECT json_build_object('table', 'demand_run', 'row', row_to_json(r)) FROM rp.demand_run r ORDER BY r.number;
+SELECT json_build_object('table', 'demand_source', 'row', row_to_json(r)) FROM rp.demand_source r ORDER BY r.demand_of;
+SELECT json_build_object('table', 'demand_request', 'row', row_to_json(r)) FROM rp.demand_request r WHERE r.state = 'waiting' ORDER BY r.asked_at;
+SELECT json_build_object('table', 'demand_outbox', 'row', row_to_json(r), 'product', p.source_id, 'warehouse', w.source_id)
+FROM rp.demand_outbox r LEFT JOIN rp.part p ON (p.workspace_id, p.id) = (r.workspace_id, (r.body->>'part_id')::uuid)
+    LEFT JOIN rp.source_map w ON (w.workspace_id, w.entity, w.target_id) = (r.workspace_id, 'warehouse', (r.body->>'warehouse_id')::uuid)
+WHERE r.state IN ('waiting', 'sent', 'refused') ORDER BY r.id;
+SQL
+}
+keep_demand_records() {
+    ((DRY_RUN == 0)) || return 0
+    KEPT=$DEPLOY_DIR/reports/demand-records-$(date '+%Y%m%d-%H%M%S').jsonl
+    if ! demand_records_text | rp_sql rp > "$TEMP_DIR/records" || ! install -m 0600 -- "$TEMP_DIR/records" "$KEPT"; then
+        demand_stays 'The demand loads of RP could not be saved (above). RP keeps the demand history, and nothing was changed.'
+    fi
+}
+demand_stays() {
+    [[ -z $KEPT ]] || rm -f -- "${KEPT:?}"
+    die "$1"
+}
 give_demand_back() {
-    local found changed owner runs waiting refused
-    found=$(demand_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the demand history.'
-    read -r changed owner runs waiting refused <<< "$found"
-    [[ $owner == rp ]] || die "The owner of the demand history in the RP database is $owner, not rp. Nothing was changed"
+    local found changed owner runs requests waiting refused drafts
+    no_pages 'the demand history'
+    keep_demand_records
+    found=$(demand_back_text | rp_sql rp) || die "The RP database did not take the change, or did not answer (above). See the owner: $(how 'tool sql owner')"
+    read -r changed owner runs requests waiting refused drafts <<< "$found"
+    [[ $owner == rp ]] || demand_stays "The owner of the demand history in the RP database is $owner, not rp. Nothing was changed"
     [[ $changed == 1 ]] \
-        || die "RP has $runs demand loads that run, $waiting changes that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the demand history, and nothing was changed. See: $(how 'tool sql demand')"
+        || demand_stays "RP has $runs demand loads that run, $requests requests of users that wait, $waiting changes that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the demand history, and nothing was changed. See: $(how 'tool sql demand')"
     if ((DRY_RUN)); then
-        printf 'DRY-RUN: owner would give the demand history back to odoo in the RP database. Nothing was changed.\n'
+        printf 'DRY-RUN: owner would give the demand history back to odoo in the RP database. %s drafts of demand loads would not go to the App. Nothing was changed.\n' "$drafts"
         return 0
     fi
-    printf 'The owner of the demand history in the RP database is odoo now. RP takes no change of the demand history.\n'
+    printf 'The owner of the demand history in the RP database is odoo now. RP takes no change of the demand history. '
+    printf 'Its demand loads are saved in %s. %s of them are drafts, which do not go to the App: make them again there.\n' "$KEPT" "$drafts"
+}
+leave_lost_demand() {
+    local found changed runs requests changes
+    no_pages 'the demand history'
+    found=$(background) || die 'Docker does not answer. Nothing was changed.'
+    [[ -z $found ]] || die "The worker of RP runs, and it sends the old changes. First run $(how stop), then $(start_database_alone). Nothing was changed"
+    owners_in Odoo > "$TEMP_DIR/owners" || die 'The App does not say who owns the demand history (above). Nothing was changed.'
+    ! grep -qxF 'demand rp' "$TEMP_DIR/owners" \
+        || die "The App says that RP owns the demand history. First run: sudo bash rp-cut.sh back --domain demand --project $PROJECT --rp-lost. Nothing was changed"
+    owners_in RP > "$TEMP_DIR/owners" || die 'The RP database does not say who owns the demand history (above). Nothing was changed.'
+    if ! grep -qxF 'demand rp' "$TEMP_DIR/owners"; then
+        printf 'RP does not own the demand history. There is nothing to save. Next: %s\n' "$(how refresh)"
+        return 0
+    fi
+    keep_demand_records
+    found=$(demand_lost_text | rp_sql rp) || die "The RP database did not take the change, or did not answer (above). See the owner: $(how 'tool sql owner')${KEPT:+. The changes are saved in $KEPT}"
+    read -r changed runs requests changes <<< "$found"
+    [[ $changed == 1 ]] || demand_stays 'The RP database did not change the owner of the demand history. Nothing was changed'
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: owner would save and give up %s changes, %s open demand loads and %s requests of users that the App did not get. Nothing was changed.\n' "$changes" "$runs" "$requests"
+        return 0
+    fi
+    printf 'The App did not get %s changes, %s open demand loads and %s requests of users. They are saved in %s: ask the users for them. ' "$changes" "$runs" "$requests" "$KEPT"
+    printf 'The owner of the demand history in the RP database is odoo now. Next: %s, then %s\n' "$(how refresh)" "$(how update)"
+}
+no_pages() {
+    local pages
+    pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
+    [[ -z $pages ]] || die "The pages of RP are open, and a user can still change $1. Run: $(how 'api stop'). Nothing was changed"
 }
 cmd_owner() {
-    local pages found changed owner runs waiting refused LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    local found changed owner runs waiting refused demand LIMIT=(timeout -k 10 "$CALL_SECONDS")
     lock
     open_deployment
     database_runs || die "The database of the RP service does not run. Nothing was changed. Run: $(how update)"
     if [[ ${ARGS[0]} == demand ]]; then
-        give_demand_back
+        if ((AFTER_LOST)); then leave_lost_demand; else give_demand_back; fi
         return 0
     fi
-    pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
-    [[ -z $pages ]] || die "The pages of RP are open, and a user can still change a forecast. Run: $(how 'api stop'). Nothing was changed"
+    no_pages 'a forecast'
     found=$(give_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the forecasts.'
-    read -r changed owner runs waiting refused <<< "$found"
+    read -r changed owner runs waiting refused demand <<< "$found"
     [[ $owner == rp ]] || die "The owner of the forecasts in the RP database is $owner, not rp. Nothing was changed"
+    [[ $demand != rp ]] || die "RP owns the demand history too, and it can own it only together with the forecasts. First run: sudo bash rp-cut.sh back --domain demand --project $PROJECT. Nothing was changed"
     [[ $changed == 1 ]] \
         || die "RP has $runs open runs, $waiting rows that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the forecasts, and nothing was changed. See: $(how 'tool sql waiting')"
     if ((DRY_RUN)); then
@@ -1978,7 +2072,7 @@ tool_guard() {
 }
 tool_comparison() {
     local code=0 more=() tool=comparison
-    [[ $DOMAIN != demand ]] || tool=demand-comparison
+    [[ $DOMAIN != demand ]] || tool='demand-comparison'
     ((ONLY_LAST == 0)) || more=(--last)
     database_runs || die "The database of the RP service does not run. Run: $(how update)"
     run_tool "$tool" "${more[@]}" || code=$?
@@ -2353,6 +2447,7 @@ while (($#)); do
         --with-roll-lock) WITH_ROLL_LOCK=1; GIVEN+=("$1"); shift ;;
         --all) ALL_SETS=1; GIVEN+=("$1"); shift ;;
         --last) ONLY_LAST=1; GIVEN+=("$1"); shift ;;
+        --after-lost) AFTER_LOST=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
@@ -2379,7 +2474,8 @@ case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
     refresh) allowed --dry-run --timer --with-roll-lock --no-calculate --all ;;
     backup) allowed --dry-run --timer --with-roll-lock ;;
-    keys|stop|allow|timer|restore|gateway-key|adapter-key|alarms|api|owner) allowed --dry-run ;;
+    keys|stop|allow|timer|restore|gateway-key|adapter-key|alarms|api) allowed --dry-run ;;
+    owner) allowed --dry-run --after-lost ;;
     tool)
         case ${ARGS[0]:-} in
             guard) allowed --domain --wait --dry-run ;;
@@ -2407,6 +2503,7 @@ elif [[ $COMMAND == api ]]; then
 elif [[ $COMMAND == owner ]]; then
     [[ ${ARGS[*]} == 'forecast odoo' || ${ARGS[*]} == 'demand odoo' ]] \
         || usage_error 'owner only gives the domain forecast or demand back: owner forecast odoo, or owner demand odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
+    ((AFTER_LOST == 0)) || [[ ${ARGS[0]} == demand ]] || usage_error '--after-lost belongs to owner demand odoo'
 elif [[ $COMMAND == tool ]]; then
     case ${ARGS[*]} in
         'guard on'|'guard off'|'guard state')
