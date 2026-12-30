@@ -132,6 +132,9 @@ class ImageTest(unittest.TestCase):
         self.assertIn(commit, self.ok("build", commit, "--branch", "claude/tested", "--dry-run"))
         self.assertIn("is not on origin/claude/tested", self.refused("build", self.branch("claude/other"), "--branch", "claude/tested"))
         self.assertIn("Cannot read origin/claude/absent", self.refused("build", commit, "--branch", "claude/absent"))
+        self.git(self.repo, "checkout", "-q", "-B", "claude/tested", "origin/claude/tested")
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "not pushed")
+        self.assertIn("is not on origin/claude/tested", self.refused("build", "HEAD", "--branch", "claude/tested"))
         self.assertEqual(self.run_script("build", commit, "--branch", "--force").returncode, 2)
         self.assertEqual(self.calls(), [])
 
