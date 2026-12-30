@@ -56,6 +56,8 @@ class ImageTest(unittest.TestCase):
             shutil.copy(self.kit / "rp-service" / name, self.origin / "rp" / name)
         (self.origin / "rp" / "Dockerfile").write_text(DOCKERFILE)
         (self.origin / "rp" / "Dockerfile.dockerignore").write_text("**\n")
+        (self.origin / "rp" / "migrations").mkdir()
+        (self.origin / "rp" / "migrations" / "001_first.sql").write_text("SELECT 1;\n")
         self.first = self.commit("first")
         self.git(self.tmp, "clone", "-q", str(self.origin), str(self.repo))
 
@@ -117,34 +119,58 @@ class ImageTest(unittest.TestCase):
         self.assertIn("is not a commit", self.refused("build", "0" * 40))
         self.assertEqual(self.calls(), [])
 
-    def branch(self, name, *files):
+    def branch(self, name, **files):
         self.git(self.origin, "checkout", "-q", "-b", name, "master")
-        for file in files:
-            (self.origin / file).parent.mkdir(parents=True, exist_ok=True)
-            (self.origin / file).write_text(name)
+        for file, text in files.items():
+            target = self.origin / {"check": "rp/check.py", "table": "rp/migrations/002_table.sql", "attributes": ".gitattributes"}[file]
+            target.write_text(text)
         commit = self.commit(name)
         self.git(self.origin, "checkout", "-q", "master")
+        self.git(self.repo, "fetch", "-q", "origin")
         return commit
 
-    def test_a_tested_branch_without_a_migration_gives_a_release_before_its_merge(self):
-        commit = self.branch("claude/tested", "rp/check.py")
-        self.assertIn("is not on origin/master", self.refused("build", commit))
-        self.assertIn(commit, self.ok("build", commit, "--branch", "claude/tested", "--dry-run"))
-        self.assertIn("is not on origin/claude/tested", self.refused("build", self.branch("claude/other"), "--branch", "claude/tested"))
-        self.assertIn("Cannot read origin/claude/absent", self.refused("build", commit, "--branch", "claude/absent"))
-        self.git(self.repo, "checkout", "-q", "-B", "claude/tested", "origin/claude/tested")
-        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "not pushed")
-        self.assertIn("is not on origin/claude/tested", self.refused("build", "HEAD", "--branch", "claude/tested"))
-        self.assertEqual(self.run_script("build", commit, "--branch", "--force").returncode, 2)
+    def closed(self, message, *args):
+        self.assertIn(message, self.refused("build", *args))
         self.assertEqual(self.calls(), [])
 
-    def test_a_branch_with_a_migration_or_behind_master_waits_for_its_merge(self):
-        commit = self.branch("claude/table", "rp/migrations/002_table.sql")
-        self.assertIn("has other migrations than origin/master", self.refused("build", commit, "--branch", "claude/table"))
-        commit = self.branch("claude/behind", "rp/check.py")
+    def unpushed(self, branch):
+        self.git(self.repo, "checkout", "-q", "--detach", f"refs/remotes/origin/{branch}")
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "not pushed")
+        return self.git(self.repo, "rev-parse", "HEAD")
+
+    def test_a_tested_branch_without_a_migration_gives_a_release_before_its_merge(self):
+        commit = self.branch("claude/tested", check="1")
+        self.closed("is not on origin/master", commit)
+        self.assertIn(commit, self.ok("build", commit, "--branch", "claude/tested", "--dry-run"))
+        self.assertIn(f"RP_COMMIT={commit}", self.ok("build", commit, "--branch", "claude/tested"))
+        self.closed("is not on origin/claude/tested", self.branch("claude/other", check="2"), "--branch", "claude/tested")
+        self.closed("Cannot read origin/claude/absent", commit, "--branch", "claude/absent")
+        self.assertEqual(self.run_script("build", commit, "--branch", "--force").returncode, 2)
+
+    def test_a_commit_that_is_not_pushed_is_refused_also_behind_a_tag_with_the_name_of_the_branch(self):
+        self.branch("claude/tested", check="1")
+        commit = self.unpushed("claude/tested")
+        self.closed("is not on origin/claude/tested", commit, "--branch", "claude/tested")
+        self.git(self.repo, "tag", "origin/claude/tested", commit)
+        self.git(self.repo, "tag", "origin/master", commit)
+        self.closed("is not on origin/claude/tested", commit, "--branch", "claude/tested")
+        self.closed("is not on origin/master", commit)
+
+    def test_a_branch_with_another_migration_waits_for_its_merge(self):
+        for name, files in (("claude/table", {"table": "SELECT 2;\n"}), ("claude/bytes", {"attributes": "rp/migrations/001_first.sql text eol=crlf\n"})):
+            with self.subTest(name):
+                self.closed("has other migrations than origin/master", self.branch(name, **files), "--branch", name)
+
+    def test_a_branch_behind_master_waits_for_its_merge(self):
+        commit = self.branch("claude/behind", check="1")
         self.commit("second")
-        self.assertIn("does not hold origin/master", self.refused("build", commit, "--branch", "claude/behind"))
-        self.assertEqual(self.calls(), [])
+        self.closed("does not hold origin/master", commit, "--branch", "claude/behind")
+        self.closed("does not hold origin/master", self.first, "--branch", "master")
+
+    def test_a_folder_below_the_root_of_the_clone_is_refused(self):
+        commit = self.branch("claude/tested", check="1")
+        self.repo = self.repo / "rp"
+        self.closed("must be the root of the clone", commit, "--branch", "claude/tested")
 
     def test_a_new_commit_of_master_is_fetched(self):
         second = self.commit("second")

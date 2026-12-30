@@ -10,7 +10,7 @@ REPOSITORY=perodua-deploy.novutal.com/rp-service
 DATABASE=postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
 PLATFORM=linux/amd64
 APP_FILES="beside.yml beside.conf.template bootstrap.sql"
-COMMAND='' COMMIT='' SHA='' BRANCH=master DRY_RUN=0 WORK=''
+COMMAND='' COMMIT='' SHA='' BRANCH='' DRY_RUN=0 WORK=''
 
 usage() {
     cat <<HELP
@@ -57,14 +57,31 @@ take_lock() {
         || die 'Another run of rp-image.sh works on this Mac. Nothing was changed'
 }
 
+tip_of() {
+    app ls-remote --exit-code origin "refs/heads/$1" < /dev/null | awk -v ref="refs/heads/$1" '$2 == ref { print $1; found = 1 } END { exit !found }'
+}
+
+migrations() {
+    mkdir "$2"
+    app archive --format=tar "$1" rp/migrations | tar -x -C "$2" || die "The commit $1 has no rp/migrations"
+}
+
 check_commit() {
-    app fetch --quiet origin "+refs/heads/master:refs/remotes/origin/master" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" < /dev/null \
-        || die "Cannot read origin/$BRANCH of $REPO"
+    local master=refs/remotes/origin/master tip
+    if [ -z "$BRANCH" ]; then
+        app fetch --quiet origin master < /dev/null || die "Cannot read origin/master of $REPO"
+    else
+        [ -z "$(app rev-parse --show-prefix)" ] || die "--repo must be the root of the clone: $REPO"
+        master=$(tip_of master) && tip=$(tip_of "$BRANCH") || die "Cannot read origin/$BRANCH of $REPO"
+        app fetch --quiet origin refs/heads/master "refs/heads/$BRANCH" < /dev/null || die "Cannot read origin/$BRANCH of $REPO"
+    fi
     SHA=$(app rev-parse --verify --quiet "$COMMIT^{commit}") || die "$COMMIT is not a commit of $REPO"
-    app merge-base --is-ancestor "$SHA" "origin/$BRANCH" || die "The commit $SHA is not on origin/$BRANCH"
-    if [ "$BRANCH" != master ]; then
-        app merge-base --is-ancestor origin/master "$SHA" || die "The commit $SHA does not hold origin/master"
-        app diff --quiet origin/master "$SHA" -- rp/migrations || die "The commit $SHA has other migrations than origin/master: merge it first"
+    app merge-base --is-ancestor "$SHA" "${tip:-$master}" || die "The commit $SHA is not on origin/${BRANCH:-master}"
+    if [ -n "$BRANCH" ]; then
+        app merge-base --is-ancestor "$master" "$SHA" || die "The commit $SHA does not hold origin/master"
+        migrations "$master" "$WORK/migrations-master"
+        migrations "$SHA" "$WORK/migrations-commit"
+        diff -r "$WORK/migrations-master" "$WORK/migrations-commit" > /dev/null || die "The commit $SHA has other migrations than origin/master: merge it first"
     fi
     local file stage
     for file in $APP_FILES Dockerfile Dockerfile.dockerignore; do
