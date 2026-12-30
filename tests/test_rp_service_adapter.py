@@ -177,6 +177,7 @@ class Adapter(AdapterCase):
             (dict(script=self.make_kit("older", older)), "The release a1a1a1a1a1a1 has no adapter, and RP_ADAPTER_URL is set"),
             (dict(pins=""), "has no RP_ORACLE_QUERIES: nobody approved a query for this release"),
             (dict(pins="rp_pos_demand_norm"), "is not a list of queries with their digests"),
+            (dict(pins="," + QUERIES), "is not a list of queries with their digests"),
             (dict(adapters={}), f"RP_ADAPTER_URL={ADDRESS} names no running container of this server"),
             (dict(adapters={HOST: self.adapter(status="exited")}), "names no running container of this server"),
             (dict(adapters={HOST: self.adapter(networks=["app-uat_default", "app_default_2"])}), "is not in the network app_default of the App in"),
@@ -226,7 +227,7 @@ class Adapter(AdapterCase):
                 vars(self.server).update({name: good[name] for name in ("callers", "contract", "digests")} | changes)
                 found = self.refused(1, *self.update())
                 self.assertIn(message, found)
-                self.assertIn("The key was not saved (above), and the running service did not change.", found)
+                self.assertIn("The key of the Oracle adapter was not saved (above), and the running service did not change.", found)
                 self.assertEqual((self.files(), self.left(), self.actions("up")), (before, [], []))
         vars(self.server).update({name: good[name] for name in ("callers", "contract", "digests")})
         self.own.write_text("a key with a space and more than 32 characters")
@@ -279,6 +280,13 @@ class Adapter(AdapterCase):
                 self.assertIn(message, self.outputs[-1])
                 self.assertEqual((len(self.actions("up")), self.key_file().read_text(), self.values()["RP_ADAPTER_URL"]), (1, OWN + "\n", ADDRESS))
                 self.set_state(adapters=before["adapters"], adapter_address=before["adapter_address"])
+        self.own.write_text(NEXT)
+        self.ok("update", "--release", self.release)
+        self.assertIn("refuses the key that RP has (HTTP 401)", self.outputs[-1])
+        self.assertIn("The adapter has a new key, and it does not take RP with it (above). The saved key stays", self.outputs[-1])
+        self.assertEqual((len(self.actions("up")), self.key_file().read_text(), self.left()), (1, OWN + "\n", ["key"]))
+        self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+        self.own.write_text(OWN)
         self.server.digests = {}
         self.ok("update", "--release", self.release)
         self.assertIn("has no query rp_pos_demand_norm. RP reads nothing. status shows the reason", self.outputs[-1])
@@ -428,7 +436,7 @@ class Background(AdapterCase):
         self.deploy("update")
         self.on(RP_CHANGES="off", RP_JOBS="off")
         output = self.deploy_output("update")
-        self.assertIn("RP_CHANGES=off: this update stops the changes. RP then reads the changes of the App only with the refresh of the night", output)
+        self.assertIn("RP_CHANGES=off: this update stops the changes. The pages of RP then show the changes of the App after the next refresh", output)
         self.assertIn("RP_JOBS=off: this update stops the jobs. RP then starts no timed job", output)
         self.assertEqual(json.loads(self.state.read_text())["running"], ["db1", "api1", "web1", "worker1"])
         self.assertEqual({name for name in self.values() if "CHANGES" in name or "JOBS" in name}, set())

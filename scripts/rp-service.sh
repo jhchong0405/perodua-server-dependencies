@@ -64,7 +64,7 @@ RECORD=last-refresh BACKUPS=backups
 BACKUP_FILES=(about database.dump database.sql roles.sql rows)
 SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
-QUERIES='^(,?rp_[a-z0-9_]+:[0-9a-f]{64})+$'
+QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
 NO_CALCULATE=0 WITH_ROLL_LOCK=0 DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
 TEMP_DIR='' STAGE='' COPY='' LENT='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
@@ -131,8 +131,8 @@ update     The same on an installed service, with new images, settings or files.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
 status     The release, the address, the keys, the number of users, the worker, the
-           Oracle adapter, the open alarms, the last refresh, the last good backup, the timers, the
-           memory limits and the containers.
+           Oracle adapter, the open alarms, the last refresh, the last good backup,
+           the timers, the memory limits and the containers.
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
            while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, while
@@ -685,7 +685,7 @@ release_has() {
 effect_of() {
     case $1 in
         worker) echo 'RP then calculates no run and sends no forecast to the App' ;;
-        changes) echo 'RP then reads the changes of the App only with the refresh of the night' ;;
+        changes) echo 'The pages of RP then show the changes of the App after the next refresh' ;;
         jobs) echo 'RP then starts no timed job' ;;
     esac
 }
@@ -777,13 +777,14 @@ save_key() {
     folder=$(volume_folder "$volume") || folder=''
     [[ -d $folder ]] || die "The folder of the volume $name is not on this server. The key was not saved."
     LENT=$folder/.key.new
+    if rm -f -- "$LENT" && python3 "$CHECKS" "$volume-key" > "$LENT" && chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT" && chmod 0400 -- "$LENT" \
+        && "${2:-true}" && mv -f -- "$LENT" "$folder/key"; then
+        LENT=''
+        return 0
+    fi
     rm -f -- "$LENT"
-    python3 "$CHECKS" "$volume-key" > "$LENT" || die 'The key was not saved. A present key stays.'
-    chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT"
-    chmod 0400 -- "$LENT"
-    [[ -z ${2:-} ]] || "$2" || die 'The key was not saved (above), and the running service did not change.'
-    mv -f -- "$LENT" "$folder/key"
     LENT=''
+    return 1
 }
 same_adapter_key() {
     local folder
@@ -801,8 +802,13 @@ give_adapter_key() {
         fi
         return 0
     fi
-    save_key adapter new_key_good < "$ADAPTER_FILE"
-    printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+    if save_key adapter new_key_good < "$ADAPTER_FILE"; then
+        printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+    elif had_adapter; then
+        warn "The adapter has a new key, and it does not take RP with it (above). The saved key stays, and status shows if the adapter takes that one. Correct the adapter, then run: $(how adapter-key)"
+    else
+        die 'The key of the Oracle adapter was not saved (above), and the running service did not change.'
+    fi
 }
 drop_adapter_key() {
     local folder
@@ -1657,7 +1663,7 @@ cmd_gateway_key() {
         printf 'DRY-RUN: gateway-key would save the key in the volume %s_gateway. Nothing was changed.\n' "$PROJECT"
         return 0
     fi
-    save_key gateway
+    save_key gateway || die 'The key was not saved. A present key stays.'
     printf 'The key of the Gateway is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
 }
 
@@ -1672,7 +1678,7 @@ cmd_adapter_key() {
         printf 'DRY-RUN: adapter-key would take the key of RP from %s, prove it at %s, and save it in the volume %s_adapter. Nothing was changed.\n' "$found" "$RP_ADAPTER_URL" "$PROJECT"
         return 0
     fi
-    save_key adapter new_key_good < "$found"
+    save_key adapter new_key_good < "$found" || die 'The key was not saved (above). A present key stays.'
     printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it. RP uses it from its next question.\n' "$IMAGE_UID"
 }
 
