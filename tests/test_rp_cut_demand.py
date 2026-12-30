@@ -196,6 +196,15 @@ class Back(DemandCase):
         self.assertEqual(self.world()["rp"]["requests"], [])
         self.assertGreater(self.log().index("owner demand odoo"), self.log().index("tool comparison"))
 
+    def test_a_request_of_a_user_that_waits_keeps_the_demand_in_rp(self):
+        self.set("rp", requests=[0, 0] + [2] * 5000)
+        text = self.go("back", code=1, limits={"drain": 1})
+        self.assertIn("drain: FAILED", text)
+        self.assertIn("2 demand loads and requests of users are open in RP. Wait for their end on the page Demand Loads", text)
+        self.assertNotIn("owner demand odoo", self.log())
+        self.assertTrue(self.world()["rp"]["pages"])
+        self.assert_rp_owns()
+
     def test_rp_closes_only_after_odoo_said_that_nothing_is_open(self):
         older = "2026-12-15 10:00:00"
         self.set("odoo", late=[{}] * self.looks + [{"waiting": 1900}, {"waiting": 0, "reported_at": older}, {"missing": 1}, {"missing": 0}])
