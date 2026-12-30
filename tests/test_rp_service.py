@@ -149,7 +149,8 @@ with open(os.environ["FAKE_LOADS"], "a") as lock:
         entry["loads"] = "held"
 MARK = '{"schema": "rp.refresh-database/1", "live": "rp", "kind": "viewer", "run": "%s"}'
 CREATE = "CREATE DATABASE rp_restore TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8';\n"
-TOOLS = ("guard", "comparison", "proof")
+TOOLS = ("guard", "comparison", "proof", "demand-load")
+PROFILES = ("worker", "changes", "jobs")
 KEYS = {"perodua-rp": "running", "perodua-rp-uat": "running of the second"}
 IDS = {"perodua-rp": ["db1", "api1", "web1"], "perodua-rp-uat": ["db2", "api2", "web2"]}
 
@@ -266,8 +267,11 @@ elif args == ["info", "--format", "{{.DockerRootDir}}"]:
     out = "/var/lib/docker\n"
 elif args[:1] == ["compose"]:
     action = args[11:]
-    entry["worker"] = action[:2] == ["--profile", "worker"]
-    action = action[2:] if entry["worker"] else action
+    entry["profiles"] = []
+    while action[0] == "--profile" and action[1] in PROFILES:
+        entry["profiles"].append(action[1])
+        action = action[2:]
+    entry["worker"] = "worker" in entry["profiles"]
     entry["action"] = action
     entry["values"] = open(args[6]).read()
     if action == ["--profile", "refresh", "config", "--quiet"]:
@@ -278,13 +282,13 @@ elif args[:1] == ["compose"]:
             json.dump(state, open(path, "w"))
             time.sleep(50)
         if status == 0:
-            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + ["worker" + IDS[args[2]][0][-1]] * entry["worker"]
+            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + [name + IDS[args[2]][0][-1] for name in entry["profiles"]]
             state["halted"][args[2]] = []
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and action[4] == "refresh" and action[5] in TOOLS:
         out, state["once"], state["tool"], state["result"] = "run1\n", ["run1"], action[5:], state["tool_code"]
-        given = args[4] + "/reports/.proof-result.json"
-        if os.path.exists(given):
-            entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
+        for given in (args[4] + "/reports/.proof-result.json", args[4] + "/reports/.demand-queries.json"):
+            if os.path.exists(given):
+                entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
     elif action[:8] == ["run", "--detach", "--no-deps", "-T", "--entrypoint", "python", "refresh", "-c"]:
         values = dict(line.split("=", 1) for line in entry["values"].splitlines())
         source = {f"SOURCE_{name}": values[f"RP_SOURCE_{name}"] for name in ("HOST", "PORT", "USER", "DATABASE", "PASSWORD_FILE")}
@@ -327,9 +331,24 @@ elif args[:1] == ["ps"] and args[-1].startswith(PROJECT):
     found = state[KEYS[project]] + (state["halted"].get(project, []) if "--all" in args else [])
     wanted = tuple(a.rsplit("=", 1)[1] for a in args if a.startswith("label=com.docker.compose.service="))
     out = "".join(name + "\n" for name in found if not wanted or name.startswith(wanted))
-elif args[:2] == ["inspect", "--format"] and args[-1].startswith("worker"):
+elif args[:4] == ["inspect", "--type", "container", "--format"]:
+    one = state["adapters"].get(args[-1])
+    status = 0 if one else 1
+    if one and "State.Status" in args[4]:
+        out = " ".join([one["status"], *one["networks"]]) + "\n"
+    elif one:
+        out = "".join(line + "\n" for line in one["env" if ".Config.Env" in args[4] else "mounts"]) + "\n"
+elif args[:2] == ["exec", "-i"]:
+    place = f"{os.environ['FAKE_VOLUMES']}/{list(KEYS)[int(args[2][-1]) - 1]}_adapter/_data"
+    words = [word.replace("/run/rp/adapter", place) for word in args[args.index("-"):]]
+    words[2] = state["adapter_address"] or words[2]
+    asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
+elif args[:2] == ["inspect", "--format"] and args[-1].startswith(PROFILES):
     status = 0
-    life = "exited" if any(args[-1] in names for names in state["halted"].values()) else state["worker_status"]
+    now = state["worker_status"] if args[-1].startswith("worker") else state["other_status"].get(args[-1][:-1], "running")
+    life = "exited" if any(args[-1] in names for names in state["halted"].values()) else now
     out = life + (" 2026-12-27T05:00:00Z" if "StartedAt" in args[2] else "") + "\n"
 elif args[:2] == ["inspect", "--format"] and args[-1].startswith("odoo"):
     one, = (app for app in state["odoo"].values() if app["id"] == args[-1])
@@ -343,19 +362,19 @@ elif args[:2] == ["volume", "inspect"]:
     status = 0 if os.path.isdir(out.strip()) else 1
     out = "" if status else out
 elif args[:7] == ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint"]:
-    if state["no_module"]:
-        sys.stderr.write("/usr/bin/python: No module named rp.forecast.worker\n")
+    if state["no_module"] in (True, args[args.index("-m") + 1]):
+        sys.stderr.write("/usr/bin/python: No module named " + args[args.index("-m") + 1] + "\n")
         status = 1
 elif args[:3] == ["run", "--rm", "--init"]:
     volume, folder, _ = args[args.index("--volume") + 1].split(":")
     place = f"{os.environ['FAKE_VOLUMES']}/{volume}/_data"
     words = [word.replace(folder, place) for word in args[args.index("-"):]]
-    words[2] = state["gateway"] or words[2]
+    words[2] = state["gateway" if words[1] == "gateway-proof" else "adapter_address"] or words[2]
     asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
     out, status = asked.stdout, asked.returncode
     sys.stderr.write(asked.stderr)
 elif args[:2] == ["logs", "--timestamps"]:
-    out = "".join(line + "\n" for line in state["worker_log"])
+    out = "".join(line + "\n" for line in state["worker_log" if args[-1].startswith("worker") else "other_log"])
 elif args[:1] == ["start"]:
     for key, names in state["halted"].items():
         state[KEYS[key]] += [name for name in names if name in args]
@@ -561,12 +580,12 @@ class Files(unittest.TestCase):
         for name, digest in listed.items():
             self.assertEqual(hashlib.sha256((SOURCE / name).read_bytes()).hexdigest(), digest)
 
-    def test_only_the_web_container_has_a_port_and_only_refresh_and_the_worker_have_a_way_out(self):
+    def test_only_the_web_container_has_a_port_and_only_the_loads_and_the_background_have_a_way_out(self):
         text = (SOURCE / "service.yml").read_text()
         self.assertNotIn("ports:", text)
-        self.assertEqual((SOURCE / "beside.yml").read_text().count("ports:"), 1)
+        self.assertEqual((SOURCE / "beside.yml").read_text().count("    ports:\n"), 1)
         self.assertIn('  edge:\n    driver_opts:\n      com.docker.network.bridge.enable_ip_masquerade: "false"\n', text)
-        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (1, 1, 2))
+        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 2, 4))
         self.assertTrue(text.endswith("  app:\n    external: true\n    name: ${RP_APP_NETWORK:-none}\n"))
 
     def test_the_worker_starts_only_with_its_profile(self):
@@ -575,11 +594,13 @@ class Files(unittest.TestCase):
 
     def test_the_kernel_stops_this_service_before_the_app(self):
         text = (SOURCE / "service.yml").read_text()
-        blocks = dict(re.findall(r"(?m)^  (db|migrate|api|web|refresh|worker):\n((?:    .*\n)+)", text.split("\nnetworks:\n")[0]))
+        blocks = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n)+)", text.split("\nservices:\n")[1].split("\nnetworks:\n")[0] + "\n"))
         self.assertEqual({name for name, block in blocks.items() if "    oom_score_adj: 1000\n" in block},
-                         {"db", "migrate", "api", "web", "refresh", "worker"})
+                         {"db", "migrate", "api", "web", "refresh", "worker", "changes", "jobs"})
+        self.assertEqual({name: re.findall(r"    profiles: \[(\w+)\]\n", block) for name, block in blocks.items() if "profiles" in block},
+                         {name: [name] for name in ("refresh", "worker", "changes", "jobs")})
         for limit in ("cpus", "pids_limit"):
-            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker"})
+            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker", "changes", "jobs"})
 
 
 class Launch(unittest.TestCase):
@@ -612,7 +633,8 @@ class Launch(unittest.TestCase):
 
     def test_a_name_starts_its_module(self):
         for name, module in (("worker", "rp.forecast.worker"), ("guard", "tools.odoo_exit.domain_guard"),
-                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof")):
+                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof"),
+                             ("changes", "rp.interfaces.change_worker"), ("demand-load", "rp.interfaces.demand_load")):
             with self.subTest(name=name):
                 result = self.launch(name, "--last")
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
@@ -879,6 +901,7 @@ class ServiceCase(unittest.TestCase):
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
+            "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [],
             "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
@@ -2090,6 +2113,7 @@ class Worker(WorkerCase):
         status = self.ok("status")
         self.assertIn("Worker:   off\nGateway key: missing\n", status)
         self.assertIn("refresh 2g\n", status)
+        self.assertIn("Adapter:  off\nChanges:  off\nJobs:     off\n", status)
         self.assertNotIn("Alarms:", status)
 
     def test_an_update_starts_the_worker(self):

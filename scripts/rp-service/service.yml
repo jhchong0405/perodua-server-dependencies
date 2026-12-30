@@ -120,6 +120,44 @@ services:
     pids_limit: 100
     oom_score_adj: 1000
     logging: *logging
+  changes:
+    image: ${RP_REFRESH_IMAGE:?}
+    pull_policy: never
+    profiles: [changes]
+    entrypoint: ["python", "/run/rp/launch.py", "changes"]
+    environment:
+      SOURCE_HOST: ${RP_SOURCE_HOST:?}
+      SOURCE_PORT: ${RP_SOURCE_PORT:?}
+      SOURCE_USER: ${RP_SOURCE_USER:?}
+      SOURCE_DATABASE: ${RP_SOURCE_DATABASE:?}
+      SOURCE_PASSWORD_FILE: /run/source/db_password
+    volumes:
+      - type: bind
+        source: ./launch.py
+        target: /run/rp/launch.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RP_SOURCE_PASSWORD_FILE:?}
+        target: /run/source/db_password
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data, source]
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
+    logging: *logging
+  jobs:
+    image: ${RP_REFRESH_IMAGE:?}
+    pull_policy: never
+    profiles: [jobs]
+    networks: [source, app]
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
+    logging: *logging
 networks:
   edge:
     driver_opts:
