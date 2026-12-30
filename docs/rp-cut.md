@@ -275,15 +275,24 @@ load removes them. So first start only the database of RP, then load, and open t
 ```bash
 sudo docker compose --project-name P --project-directory /opt/P --env-file /opt/P/compose.env \
     --file /opt/P/beside.yml --file /opt/P/service.yml up --detach --no-deps db
+sudo bash rp-service.sh refresh --project P
+sudo bash rp-service.sh update --project P
+```
+
+For the domain `demand`, do these commands in place of those:
+
+```bash
+sudo docker compose --project-name P --project-directory /opt/P --env-file /opt/P/compose.env \
+    --file /opt/P/beside.yml --file /opt/P/service.yml up --detach --no-deps db
 sudo bash rp-service.sh owner demand odoo --after-lost --project P
 sudo bash rp-service.sh refresh --project P
 sudo bash rp-service.sh update --project P
 ```
 
-The second command is only for the domain `demand`. It saves the changes that Odoo did not get, the
-demand loads and the requests of the users in `/opt/P/reports/demand-records-TIME.jsonl`, and takes them
-out of the queue of RP. Without it the load refuses while such a change is there. Give the file to the users
-who own the demand history: they make these changes again in Odoo.
+The second command saves the changes that Odoo did not get, the demand loads and the requests of the users in
+`/opt/P/reports/demand-records-TIME.jsonl`, and takes them out of the queue of RP. Without it the load refuses
+while such a change is there. Give the file to the users who own the demand history: they make these changes
+again in Odoo.
 
 When Odoo owns the domain already and only RP says `rp`, there is nothing to bring back, and
 `back` refuses. Then do only step 1 and these last commands.

@@ -2834,19 +2834,23 @@ class Backups(ServiceCase):
     def test_the_way_after_the_loss_of_rp_opens_the_pages_after_the_refresh(self):
         self.loaded()
         name = self.backup()
-        self.set_state(odoo_owners=[["forecast", "odoo"]], rp_owners="forecast rp\n")
-        way = self.refused(1, "restore", name).partition("open the pages last: ")[2].partition(". See docs/")[0].split(", then ")
+        self.set_state(owner_row="1 0 0 4\n")
         part = (SOURCE.parents[1] / "docs/rp-cut.md").read_text().partition("RP still has its old owner record")[2].partition("## 8.")[0]
-        block = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").replace("/opt/P", str(self.dir)).replace(" --project P", "")
-        self.assertEqual(way[1:], [" ".join(line.split()).replace("name P ", f"name {PROJECT} ") for line in block.splitlines()])
-        seen = []
-        for command in way:
-            self.follow(command)
-            if "refresh" in command:
-                self.set_state(rp_owners="forecast odoo\n")
-            seen.append(self.runs())
-        self.assertEqual(seen, [[], ["db1"], ["db1"], ["db1", "api1", "web1"]])
-        self.ok("restore", name)
+        blocks = [text.partition("```")[0] for text in part.split("```bash\n")[1:]]
+        for domain, block, wanted in zip(("forecast", "demand"), blocks, ([], [["db1"]]), strict=True):
+            with self.subTest(domain=domain):
+                self.set_state(odoo_owners=[[domain, "odoo"]], rp_owners=f"{domain} rp\n")
+                way = self.refused(1, "restore", name).partition("open the pages last: ")[2].partition(". See docs/")[0].split(", then ")
+                block = block.replace("\\\n", " ").replace("/opt/P", str(self.dir)).replace(" --project P", "")
+                self.assertEqual(way[1:], [" ".join(line.split()).replace("name P ", f"name {PROJECT} ") for line in block.splitlines()])
+                seen = []
+                for command in way:
+                    self.follow(command)
+                    if "refresh" in command or "--after-lost" in command:
+                        self.set_state(rp_owners=f"{domain} odoo\n")
+                    seen.append(self.runs())
+                self.assertEqual(seen, [[], *wanted, ["db1"], ["db1"], ["db1", "api1", "web1"]])
+                self.ok("restore", name)
 
     def test_a_restore_goes_on_when_only_the_database_of_rp_starts(self):
         self.loaded()

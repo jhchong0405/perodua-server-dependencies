@@ -975,7 +975,7 @@ class Cases(Stage):
         commands = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").splitlines()
         changes = {
             "rp-service.sh update": dict(up=True, pages=True), "rp-service.sh api stop": dict(pages=False), "rp-service.sh api start": dict(pages=True),
-            "up --detach --no-deps db": dict(up=True, pages=False), "rp-service.sh owner demand odoo --after-lost": {},
+            "up --detach --no-deps db": dict(up=True, pages=False),
         }
         for command in commands:
             if "rp-service.sh refresh" in command:
