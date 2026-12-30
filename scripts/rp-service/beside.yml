@@ -123,12 +123,80 @@ services:
       RP_SOURCE_DSN: ${RP_SOURCE_DSN:-}
       RP_GATEWAY_URL: ${RP_GATEWAY_URL:-}
       RP_GATEWAY_KEY: /run/rp/gateway/key
+      RP_ADAPTER_URL: ${RP_ADAPTER_URL:-}
+      RP_ADAPTER_KEY: /run/rp/adapter/key
+      RP_IMPORT_ROOT: /imports
     volumes:
       - owner:/run/rp/owner:ro
       - app:/run/rp/app:ro
       - gateway:/run/rp/gateway:ro
+      - adapter:/run/rp/adapter:ro
+      - imports:/imports
     networks: [data, source]
     mem_limit: ${RP_WORKER_MEMORY:-1g}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  changes:
+    image: ${RP_REFRESH_IMAGE:-rp-beside-refresh:local}
+    build:
+      context: ..
+      dockerfile: rp/Dockerfile
+      target: refresh
+    profiles: [changes]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+        restart: true
+    entrypoint: ["python", "-m", "rp.interfaces.change_worker"]
+    environment:
+      RP_ADMIN_DSN: host=db dbname=rp user=rp_owner passfile=/run/rp/owner/pgpass
+      RP_DSN: host=db dbname=rp user=rp_app passfile=/run/rp/app/pgpass
+      RP_SOURCE_DSN: ${RP_SOURCE_DSN:-}
+    volumes:
+      - owner:/run/rp/owner:ro
+      - app:/run/rp/app:ro
+    networks: [data, source]
+    mem_limit: ${RP_CHANGES_MEMORY:-384m}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  jobs:
+    image: ${RP_REFRESH_IMAGE:-rp-beside-refresh:local}
+    build:
+      context: ..
+      dockerfile: rp/Dockerfile
+      target: refresh
+    profiles: [jobs]
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_started
+      migrate:
+        condition: service_completed_successfully
+        restart: true
+    entrypoint: ["python", "-m", "rp.interfaces.runner"]
+    environment:
+      RP_ADMIN_DSN: host=db dbname=rp user=rp_owner passfile=/run/rp/owner/pgpass
+      RP_DSN: host=db dbname=rp user=rp_app passfile=/run/rp/app/pgpass
+      RP_JOBS: ${RP_JOBS:-off}
+      RP_ADAPTER_URL: ${RP_ADAPTER_URL:-}
+      RP_ADAPTER_KEY: /run/rp/adapter/key
+    volumes:
+      - owner:/run/rp/owner:ro
+      - app:/run/rp/app:ro
+      - adapter:/run/rp/adapter:ro
+    networks: [data, source]
+    mem_limit: ${RP_JOBS_MEMORY:-384m}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=64m
@@ -162,6 +230,8 @@ volumes:
   owner:
   app:
   gateway:
+  adapter:
+  imports:
 networks:
   data:
     internal: true
