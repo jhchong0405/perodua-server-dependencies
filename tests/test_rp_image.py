@@ -117,6 +117,32 @@ class ImageTest(unittest.TestCase):
         self.assertIn("is not a commit", self.refused("build", "0" * 40))
         self.assertEqual(self.calls(), [])
 
+    def branch(self, name, *files):
+        self.git(self.origin, "checkout", "-q", "-b", name, "master")
+        for file in files:
+            (self.origin / file).parent.mkdir(parents=True, exist_ok=True)
+            (self.origin / file).write_text(name)
+        commit = self.commit(name)
+        self.git(self.origin, "checkout", "-q", "master")
+        return commit
+
+    def test_a_tested_branch_without_a_migration_gives_a_release_before_its_merge(self):
+        commit = self.branch("claude/tested", "rp/check.py")
+        self.assertIn("is not on origin/master", self.refused("build", commit))
+        self.assertIn(commit, self.ok("build", commit, "--branch", "claude/tested", "--dry-run"))
+        self.assertIn("is not on origin/claude/tested", self.refused("build", self.branch("claude/other"), "--branch", "claude/tested"))
+        self.assertIn("Cannot read origin/claude/absent", self.refused("build", commit, "--branch", "claude/absent"))
+        self.assertEqual(self.run_script("build", commit, "--branch", "--force").returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_branch_with_a_migration_or_behind_master_waits_for_its_merge(self):
+        commit = self.branch("claude/table", "rp/migrations/002_table.sql")
+        self.assertIn("has other migrations than origin/master", self.refused("build", commit, "--branch", "claude/table"))
+        commit = self.branch("claude/behind", "rp/check.py")
+        self.commit("second")
+        self.assertIn("does not hold origin/master", self.refused("build", commit, "--branch", "claude/behind"))
+        self.assertEqual(self.calls(), [])
+
     def test_a_new_commit_of_master_is_fetched(self):
         second = self.commit("second")
         self.assertIn(second, self.ok("build", second, "--dry-run"))

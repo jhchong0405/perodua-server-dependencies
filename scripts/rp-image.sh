@@ -10,13 +10,13 @@ REPOSITORY=perodua-deploy.novutal.com/rp-service
 DATABASE=postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
 PLATFORM=linux/amd64
 APP_FILES="beside.yml beside.conf.template bootstrap.sql"
-COMMAND='' COMMIT='' SHA='' DRY_RUN=0 WORK=''
+COMMAND='' COMMIT='' SHA='' BRANCH=master DRY_RUN=0 WORK=''
 
 usage() {
     cat <<HELP
 Usage, on the Mac:
-       bash rp-image.sh build COMMIT [--repo DIR] [--dry-run]
-       bash rp-image.sh files COMMIT [--repo DIR] [--dry-run]
+       bash rp-image.sh build COMMIT [--branch NAME] [--repo DIR] [--dry-run]
+       bash rp-image.sh files COMMIT [--branch NAME] [--repo DIR] [--dry-run]
 
 build      Builds the images of the RP service for $PLATFORM from a commit of the
            application that is on origin/master: the stages application and refresh
@@ -29,6 +29,10 @@ files      Copies rp/beside.yml, rp/beside.conf.template and rp/bootstrap.sql of
            the commit into rp-service/, writes their hashes to files.sha256 and
            the commit without images to release.env. Commit the result, then run
            build.
+--branch   Takes a commit of the pushed branch NAME that is not on origin/master
+           yet, for a tested release that does not wait for its merge. The commit
+           must hold origin/master and have the same files in rp/migrations: a
+           migration that changes later would stop each following release.
 --repo     The clone of the application (default ~/Desktop/perodua). Only git
            objects are read from it, never its working files.
 --dry-run  Makes all checks and prints what the command would do. It builds,
@@ -54,9 +58,14 @@ take_lock() {
 }
 
 check_commit() {
-    app fetch --quiet origin master < /dev/null || die "Cannot read origin/master of $REPO"
+    app fetch --quiet origin "+refs/heads/master:refs/remotes/origin/master" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" < /dev/null \
+        || die "Cannot read origin/$BRANCH of $REPO"
     SHA=$(app rev-parse --verify --quiet "$COMMIT^{commit}") || die "$COMMIT is not a commit of $REPO"
-    app merge-base --is-ancestor "$SHA" origin/master || die "The commit $SHA is not on origin/master"
+    app merge-base --is-ancestor "$SHA" "origin/$BRANCH" || die "The commit $SHA is not on origin/$BRANCH"
+    if [ "$BRANCH" != master ]; then
+        app merge-base --is-ancestor origin/master "$SHA" || die "The commit $SHA does not hold origin/master"
+        app diff --quiet origin/master "$SHA" -- rp/migrations || die "The commit $SHA has other migrations than origin/master: merge it first"
+    fi
     local file stage
     for file in $APP_FILES Dockerfile Dockerfile.dockerignore; do
         app cat-file -e "$SHA:rp/$file" 2> /dev/null || die "The commit $SHA has no rp/$file"
@@ -148,6 +157,9 @@ case $COMMAND in
 esac
 while [ $# -gt 0 ]; do
     case $1 in
+        --branch) [ $# -ge 2 ] || usage_error 'Missing value for --branch'
+                  [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $2 != *..* ]] || usage_error 'Give the name of a branch'
+                  BRANCH=$2; shift 2 ;;
         --repo) [ $# -ge 2 ] || usage_error 'Missing value for --repo'; REPO=$2; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
