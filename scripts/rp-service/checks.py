@@ -16,10 +16,15 @@ checks.py rows                    (the data of pg_restore on the standard input)
 checks.py roles FILE [ROLE]...    (the roles that the server has)
 checks.py gateway-key             (one line login:password on the standard input)
 checks.py gateway-proof URL FILE  (the address of the Gateway and the saved key)
+checks.py adapter-key             (one line with the key of the Oracle adapter on the standard input)
+checks.py adapter-proof URL FILE QUERIES [oracle]
+checks.py queries hq|rppc QUERIES (the approved queries of one kind of demand load)
 checks.py owners                  (the owner of each domain in the App, in the container refresh)
+checks.py left-out NAMES OWNED      (in the refresh image: the page sets that a load leaves out, the domains of RP)
+checks.py left-out-text FOLDER NAMES (the folder of the reports)
 checks.py alarms-since FILE
 checks.py alarms-text FILE
-checks.py alarms FILE NEW STATE LOG COMPARISON
+checks.py alarms FILE NEW STATE LOG COMPARISON [KIT]
 """
 KEY_FILE_LIMIT = 64 * 1024
 KEY_BITS = 2048
@@ -45,10 +50,30 @@ NO_BATCH_CODE = "GATEWAY.BATCH_NOT_FOUND"
 REFUSED = 401
 ANSWER_SECONDS = 30
 ANSWER_LIMIT = 64 * 1024
+VERSION_LIMIT = 4 * 1024 * 1024
+ADAPTER_KEY = re.compile(r"[\x21-\x7e]{32,}")
+READS = "oracle-direct/1"
+UNAPPROVED = 5
+CHANNELS = ("norm", "stkmon", "camp")
+DEMAND = {"hq": "rp_pos_demand_", "rppc": "rp_pos_demand_centre_"}
+LOCKED = (
+    "Do not ask again, and do not start the adapter again: after three refused logins"
+    " the account is locked, and only the database administrator of the client opens it."
+)
 OWNERS = "public.perodua_domain_owner"
+NEEDED = {
+    "forecast": {
+        "planning": "it has the forecast runs of the App, and the check of a refresh stops without it",
+        "partners": "a calculation reads the company of a supplier contact in it",
+    },
+    "demand": {"parts": "the page Transfer Demand History shows its part supersessions"},
+    "seasons": {},
+}
+SWAPPED = "swapped"
+OWNED = {"": "RP owns", "+": "RP has the pages of", "?": "There is no answer who owns"}
 ALARMS = "rp.alarms/1"
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
-ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+)(?:: ?(.*))?")
+ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+(?: [A-Z]+)*)(?:: ?(.*))?")
 SECOND = len("2026-01-01T00:00:00")
 EVENTS = ("ROW", "DECISION", "APPLY")
 COMPARED = ("DIFFERENT", "UNKNOWN")
@@ -62,6 +87,10 @@ EMPTY = (
     " and a value with only rp removes them. Give the full present value,"
     " or {} when the hub must have no other client."
 )
+
+
+class Unapproved(ValueError):
+    pass
 
 
 def single(items):
@@ -220,34 +249,43 @@ def roles(path, present):
     return "\n".join(wanted)
 
 
-def gateway_key(stream):
+def one_line(stream, form, problem):
     data = stream.read(ACCOUNT_LIMIT + 1)
     try:
         lines = data.decode().splitlines()
     except UnicodeDecodeError:
         lines = []
-    if len(data) > ACCOUNT_LIMIT or len(lines) != 1 or not ACCOUNT.fullmatch(lines[0]):
-        raise ValueError("The input is not one line login:password.")
+    if len(data) > ACCOUNT_LIMIT or len(lines) != 1 or not form.fullmatch(lines[0]):
+        raise ValueError(problem)
     return lines[0]
 
 
-def gateway_answer(root, account):
+def gateway_key(stream):
+    return one_line(stream, ACCOUNT, "The input is not one line login:password.")
+
+
+def asked(name, root, path, sign_in, limit):
     place = urlsplit(root)
-    sign_in = "Basic " + base64.b64encode(account.encode()).decode()
     connection = HTTPConnection(place.hostname, place.port, timeout=ANSWER_SECONDS)
     try:
-        connection.request("GET", place.path + NO_BATCH, headers={"Accept": "application/json", "Authorization": sign_in})
+        connection.request("GET", place.path + path, headers={"Accept": "application/json", "Authorization": sign_in})
         reply = connection.getresponse()
-        text = reply.read(ANSWER_LIMIT)
+        text = reply.read(limit)
     except (OSError, HTTPException) as error:
-        raise ValueError(f"The Gateway at {root} does not answer ({type(error).__name__}).") from error
+        raise ValueError(f"The {name} at {root} does not answer ({type(error).__name__}).") from error
     finally:
         connection.close()
     try:
         found = json.loads(text)
     except ValueError:
         found = None
-    return reply.status, found.get("code") if isinstance(found, dict) else None
+    return reply.status, found if isinstance(found, dict) else {}
+
+
+def gateway_answer(root, account):
+    sign_in = "Basic " + base64.b64encode(account.encode()).decode()
+    status, found = asked("Gateway", root, NO_BATCH, sign_in, ANSWER_LIMIT)
+    return status, found.get("code")
 
 
 def gateway_proof(root, path):
@@ -264,6 +302,64 @@ def gateway_proof(root, path):
     if status != REFUSED:
         raise ValueError(f"The Gateway at {root} does not refuse a wrong key of {login}: it answers HTTP {status}.")
     return f"Odoo takes the saved key of {login} and refuses a wrong key."
+
+
+def adapter_key(stream):
+    return one_line(stream, ADAPTER_KEY, "The key of the adapter is not one line of 32 or more characters without a space.")
+
+
+def approved(text):
+    return dict(item.split(":") for item in text.split(","))
+
+
+def queries(kind, text):
+    names, known = [DEMAND[kind] + channel for channel in CHANNELS], approved(text)
+    if missing := [name for name in names if name not in known]:
+        raise ValueError("The release approves no query " + ", ".join(missing) + ".")
+    return json.dumps({name: known[name] for name in names}, sort_keys=True)
+
+
+def named_queries(root, version, text):
+    there = {row["name"]: str(row.get("sqlSha256")) for row in version.get("datasets") or ()}
+    for name, digest in approved(text).items():
+        if name not in there:
+            raise Unapproved(f"The adapter at {root} has no query {name}. RP reads nothing.")
+        if there[name] != digest:
+            raise Unapproved(
+                f"The query {name} of the adapter at {root} is not the approved one:"
+                f" {there[name][:12]} in place of {digest[:12]}. RP reads nothing before a release approves it."
+            )
+    return len(approved(text))
+
+
+def opened(root, sign_in):
+    status, found = asked("adapter", root, "/v1/health", sign_in, ANSWER_LIMIT)
+    if found.get("status") == "login_refused":
+        raise ValueError(
+            f"Oracle refused the login of the adapter ({found.get('oracleCode')}, {found.get('refusedAt')}). {LOCKED}"
+        )
+    if status != 200 or found.get("status") != "ok":
+        raise ValueError(f"The adapter at {root} does not open Oracle: HTTP {status} {found.get('status') or 'without a status'}.")
+    return f" Oracle opens: the database is {found['database']}."
+
+
+def adapter_proof(root, path, wanted, more=None):
+    with open(path, "rb") as file:
+        sign_in = "Bearer " + adapter_key(file)
+    status, version = asked("adapter", root, "/v1/version", sign_in, VERSION_LIMIT)
+    if status == REFUSED:
+        raise ValueError(f"The adapter at {root} refuses the key that RP has (HTTP {status}).")
+    if status != 200 or version.get("contract") != READS:
+        raise ValueError(f"The adapter at {root} answers HTTP {status} {version.get('contract') or 'without a contract'}, in place of HTTP 200 {READS}.")
+    writes = version.get("writes") or {}
+    if writes.get("caller") != CLIENT:
+        raise ValueError(f"The adapter at {root} knows this key as the key of another system, not of RP.")
+    count = named_queries(root, version, wanted)
+    said = (
+        f"The adapter {version.get('adapter')} knows the key of RP and has the {count} approved queries."
+        f" RP may write to: {', '.join(writes.get('targets') or ()) or 'nothing'}."
+    )
+    return said + (opened(root, sign_in) if more else "")
 
 
 def owners():
@@ -285,6 +381,55 @@ def owners():
     except psycopg.Error as error:
         raise ValueError(f"The database of the App does not say who owns each domain: {error}") from error
     return "\n".join(f"{domain} {owner}" for domain, owner in found) or None
+
+
+def without_need(domains, names):
+    absent = {name: {name} for name in names}
+    for domain in domains:
+        lost = [need for need in domain.needs if need in absent]
+        if domain.name not in absent and lost:
+            absent[domain.name] = set().union(*(absent[need] for need in lost))
+    return absent
+
+
+def left_out(given, owned):
+    from tools.odoo_exit import carry
+
+    names = list(dict.fromkeys(given.split()))
+    if unknown := [name for name in names if name not in carry.ORDER]:
+        raise ValueError(f"This release has no page set {', '.join(unknown)}. Its page sets are: {' '.join(carry.ORDER)}.")
+    absent = without_need(carry.find(), names)
+    for mark in owned.split():
+        owner = mark.rstrip("+?")
+        said = f"{OWNED[mark.removeprefix(owner)]} {owner}"
+        if owner not in NEEDED:
+            raise ValueError(f"{said}, and this kit does not know the page sets that it needs. Use an empty RP_REFRESH_WITHOUT.")
+        for name, reason in NEEDED[owner].items():
+            if name in absent:
+                cause = " ".join(sorted(absent[name], key=carry.ORDER.index))
+                raise ValueError(f"{said}, and {owner} needs the page set {name}: {reason}. Take {cause} out of the setting.")
+    others = [name for name in absent if name not in names]
+    return " ".join(names) + (f", and so also {' '.join(others)}" if others else "")
+
+
+def loaded_domains(folder):
+    for name in ("last.json", "last.good.json"):
+        try:
+            found = json.loads((Path(folder) / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(found, dict) and found.get("state") == SWAPPED:
+            return (found.get("documents") or {}).get("domains") or {}
+    return {}
+
+
+def left_out_text(folder, given):
+    names, domains = given.split(), loaded_domains(folder)
+    there = [name for name, entry in domains.items() if entry.get("state") == "off"]
+    if domains and set(there) != {name for name in names if name in domains}:
+        now = f"The running data is without {' '.join(there)}." if there else "The running data has all page sets."
+        return f"{' '.join(names) or 'nothing'}, from the next refresh on. {now}"
+    return " ".join(names) or None
 
 
 def alarm_file(path):
@@ -333,7 +478,7 @@ def hear(board, lines):
     return events
 
 
-def judge(before, state, lines, compared, now):
+def judge(before, state, lines, compared, now, kit=()):
     time = now.strftime(CLOCK)
     board = Board(before.get("open", ()))
     after = before.get("read_to", "")
@@ -350,6 +495,11 @@ def judge(before, state, lines, compared, now):
         board.stop(*WORKER)
     elif state != "busy":
         board.start(*WORKER, f"The container of the worker does not run ({state}).", time)
+    for code, text in kit:
+        if text:
+            board.start("kit", code, text, time)
+        else:
+            board.stop("kit", code)
     for (name, code), item in list(board.open.items()):
         old = now - datetime.strptime(item["told"], CLOCK) >= REPEATED
         if state == "off" or state == "running" and old and code not in COMPARED:
@@ -365,13 +515,14 @@ def judge(before, state, lines, compared, now):
     }, board.told
 
 
-def alarms(path, target, state, log, compared):
+def alarms(path, target, state, log, compared, kit=os.devnull):
     found, told = judge(
         alarm_file(path),
         state,
         Path(log).read_text(errors="replace").splitlines(),
         json.loads(Path(compared).read_text() or "{}"),
         datetime.now().astimezone(),
+        [line.split(" ", 1) for line in Path(kit).read_text().splitlines()],
     )
     Path(target).write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
     return "\n".join(told) or None
@@ -401,13 +552,23 @@ def main(arguments):
         return gateway_key(sys.stdin.buffer)
     if len(arguments) == 3 and arguments[0] == "gateway-proof":
         return gateway_proof(*arguments[1:])
+    if arguments == ["adapter-key"]:
+        return adapter_key(sys.stdin.buffer)
+    if len(arguments) == 4 and arguments[0] == "adapter-proof" or len(arguments) == 5 and arguments[::4] == ["adapter-proof", "oracle"]:
+        return adapter_proof(*arguments[1:])
+    if len(arguments) == 3 and arguments[0] == "queries" and arguments[1] in DEMAND:
+        return queries(*arguments[1:])
     if arguments == ["owners"]:
         return owners()
+    if len(arguments) == 3 and arguments[0] == "left-out":
+        return left_out(*arguments[1:])
+    if len(arguments) == 3 and arguments[0] == "left-out-text":
+        return left_out_text(*arguments[1:])
     if len(arguments) == 2 and arguments[0] == "alarms-since":
         return alarm_file(arguments[1]).get("read_to") or None
     if len(arguments) == 2 and arguments[0] == "alarms-text":
         return alarms_text(arguments[1])
-    if len(arguments) == 6 and arguments[0] == "alarms":
+    if len(arguments) in (6, 7) and arguments[0] == "alarms":
         return alarms(*arguments[1:])
     sys.stderr.write(USAGE)
     raise SystemExit(2)
@@ -417,5 +578,8 @@ if __name__ == "__main__":
     try:
         if (answer := main(sys.argv[1:])) is not None:
             print(answer)
+    except Unapproved as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(UNAPPROVED)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         sys.exit(f"ERROR: {error}")

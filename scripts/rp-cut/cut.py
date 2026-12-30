@@ -332,7 +332,7 @@ def point_disk(job):
 def point_memory(job):
     lines = (calls.ROOT / "proc/meminfo").read_text().splitlines()
     free = next(int(line.split()[1]) * 1024 for line in lines if line.startswith("MemAvailable:"))
-    need = rules.size(job.settings.get("RP_REFRESH_MEMORY", "2g")) + MEMORY_ROOM
+    need = rules.size(job.settings.get("RP_REFRESH_MEMORY", "3g")) + MEMORY_ROOM
     text = f"{free // rules.MEGABYTE} MB available, {need // rules.MEGABYTE} MB necessary"
     if free < need:
         raise Wrong(text)

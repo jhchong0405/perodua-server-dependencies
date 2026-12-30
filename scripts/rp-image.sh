@@ -27,7 +27,9 @@ build      Builds the images of the RP service for $PLATFORM from a commit of th
            application in rp-service/ are not those of the commit.
 files      Copies rp/beside.yml, rp/beside.conf.template and rp/bootstrap.sql of
            the commit into rp-service/, writes their hashes to files.sha256 and
-           the commit without images to release.env. Commit the result, then run
+           the commit without images to release.env. RP_ORACLE_QUERIES in that file
+           has the digest of each demand query in the Oracle adapter of the commit:
+           RP reads Oracle only with these queries. Commit the result, then run
            build.
 --branch   Takes a commit of the pushed branch NAME that is not on origin/master
            yet, for a tested release that does not wait for its merge. The commit
@@ -88,6 +90,27 @@ check_commit() {
     done
 }
 
+queries() {
+    local folder=integrations/iss_oracle_adapter/iss_oracle_adapter found
+    mkdir -p "$WORK/adapter"
+    app archive --format=tar "$SHA" "$folder" 2> /dev/null | tar -x -C "$WORK/adapter" 2> /dev/null || die "The commit $SHA has no Oracle adapter"
+    found=$(python3 -I -B - "$WORK/adapter/$folder" 2> "$WORK/queries.log" <<'READ'
+import sys
+from importlib import import_module
+from types import ModuleType
+
+package = ModuleType("adapter")
+package.__path__ = [sys.argv[1]]
+sys.modules["adapter"] = package
+link = import_module("adapter.db_config").DEFAULT_DB_LINK_EBS
+catalog = import_module("adapter.rp_datasets").RpCatalog(link)
+names = [f"rp_pos_demand_{kind}{channel}" for kind in ("", "centre_") for channel in ("norm", "stkmon", "camp")]
+print(",".join(f"{name}:{catalog.sha256(name)}" for name in names))
+READ
+) || die "The demand queries of $SHA cannot be read: $(tail -n 1 "$WORK/queries.log")"
+    printf 'RP_ORACLE_QUERIES=%s\n' "$found"
+}
+
 different_files() {
     local file
     for file in $APP_FILES; do
@@ -106,6 +129,7 @@ cmd_files() {
     for file in $APP_FILES; do app show "$SHA:rp/$file" > "$WORK/$file"; done
     (cd -- "$WORK" && for file in $APP_FILES; do printf '%s  %s\n' "$(hash_of < "$file")" "$file"; done > files.sha256)
     printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=\nRP_REFRESH_IMAGE=\nRP_DB_IMAGE=\n' "$SHA" > "$WORK/release.env"
+    queries >> "$WORK/release.env"
     for file in $APP_FILES files.sha256 release.env; do cp -- "$WORK/$file" "$KIT_DIR/$file"; done
     printf 'The files of %s are in %s. Changed: %s\n' "$SHA" "$KIT_DIR" "${changed:-none}"
 }
@@ -144,6 +168,7 @@ cmd_build() {
         printf 'Nothing was built or pushed.\n'
         return 0
     fi
+    queries > "$WORK/queries"
     docker info > /dev/null 2>&1 < /dev/null || die 'Docker does not answer on this Mac'
     mkdir "$WORK/source" "$WORK/database"
     app archive --format=tar "$SHA" | tar -x -C "$WORK/source"
@@ -158,6 +183,7 @@ cmd_build() {
     database=$(push "$tag-db")
     printf 'Put these lines into %s:\n' "$KIT_DIR/release.env" >&2
     printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=%s\nRP_REFRESH_IMAGE=%s\nRP_DB_IMAGE=%s\n' "$SHA" "$service" "$refresh" "$database"
+    cat -- "$WORK/queries"
 }
 
 COMMAND=${1:-}

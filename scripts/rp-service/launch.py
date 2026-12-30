@@ -11,6 +11,8 @@ NAMED = {
     "guard": "tools.odoo_exit.domain_guard",
     "comparison": "rp.forecast.comparison",
     "proof": "rp.forecast.proof",
+    "changes": "rp.interfaces.change_worker",
+    "demand-load": "rp.interfaces.demand_load",
 }
 
 
