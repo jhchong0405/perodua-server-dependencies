@@ -24,7 +24,7 @@ checks.py left-out NAMES OWNED      (in the refresh image: the page sets that a 
 checks.py left-out-text FOLDER NAMES (the folder of the reports)
 checks.py alarms-since FILE
 checks.py alarms-text FILE
-checks.py alarms FILE NEW STATE LOG COMPARISON [KIT]
+checks.py alarms FILE NEW STATE LOG COMPARISON [KIT [DEMAND]]
 """
 KEY_FILE_LIMIT = 64 * 1024
 KEY_BITS = 2048
@@ -77,7 +77,7 @@ ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+(?: [A-Z]+)*)(
 SECOND = len("2026-01-01T00:00:00")
 EVENTS = ("ROW", "DECISION", "APPLY")
 COMPARED = ("DIFFERENT", "UNKNOWN")
-FEED = "forecast-feed"
+FEED, DEMAND_FEED = "forecast-feed", "demand-feed"
 WORKER = ("kit", "WORKER")
 EVENTS_KEPT = 20
 REPEATED = timedelta(hours=2)
@@ -478,19 +478,24 @@ def hear(board, lines):
     return events
 
 
-def judge(before, state, lines, compared, now, kit=()):
+def compare_alarms(board, name, compared, time):
+    texts = compared.get("alarms") or {}
+    for code in COMPARED:
+        if code in texts:
+            board.start(name, code, texts[code], time)
+        else:
+            board.stop(name, code)
+
+
+def judge(before, state, lines, compared, now, kit=(), demand=None):
     time = now.strftime(CLOCK)
     board = Board(before.get("open", ()))
     after = before.get("read_to", "")
     fresh = [line for line in lines if STAMP.match(line) and line.split(" ", 1)[0] > after]
     events = hear(board, fresh)
-    if compared is not None:
-        texts = compared.get("alarms") or {}
-        for code in COMPARED:
-            if code in texts:
-                board.start(FEED, code, texts[code], time)
-            else:
-                board.stop(FEED, code)
+    for name, found in ((FEED, compared), (DEMAND_FEED, demand)):
+        if found is not None:
+            compare_alarms(board, name, found, time)
     if state in ("off", "running"):
         board.stop(*WORKER)
     elif state != "busy":
@@ -510,19 +515,25 @@ def judge(before, state, lines, compared, now, kit=()):
         "read_to": max([after, *(line.split(" ", 1)[0] for line in fresh)]),
         "worker": state,
         "comparison": before.get("comparison") if compared is None else compared,
+        **({"demand": kept} if (kept := before.get("demand") if demand is None else demand) else {}),
         "open": list(board.open.values()),
         "events": [*before.get("events", ()), *events][-EVENTS_KEPT:],
     }, board.told
 
 
-def alarms(path, target, state, log, compared, kit=os.devnull):
+def answered(path):
+    return json.loads(Path(path).read_text() or "{}")
+
+
+def alarms(path, target, state, log, compared, kit=os.devnull, demand=None):
     found, told = judge(
         alarm_file(path),
         state,
         Path(log).read_text(errors="replace").splitlines(),
-        json.loads(Path(compared).read_text() or "{}"),
+        answered(compared),
         datetime.now().astimezone(),
         [line.split(" ", 1) for line in Path(kit).read_text().splitlines()],
+        answered(demand) if demand else None,
     )
     Path(target).write_text(json.dumps(found, indent=1, ensure_ascii=False) + "\n")
     return "\n".join(told) or None
@@ -568,7 +579,7 @@ def main(arguments):
         return alarm_file(arguments[1]).get("read_to") or None
     if len(arguments) == 2 and arguments[0] == "alarms-text":
         return alarms_text(arguments[1])
-    if len(arguments) in (6, 7) and arguments[0] == "alarms":
+    if len(arguments) in (6, 7, 8) and arguments[0] == "alarms":
         return alarms(*arguments[1:])
     sys.stderr.write(USAGE)
     raise SystemExit(2)

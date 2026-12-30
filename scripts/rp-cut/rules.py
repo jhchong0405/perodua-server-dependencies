@@ -26,8 +26,17 @@ DIFFERENCES = ("missing", "changed", "extra")
 PAGES = {
     "forecast": "Forecast (Summary), Forecast Adjustment, Generate Forecast and Forecast Generation Runs",
     "seasons": "Season Events",
+    "demand": "Demand Loads and Transfer Demand History",
 }
-NAMES = {"forecast": "Forecast", "seasons": "Season Events"}
+NAMES = {"forecast": "Forecast", "seasons": "Season Events", "demand": "Demand History"}
+ALL_PAGES = {
+    "forecast": "All other pages stay open.",
+    "seasons": "All other pages stay open.",
+    "demand": "In this time Forecast in RP takes no change, and Approve and Generate IDDI wait. All other pages stay open.",
+}
+HISTORY = "rp.demand-history/1"
+MONTH = "rp.demand-month/1"
+REPORT_AGE = timedelta(hours=48)
 
 
 class Wrong(Exception):
@@ -220,7 +229,9 @@ def complete(proof, needs_days=True, decided=None):
 def rights(report, database, domain, at):
     if report.get("database") != database:
         raise Wrong(f"The report is of the database {report.get('database')}, not of {database}")
-    if domain not in (report.get("domains") or ()):
+    if domain == "demand" and not report.get("pages"):
+        raise Wrong("The report compared no page. For the demand history, give the report of tools.odoo_exit.page_rights")
+    if domain != "demand" and domain not in (report.get("domains") or ()):
         raise Wrong(f"The report has no page of {NAMES[domain]}")
     taken = moment(report.get("taken"), timezone.utc)
     if not timedelta(0) <= at - taken <= RIGHTS_AGE:
@@ -231,6 +242,33 @@ def rights(report, database, domain, at):
         users = {found.get("user") for found in report["differences"]}
         raise Wrong(f"{len(report['differences'])} differences between RP and Odoo for {len(users)} users")
     return f"0 differences for {report['users']} users, {len(report.get('known') or ())} known ones, {shown(taken)}"
+
+
+def equal_report(report, schema, name):
+    if report.get("schema") != schema:
+        raise Wrong(f"The file of --{name} is not a report of the demand: its schema is {report.get('schema')}, not {schema}")
+    if report.get("equal") is not True:
+        different = report.get("not_explained") if schema == HISTORY else report.get("different")
+        raise Wrong(f"The report of --{name} says NOT EQUAL: {different}. No decision passes a difference")
+    return report
+
+
+def equal_history(report):
+    loads, transfers = (equal_report(report, HISTORY, "history").get(name) for name in ("loads", "transfers"))
+    if not loads:
+        raise Wrong("The report of --history made no demand load of Odoo again")
+    return f"{len(loads)} loads and {len(transfers or ())} transfers of Odoo made again with 0 differences without a reason"
+
+
+def equal_month(report, at):
+    equal_report(report, MONTH, "month")
+    if not report.get("taken_over") or not report.get("whole"):
+        raise Wrong("The report of --month does not compare the whole month with the demand of Odoo and with that of RP")
+    made = moment((report.get("after") or {}).get("made_at"), timezone.utc)
+    if not timedelta(0) <= at - made <= REPORT_AGE:
+        raise Wrong(f"The month of --month was calculated at {shown(made)}. It must be of the last 48 hours before the cut")
+    month, count = str(report["before"].get("month"))[:7], report["compared"].get("forecasts")
+    return f"the {count} forecasts of {month} are equal with the demand of Odoo and of RP"
 
 
 def backup(path, database, guard):
@@ -276,7 +314,7 @@ def before_text(domain, at, minutes):
     return (
         f"{name} is read only from {start} for about {minutes} minutes. Save your work before {start}.\n"
         f"After that, the menu opens {name} in RP. The pages are: {PAGES[domain]}.\n"
-        "All other pages stay open."
+        f"{ALL_PAGES[domain]}"
     )
 
 

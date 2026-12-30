@@ -209,21 +209,22 @@ class Service:
     def owner(self, domain):
         return {"owner": None, "since": None, **self.question("owner").get(domain, {})}
 
-    def open_runs(self):
-        return self.question("runs")["open"]
+    def open_runs(self, domain="forecast"):
+        return self.question("demand")["runs"] if domain == "demand" else self.question("runs")["open"]
 
-    def waiting(self):
-        found = self.question("waiting")
+    def waiting(self, domain="forecast"):
+        found = self.question("demand" if domain == "demand" else "waiting")
         return found["waiting"], found["refused"]
 
-    def highest(self):
-        return self.question("number")["forecast"]
+    def highest(self, domain="forecast"):
+        return self.question("demand")["number"] if domain == "demand" else self.question("number")["forecast"]
 
     def proof(self):
         return object_in(self.good("proof", "tool", "proof", "show").out)
 
-    def comparison(self, seconds):
-        answer = self.good("comparison", "tool", "comparison", seconds=seconds, fine=(0, DIFFERENT))
+    def comparison(self, seconds, domain="forecast"):
+        more = [] if domain == "forecast" else ["--domain", domain]
+        answer = self.good("comparison", "tool", "comparison", *more, seconds=seconds, fine=(0, DIFFERENT))
         return rules.judged(answer.code, object_in(answer.out))
 
     def refresh(self, seconds):
@@ -249,6 +250,9 @@ class Service:
         if answer.code:
             raise Wrong(f"The RP service in {self.folder} is of an older kit. First run rp-service.sh update from this kit")
         return answer.out.strip().rpartition("\n")[2]
+
+    def prove_adapter(self, *words):
+        return self.good("adapter", "tool", "adapter", *words, seconds=2 * QUICK).out.strip().rpartition("\n")[2]
 
     def timer(self, action, name):
         return self.good("timer", "timer", action, name, seconds=300)
@@ -364,8 +368,8 @@ class App:
     def account(self, domain, name):
         return self.tables("account", domain, account=name)
 
-    def number_above(self, floor, gap):
-        return self.tables("number", "forecast", floor=floor, gap=gap)
+    def number_above(self, domain, floor, gap):
+        return self.tables("number", domain, floor=floor, gap=gap)
 
     def guard_off(self, domain, wait):
         return self.tables("guard_off", domain, wait + QUICK, wait=wait)

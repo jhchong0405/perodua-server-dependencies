@@ -13,6 +13,7 @@ NAMED = {
     "proof": "rp.forecast.proof",
     "changes": "rp.interfaces.change_worker",
     "demand-load": "rp.interfaces.demand_load",
+    "demand-comparison": "rp.forecast.demand_comparison",
 }
 
 

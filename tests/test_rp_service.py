@@ -151,7 +151,7 @@ with open(os.environ["FAKE_LOADS"], "a") as lock:
         entry["loads"] = "held"
 MARK = '{"schema": "rp.refresh-database/1", "live": "rp", "kind": "viewer", "run": "%s"}'
 CREATE = "CREATE DATABASE rp_restore TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8';\n"
-TOOLS = ("guard", "comparison", "proof", "demand-load")
+TOOLS = ("guard", "comparison", "proof", "demand-load", "demand-comparison")
 PROFILES = ("worker", "changes", "jobs")
 KEYS = {"perodua-rp": "running", "perodua-rp-uat": "running of the second"}
 IDS = {"perodua-rp": ["db1", "api1", "web1"], "perodua-rp-uat": ["db2", "api2", "web2"]}
@@ -177,9 +177,9 @@ def swap(found):
 
 
 def told(text):
-    if "IN SHARE ROW EXCLUSIVE MODE" in text:
+    if "UPDATE rp.domain_owner" in text:
         return state["owner_row"]
-    for name, mark in (("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
+    for name, mark in (("demand-comparison", "rp.demand_comparison"), ("demand", "rp.demand_outstanding"), ("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
                        ("number", "rp.projection_forecast_no_seq"), ("owner", "rp.domain_owner")):
         if mark in text:
             return state["answers"].get(name, "")
@@ -191,7 +191,7 @@ def query(name, text):
         return "", state["psql"]
     if "to_regclass('rp.domain_owner')" in text:
         return state["rp_owners"] or "", 0 if state["rp_owners"] is not None else 2
-    if "default_transaction_read_only" in text or "IN SHARE ROW EXCLUSIVE MODE" in text:
+    if "default_transaction_read_only" in text or "UPDATE rp.domain_owner" in text:
         return told(text), 0
     out = ""
     if "LC_COLLATE %L" in text:
@@ -660,7 +660,7 @@ class Launch(unittest.TestCase):
 
     def test_a_name_starts_its_module(self):
         for name, module in (("worker", "rp.forecast.worker"), ("guard", "tools.odoo_exit.domain_guard"),
-                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof"),
+                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof"), ("demand-comparison", "rp.forecast.demand_comparison"),
                              ("changes", "rp.interfaces.change_worker"), ("demand-load", "rp.interfaces.demand_load")):
             with self.subTest(name=name):
                 result = self.launch(name, "--last")
@@ -2135,6 +2135,13 @@ class WorkerCase(ServiceCase):
         self.assertTrue(found, (wanted, self.docker()))
         return found[0]
 
+    def tool(self, *args, code=0, out="", **options):
+        self.set_state(tool_code=code, tool_out=out)
+        return self.run_script("tool", *args, **options)
+
+    def started(self):
+        return [call["action"][5:] for call in self.actions("run")]
+
 
 class Worker(WorkerCase):
     def test_off_is_the_service_of_today_with_a_release_that_has_a_worker(self):
@@ -2421,13 +2428,6 @@ class Worker(WorkerCase):
 
 
 class Cut(WorkerCase):
-    def tool(self, *args, code=0, out="", **options):
-        self.set_state(tool_code=code, tool_out=out)
-        return self.run_script("tool", *args, **options)
-
-    def started(self):
-        return [call["action"][5:] for call in self.actions("run")]
-
     def test_a_refresh_without_the_calculation(self):
         self.deploy()
         self.ok("refresh", "--no-calculate")

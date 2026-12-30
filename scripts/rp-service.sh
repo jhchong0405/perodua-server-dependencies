@@ -88,12 +88,12 @@ Usage, on the App server:
        sudo bash rp-service.sh adapter-key [--dry-run]
        sudo bash rp-service.sh alarms [--dry-run]
        sudo bash rp-service.sh api stop|start [--dry-run]
-       sudo bash rp-service.sh owner forecast odoo [--dry-run]
+       sudo bash rp-service.sh owner forecast|demand odoo [--dry-run]
        sudo bash rp-service.sh tool guard on|off|state --domain DOMAIN [--wait N] [--dry-run]
-       sudo bash rp-service.sh tool comparison [--last]
+       sudo bash rp-service.sh tool comparison [--domain demand] [--last]
        sudo bash rp-service.sh tool proof show
        sudo bash rp-service.sh tool proof add FILE [--dry-run]
-       sudo bash rp-service.sh tool sql runs|waiting|owner|number
+       sudo bash rp-service.sh tool sql runs|waiting|owner|number|demand
        sudo bash rp-service.sh tool gateway [--dry-run]
        sudo bash rp-service.sh tool adapter [oracle] [--dry-run]
        sudo bash rp-service.sh tool demand-source hq|rppc --user N --database NAME [--version N] [--dry-run]
@@ -202,15 +202,22 @@ api        stop takes the pages of RP away, and start brings them back. The work
            goes on.
 owner      Gives the domain forecast back to odoo in the RP database. It needs api stop,
            no open run and no row that waits for the App or that the App refused.
+           With demand it gives the demand history back: no demand load may run, and
+           each change must be in the App. The pages stay open. Use rp-cut.sh back,
+           which does all steps in their order.
 tool       guard       Stops or permits the writes of the App on the tables of one
                        DOMAIN (forecast, seasons or demand), or shows on or off. It
                        waits up to N seconds for the open transactions.
            comparison  Compares each forecast of RP and of the App, and ends with
                        $WITH_DIFFERENCE for a difference. --last shows the last report of the worker.
+                       With --domain demand it compares each row and each proof of the
+                       demand history.
            proof       Shows the proof of the forecasts, or adds the result FILE to it.
            sql         Prints one JSON line: the open runs of RP (runs), the rows that wait
                        for the App (waiting), the owner and the time of each domain (owner)
-                       or the highest forecast number (number). It only reads.
+                       or the highest forecast number (number). It only reads. For the
+                       demand history: its runs, its waiting and refused rows and its highest
+                       number (demand).
            gateway     Asks the Gateway of the App for a batch that does not exist, with the
                        saved key and then with a wrong key, from the network of the App. It
                        ends with 0 only when the App takes the first and refuses the second.
@@ -1859,6 +1866,21 @@ SELECT jsonb_build_object('kind', c.kind, 'started_at', to_char(c.started_at AT 
 FROM rp.forecast_comparison c JOIN rp.domain_owner o ON (o.workspace_id, o.domain, o.owner) = (c.workspace_id, 'forecast', 'rp')
 WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1;
 SQL
+        demand) cat <<'SQL' ;;
+SELECT jsonb_build_object('runs', (SELECT count(*) FROM rp.demand_run WHERE state = 'running'),
+    'waiting', (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) - r.refused, 'refused', r.refused,
+    'codes', (SELECT coalesce(jsonb_object_agg(c.code, c.count), '{}')
+        FROM (SELECT coalesce(code, 'none') AS code, count(*) FROM rp.demand_outbox WHERE state = 'refused' GROUP BY 1) c),
+    'number', greatest((SELECT max(point_no) FROM rp.demand_reading), (SELECT max(source_id) FROM rp.demand_reading),
+        (SELECT last_value - (NOT is_called)::int FROM rp.demand_reading_point_no_seq)))
+FROM (SELECT count(*) AS refused FROM rp.demand_outbox WHERE state = 'refused') r;
+SQL
+        demand-comparison) cat <<'SQL' ;;
+SELECT $$SELECT jsonb_build_object('started_at', to_char(c.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'different', c.different, 'alarms', coalesce(c.report->'alarms', '{}'))
+FROM rp.demand_comparison c JOIN rp.domain_owner o ON (o.workspace_id, o.domain, o.owner) = (c.workspace_id, 'demand', 'rp')
+WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1$$ WHERE to_regclass('rp.demand_comparison') IS NOT NULL \gexec
+SQL
     esac
 }
 ask() {
@@ -1884,11 +1906,44 @@ SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domai
 SQL
     if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
 }
+demand_back_text() {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '30s';
+WITH open AS (
+    SELECT (SELECT count(*) FROM rp.demand_run WHERE state = 'running') AS runs,
+        (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) AS waiting,
+        (SELECT count(*) FROM rp.demand_outbox WHERE state = 'refused') AS refused
+), changed AS (
+    UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
+    WHERE domain = 'demand' AND owner = 'rp' AND (SELECT runs + waiting FROM open) = 0 RETURNING owner
+)
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody'), runs, waiting - refused, refused FROM open;
+SQL
+    if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
+}
+give_demand_back() {
+    local found changed owner runs waiting refused
+    found=$(demand_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the demand history.'
+    read -r changed owner runs waiting refused <<< "$found"
+    [[ $owner == rp ]] || die "The owner of the demand history in the RP database is $owner, not rp. Nothing was changed"
+    [[ $changed == 1 ]] \
+        || die "RP has $runs demand loads that run, $waiting changes that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the demand history, and nothing was changed. See: $(how 'tool sql demand')"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: owner would give the demand history back to odoo in the RP database. Nothing was changed.\n'
+        return 0
+    fi
+    printf 'The owner of the demand history in the RP database is odoo now. RP takes no change of the demand history.\n'
+}
 cmd_owner() {
     local pages found changed owner runs waiting refused LIMIT=(timeout -k 10 "$CALL_SECONDS")
     lock
     open_deployment
     database_runs || die "The database of the RP service does not run. Nothing was changed. Run: $(how update)"
+    if [[ ${ARGS[0]} == demand ]]; then
+        give_demand_back
+        return 0
+    fi
     pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
     [[ -z $pages ]] || die "The pages of RP are open, and a user can still change a forecast. Run: $(how 'api stop'). Nothing was changed"
     found=$(give_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the forecasts.'
@@ -1922,10 +1977,11 @@ tool_guard() {
         || printf 'DRY-RUN: tool guard would switch the guard of the domain %s %s. The line above is its state. Nothing was changed.\n' "$DOMAIN" "${ARGS[1]}"
 }
 tool_comparison() {
-    local code=0 more=()
+    local code=0 more=() tool=comparison
+    [[ $DOMAIN != demand ]] || tool=demand-comparison
     ((ONLY_LAST == 0)) || more=(--last)
     database_runs || die "The database of the RP service does not run. Run: $(how update)"
-    run_tool comparison "${more[@]}" || code=$?
+    run_tool "$tool" "${more[@]}" || code=$?
     if ((code == DIFFERENT)); then
         warn 'RP and the App are not equal, or the App refuses a change (above)'
         exit "$WITH_DIFFERENCE"
@@ -2056,7 +2112,7 @@ cmd_alarms() {
     flock -w 60 8 || busy 'Another command reads the alarms.'
     : > "$TEMP_DIR/worker.log"
     : > "$TEMP_DIR/kit"
-    printf 'null\n' > "$TEMP_DIR/comparison"
+    printf 'null\n' | tee "$TEMP_DIR/comparison" > "$TEMP_DIR/demand"
     if worker_on; then
         since=$(python3 "$CHECKS" alarms-since "$file")
         [[ -z $since ]] || more=(--since "$since")
@@ -2086,8 +2142,9 @@ cmd_alarms() {
             printf 'ADAPTER %s\n' "${text//$'\n'/ }" >> "$TEMP_DIR/kit"
         fi
         ask comparison > "$TEMP_DIR/comparison" || printf 'null\n' > "$TEMP_DIR/comparison"
+        ask demand-comparison > "$TEMP_DIR/demand" || printf 'null\n' > "$TEMP_DIR/demand"
     fi
-    python3 "$CHECKS" alarms "$file" "$TEMP_DIR/alarms.json" "$state" "$TEMP_DIR/worker.log" "$TEMP_DIR/comparison" "$TEMP_DIR/kit"
+    python3 "$CHECKS" alarms "$file" "$TEMP_DIR/alarms.json" "$state" "$TEMP_DIR/worker.log" "$TEMP_DIR/comparison" "$TEMP_DIR/kit" "$TEMP_DIR/demand"
     if ((DRY_RUN)); then
         printf 'DRY-RUN: alarms would write the result to %s. Nothing was changed.\n' "$file"
         return 0
@@ -2326,7 +2383,7 @@ case $COMMAND in
     tool)
         case ${ARGS[0]:-} in
             guard) allowed --domain --wait --dry-run ;;
-            comparison) allowed --last ;;
+            comparison) allowed --domain --last ;;
             proof) allowed --dry-run ;;
             sql) allowed ;;
             gateway|adapter) allowed --dry-run ;;
@@ -2348,8 +2405,8 @@ elif [[ $COMMAND == timer ]]; then
 elif [[ $COMMAND == api ]]; then
     [[ ${ARGS[*]} =~ ^(stop|start)$ ]] || usage_error 'api needs stop or start'
 elif [[ $COMMAND == owner ]]; then
-    [[ ${ARGS[*]} == 'forecast odoo' ]] \
-        || usage_error 'owner only gives the domain forecast back: owner forecast odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
+    [[ ${ARGS[*]} == 'forecast odoo' || ${ARGS[*]} == 'demand odoo' ]] \
+        || usage_error 'owner only gives the domain forecast or demand back: owner forecast odoo, or owner demand odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
 elif [[ $COMMAND == tool ]]; then
     case ${ARGS[*]} in
         'guard on'|'guard off'|'guard state')
@@ -2359,9 +2416,10 @@ elif [[ $COMMAND == tool ]]; then
             [[ $PERSON =~ ^[1-9][0-9]{0,11}$ ]] || usage_error 'tool demand-source needs --user with the number of an Odoo user'
             [[ $DATABASE =~ ^[A-Za-z][A-Za-z0-9_.$#-]{0,63}$ ]] || usage_error 'tool demand-source needs --database with the name that tool adapter oracle shows'
             [[ -z $OLDER || $OLDER =~ ^[1-9][0-9]{0,8}$ ]] || usage_error '--version must be a number' ;;
-        comparison|gateway|adapter|'adapter oracle'|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number') ;;
+        comparison) [[ -z $DOMAIN || $DOMAIN == demand ]] || usage_error 'tool comparison compares the forecasts, and with --domain demand the demand history' ;;
+        gateway|adapter|'adapter oracle'|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number'|'sql demand') ;;
         'proof add '?*) ((${#ARGS[@]} == 3)) || usage_error 'tool proof add needs one file' ;;
-        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number, gateway, adapter [oracle], demand-source hq|rppc' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc' ;;
     esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"

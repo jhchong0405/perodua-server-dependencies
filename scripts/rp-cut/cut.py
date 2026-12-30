@@ -4,7 +4,7 @@ import re
 import shutil
 import sys
 from contextlib import suppress
-from datetime import timedelta
+from datetime import timedelta, timezone
 from pathlib import Path
 from secrets import token_hex
 from time import monotonic
@@ -16,7 +16,8 @@ import state
 from calls import LATE, Occupied, Stopped
 from rules import Wrong
 
-DOMAINS = ("forecast", "seasons")
+DOMAINS = ("forecast", "seasons", "demand")
+FED = ("forecast", "demand")
 PROJECTS = ("perodua-rp", "perodua-rp-uat")
 OWN_LOCK = {"perodua-rp": calls.ROLL_LOCKS[0], "perodua-rp-uat": calls.ROLL_LOCKS[1]}
 APP_LOCK = {"/opt/perodua-app-demo": calls.ROLL_LOCKS[0], "/opt/perodua-app-uat": calls.ROLL_LOCKS[1]}
@@ -28,6 +29,7 @@ MEMORY_ROOM = 1024 * rules.MEGABYTE
 CUT_SECONDS = 45 * 60
 BACKUP_FRESH = timedelta(hours=30)
 GUARD_TRIES = 3
+CLOSE_TRIES = 5
 CARRIED = ("night", "since", "guard_at")
 LOAD_TRIES = 2
 LOST_GAP = 1_000_000
@@ -63,6 +65,7 @@ ACCOUNTS = {
         "perodua_gateway.user_rp_forecast", "rp-forecast", "RP", frozenset({"rp.forecast.rows", "rp.forecast.decision"})
     )
 }
+DEMAND_KIND = "rp.demand.rows"
 
 
 class Failed(Exception):
@@ -267,11 +270,58 @@ def point_app(job):
     return f"the App in {job.app.folder} answers for {job.database}"
 
 
+def point_adapter(job):
+    if not job.settings.get("RP_ADAPTER_URL"):
+        update = job.kit("update --config FILE")
+        raise Wrong(f"RP_ADAPTER_URL is empty, and only RP loads the demand after the cut. Put it into a file and run {update}")
+    if job.options.dry_run:
+        job.service.prove_adapter("--dry-run")
+        return "the address is set. The key has no proof yet: --dry-run asks nobody"
+    return job.service.prove_adapter()
+
+
+def point_feed(job):
+    account = ACCOUNTS["forecast"]
+    found = job.app.account(job.domain, account.name)
+    if DEMAND_KIND not in {kind.strip() for kind in (found.get("kinds") or "").split(",")}:
+        kinds = f"Odoo has the kinds {found.get('kinds')} for it"
+        raise Wrong(f"The account {account.login} cannot send {rules.NAMES[job.domain]}: {kinds}. It needs the release with B-P16")
+    waiting, refused = job.service.waiting(job.domain)
+    if waiting or refused:
+        raise Wrong(f"RP has {waiting} rows that wait for Odoo and {refused} refused rows of an older try")
+    return f"the account {account.login} may send {DEMAND_KIND}, and RP has the tables of the demand"
+
+
+def point_equal(job):
+    options, texts = job.options, []
+    for name, judged in (("history", rules.equal_history), ("month", lambda report: rules.equal_month(report, job.at))):
+        path = getattr(options, name)
+        if not path:
+            raise Wrong(f"Give the report of tools.odoo_exit.demand_{name} with --{name} FILE")
+        texts.append(judged(rules.read_json(path)))
+    return ", ".join(texts)
+
+
 def point_owner(job):
+    if job.domain == "demand":
+        need_forecast(job)
     odoo, rp = job.look()["owner"], job.service.owner(job.domain)["owner"]
     if "rp" in (odoo, rp):
         raise Wrong(f"The owner is {odoo or 'odoo'} in Odoo and {rp or 'odoo'} in RP. Both must be odoo")
     return "odoo on both sides"
+
+
+def need_forecast(job):
+    odoo, rp = "forecast" in job.look()["owned_by_rp"], job.service.owner("forecast")["owner"] == "rp"
+    if not odoo or not rp:
+        sides = f"{'rp' if odoo else 'odoo'} in Odoo, {'rp' if rp else 'odoo'} in RP"
+        raise Wrong(f"RP can own the demand only while it owns the forecasts. Owner of the forecasts: {sides}")
+
+
+def point_loads(job):
+    if count := job.look()["demand_loads"]:
+        raise Wrong(f"{count} demand loads are open in Odoo. A Draft counts too. Apply them, or close them on their page")
+    return "0 open demand loads in Odoo"
 
 
 def point_runs(job):
@@ -390,6 +440,7 @@ FIRST = (("service", point_service),)
 WORKER = (("worker", point_worker),)
 ODOO = (("app", point_app), ("owner", point_owner))
 RUNS = (("runs", point_runs),)
+LOADS = (("feed", point_feed), ("loads", point_loads))
 GUARD = (("guard", point_guard),)
 SERVER = (("disk", point_disk), ("memory", point_memory), ("month", point_month), ("night", point_night))
 CHECK = {
@@ -402,6 +453,22 @@ CHECK = {
         *GUARD,
         ("load", point_load),
         ("proof", point_proof),
+        ("rights", point_rights),
+        ("backups", point_backups),
+        *SERVER,
+        ("roll", point_roll),
+        ("trial", point_trial),
+    ),
+    "demand": (
+        STATE,
+        *FIRST,
+        *WORKER,
+        ("adapter", point_adapter),
+        *ODOO,
+        *LOADS,
+        *GUARD,
+        ("load", point_load),
+        ("equal", point_equal),
         ("rights", point_rights),
         ("backups", point_backups),
         *SERVER,
@@ -423,6 +490,7 @@ CHECK = {
 }
 READY = {
     "forecast": (*FIRST, *WORKER, *ODOO, *RUNS, *GUARD, *SERVER),
+    "demand": (*FIRST, *WORKER, ("adapter", point_adapter), *ODOO, *LOADS, *GUARD, *SERVER),
     "seasons": (*FIRST, *ODOO, *GUARD, *SERVER),
 }
 
@@ -614,8 +682,8 @@ def opened(job):
     if not job.moved():
         raise Wrong("The owner in RP is not that of Odoo")
     facts, text = job.state.facts, ""
-    if job.domain == "forecast":
-        highest = job.service.highest()
+    if job.domain in FED:
+        highest = job.service.highest(job.domain)
         if highest < facts["highest"]:
             raise Wrong(f"The greatest number of RP is {highest}, below {facts['highest']} of Odoo")
         text = f", greatest number {highest}"
@@ -656,7 +724,7 @@ def backup(job):
 def compare(job):
     if job.domain == "seasons":
         return rules.equal_events(job.service.events(job.database, 300))
-    return job.service.comparison(1000)
+    return job.service.comparison(1000, job.domain)
 
 
 def alarms_on(job):
@@ -764,17 +832,24 @@ def owner_odoo_after_rp(job):
     return owner_odoo(job)
 
 
+OPEN_RUNS = {
+    "forecast": "forecast runs of RP are open. Stop them on the page Forecast Generation Runs",
+    "demand": "demand loads of RP run. Wait for their end on the page Demand Loads",
+}
+WAITING = {"forecast": "waiting", "demand": "demand"}
+
+
 def runs_ended(job):
-    while count := job.service.open_runs():
-        job.wait(f"{count} forecast runs of RP are open. Stop them on the page Forecast Generation Runs", 10)
+    while count := job.service.open_runs(job.domain):
+        job.wait(f"{count} {OPEN_RUNS[job.domain]}", 10)
     return "0 open runs"
 
 
 def rows_sent(job):
     while True:
-        waiting, refused = job.service.waiting()
+        waiting, refused = job.service.waiting(job.domain)
         if refused:
-            raise Wrong(f"Odoo refused {refused} rows of RP. Correct them first: {job.kit('tool sql waiting')}")
+            raise Wrong(f"Odoo refused {refused} rows of RP. Correct them first: {job.kit(f'tool sql {WAITING[job.domain]}')}")
         if not waiting:
             return "0 rows wait for Odoo"
         job.wait(f"{waiting} rows of RP still wait for Odoo", 3)
@@ -792,7 +867,7 @@ def drained(job):
 
 
 def number_kept(job):
-    job.state.note(highest=job.service.highest())
+    job.state.note(highest=job.service.highest(job.domain))
     return str(job.state.facts["highest"])
 
 
@@ -805,9 +880,22 @@ def closed_in_rp(job):
     return "odoo"
 
 
+def demand_closed(job):
+    for turn in range(1, CLOSE_TRIES + 1):
+        rows_sent(job)
+        if "closed_at" not in job.state.facts:
+            job.state.note(closed_at=rules.shown(rules.now()))
+        try:
+            return closed_in_rp(job)
+        except Wrong as error:
+            if turn == CLOSE_TRIES:
+                raise
+            job.wait(str(error), 3)
+
+
 def numbers_above(job):
     gap = LOST_GAP if job.state.facts.get("lost") else 0
-    found = job.app.number_above(job.state.facts.get("highest") or 0, gap)
+    found = job.app.number_above(job.domain, job.state.facts.get("highest") or 0, gap)
     if found["number"] < found["highest"]:
         raise Wrong(f"The next number of Odoo is {found['number']}, below {found['highest']}")
     return f"Odoo goes on after {found['number']} (before {found['before']})"
@@ -853,7 +941,7 @@ def timer_of_lost(job):
 
 
 def cut_steps(job):
-    forecast = job.domain == "forecast"
+    fed = job.domain in FED
     return [
         Step("timer-off", "the nightly load is off", 300, timer_off),
         Step("guard", "on", 480, guard_on),
@@ -861,10 +949,10 @@ def cut_steps(job):
         Step("load", "RP is the owner, with the rows of Odoo", job.limit_of_cut() + 300, load),
         Step("open", "the same owner and time in RP and Odoo, and the pages answer", 300, opened),
         Step("timer-on", "the nightly load is as before", 300, timer_on),
-        *([Step("feed", "a report of RP in Odoo", 600, feed)] if forecast else []),
+        *([Step("feed", "a report of RP in Odoo", 600, feed)] if fed else []),
         Step("backup", "a new backup of RP", 3600, backup),
         Step("compare", "0 different", 1200, compare),
-        *([Step("alarms", "the timer of the alarms is on", 300, alarms_on)] if forecast else []),
+        *([Step("alarms", "the timer of the alarms is on", 300, alarms_on)] if fed else []),
     ]
 
 
@@ -890,6 +978,18 @@ def back_steps(job):
             *last,
             timer,
         ]
+    if job.domain == "demand":
+        return [
+            Step("runs", "0 demand loads run in RP", 3600, runs_ended),
+            Step("sent", "0 rows wait for Odoo", 3600, rows_sent),
+            *first,
+            Step("compare", "0 different", 1200, compare),
+            Step("close", "0 rows wait, owner odoo in RP", 900, demand_closed),
+            Step("number", "the greatest number of RP", 200, number_kept),
+            Step("series", "the numbers of Odoo above those of RP", 200, numbers_above),
+            *last,
+            timer,
+        ]
     return [
         Step("runs", "0 open runs in RP", 3600, runs_ended),
         Step("sent", "0 rows wait for Odoo", 3600, rows_sent),
@@ -907,10 +1007,10 @@ def back_steps(job):
 
 
 def lost_steps(job):
-    forecast = job.domain == "forecast"
+    fed = job.domain in FED
     return [
         Step("away", "no container of RP runs", 900, rp_away),
-        *([Step("series", "the numbers of Odoo above those of RP", 200, numbers_above)] if forecast else []),
+        *([Step("series", "the numbers of Odoo above those of RP", 200, numbers_above)] if fed else []),
         Step("guard", "off", 400, guard_off_in_app),
         Step("owner", "owner odoo in Odoo", 700, owner_odoo),
         Step("timer-on", "the choice for the nightly load is as before", 300, timer_of_lost),
@@ -1138,17 +1238,35 @@ def back(job):
         job.say("RP still has its old owner record. Before a user opens RP again, do docs/rp-cut.md, section 7")
     else:
         job.say("The next nightly load must say: owner odoo, rows loaded from Odoo, and 0 differences on each page")
+    if job.domain == "demand":
+        job.say("Make a new Dry-run in Odoo before the next Apply: a Dry-run from before the cut does not know the rows of RP")
     return 0
 
 
 def owned_by_rp(job):
     found = job.app.look(job.domain)
+    if job.domain == "forecast":
+        demand_first(job, found)
     if found["owner"] == "rp":
         return found
     text = f"The owner in Odoo is {found['owner'] or 'odoo'}. There is nothing to bring back"
     if found["guards"] or job.state.is_open():
         text += f". An older try is not at its end. Run {job.how('abort')}"
     raise Wrong(text)
+
+
+def demand_first(job, found):
+    name, lost = rules.NAMES["demand"], " --rp-lost" if job.options.rp_lost else ""
+    if "demand" in found["owned_by_rp"]:
+        first = f"sudo bash rp-cut.sh back --domain demand --project {job.project}{lost}"
+        raise Wrong(f"RP owns {name} too, and it can own it only together with the forecasts. First run {first}")
+
+
+def load_after_demand(job):
+    name, since = rules.NAMES["demand"], job.service.owner("demand")["since"]
+    if since and rules.moment(since, timezone.utc) > rules.moment(job.report("last.json").get("taken"), timezone.utc):
+        given = rules.shown(rules.moment(since, timezone.utc))
+        raise Wrong(f"{name} went back to Odoo at {given}, and no load ran after it. First run {job.kit('refresh')}")
 
 
 def night_before(job):
@@ -1165,6 +1283,8 @@ def begin_back(job):
         rp = job.service.owner(job.domain)
     except Wrong as error:
         raise Wrong(f"RP does not answer: {error}. When RP cannot start again, add --rp-lost") from error
+    if job.domain == "forecast":
+        load_after_demand(job)
     if rp["owner"] != "rp":
         raise Wrong(f"RP is not the owner in its own database. Run {job.how('abort')}")
     if not rules.same_second(rp["since"], found["since"]):
@@ -1292,7 +1412,8 @@ def key_steps(wanted, secret=None):
 def key(job):
     wanted, is_dry = ACCOUNTS.get(job.domain), job.options.dry_run
     if not wanted:
-        raise Wrong(f"{rules.NAMES[job.domain]} need no key: RP sends no report of them to Odoo. {UNCHANGED}")
+        reason = "need no key: RP sends no report of them to Odoo" if job.domain == "seasons" else "uses the key of the domain forecast"
+        raise Wrong(f"{rules.NAMES[job.domain]} {reason}. {UNCHANGED}")
     try:
         if not is_dry:
             job.hold(APP_LOCK.get(str(job.app.folder), OWN_LOCK[job.project]))
@@ -1395,6 +1516,8 @@ def parsed(arguments):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--backup", type=Path)
     parser.add_argument("--rights", type=Path)
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--month", type=Path)
     parser.add_argument("--at")
     parser.add_argument("--owner-decision", type=owner_decision)
     parser.add_argument("--rp-lost", action="store_true")

@@ -292,3 +292,34 @@ The domain `seasons` is the pilot. These things are different:
   stay open for the other domains.
 - After `back --rp-lost`, Odoo has the events of the day of the cut. All later changes
   are lost, so the users type them again.
+
+## 9. Demand History
+
+The domain `demand` is the demand history of Forecast: the pages Demand Loads and Transfer Demand History. RP can
+own it only while it owns the forecasts. So `demand` goes to RP after `forecast`, and comes back before it.
+
+Before the check:
+
+1. RP has the Oracle adapter: `RP_ADAPTER_URL` is set, and `rp-service.sh tool adapter` ends with 0.
+2. The account `rp-forecast` of the App has the kind `rp.demand.rows`.
+3. On a copy with the real rows: `tools.odoo_exit.demand_history --report`, and `tools.odoo_exit.demand_month make`
+   two times (owner odoo, then owner rp) and `compare --report`. Both reports must say EQUAL.
+4. The report of `tools.odoo_exit.page_rights` of the last 24 hours. The report of `cut_rights` has no page of this
+   domain.
+5. No demand load is open in the App. A Draft counts too.
+
+```text
+sudo bash rp-cut.sh check --domain demand --project P --rights RIGHTS --history HISTORY --month MONTH --at HH:MM
+sudo bash rp-cut.sh cut   --domain demand --project P --backup FILE
+sudo bash rp-cut.sh back  --domain demand --project P
+```
+
+- An owner decision passes the turn of a month. It never passes a report that is not equal.
+- The cut compares each demand row and each proof of a transfer after the load. Read the last comparison with
+  `rp-service.sh tool comparison --domain demand --last`. The alarms tell a later difference as `demand-feed`.
+- After the cut, `rp-service.sh tool demand-source hq` and `rppc` approve the Oracle database. The first Dry-run
+  needs this.
+- The way back uses no backup. RP sends its last changes, both sides are equal, RP gives the domain back only when
+  nothing waits, and the App goes on above the numbers of RP. The pages of RP stay open all the time.
+- After the way back, make a new Dry-run in the App before the next Apply.
+- `back --domain forecast` refuses while RP owns the demand, and until one load ran after the demand went back.

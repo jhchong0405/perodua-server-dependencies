@@ -28,7 +28,7 @@ CHECK_TIME = f"{DAY}T17:00:00+08:00"
 CUT_TIME = f"{DAY}T18:00:05+08:00"
 CHANGES = {
     "timer off refresh", "timer on refresh", "timer on alarms", "tool guard on", "tool guard off", "app owner", "app number",
-    "app guard_off", "app key", "gateway-key", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "stop", "docker stop", "events --apply",
+    "app guard_off", "app key", "gateway-key", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "owner demand odoo", "stop", "docker stop", "events --apply",
 }
 CUT = ["timer off refresh", "tool guard on", "app owner", "refresh", "timer on refresh", "backup", "timer on alarms"]
 UNDO = ["tool guard off", "app owner", "timer on refresh"]
@@ -66,6 +66,7 @@ NOW = datetime.fromisoformat(os.environ["TEST_NOW"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 with open(PLACE / "called", "a") as called:
     called.write(json.dumps({"name": name, "args": args, "env": dict(os.environ)}) + "\n")
+ADAPTER = "The adapter 0.141.0 knows the key of RP and has the 6 approved queries. RP may write to: nothing."
 WORKER = {"runs": "running since 2026-12-13T09:00:00Z", "restarts": "and its container does not run (restarting)", "missing": "and its container is missing"}
 
 
@@ -186,8 +187,12 @@ def guard(found, action):
     print("on" if found["odoo"]["guard"] else "off")
 
 
+def domain_of():
+    return PLACE.joinpath("domain").read_text()
+
+
 def give_back(found):
-    if found["rp"]["pages"]:
+    if found["rp"]["pages"] and domain_of() != "demand":
         wrong("RP gives the domain back with open pages")
     found["rp"].update(owner="odoo", since="2026-12-15T11:00:00Z")
 
@@ -201,7 +206,8 @@ def ask(found, question):
     print(json.dumps({
         "runs": lambda: {"open": turn(rp["runs"]), "names": []},
         "waiting": lambda: {"waiting": turn(rp["waiting"]), "rows": 0, "decisions": 0, "refused": rp["refused"], "codes": {}},
-        "owner": lambda: {PLACE.joinpath("domain").read_text(): {"owner": rp["owner"], "since": rp["since"]}},
+        "owner": lambda: {**rp.get("others", {}), domain_of(): {"owner": rp["owner"], "since": rp["since"]}},
+        "demand": lambda: {"runs": turn(rp["runs"]), "waiting": turn(rp["waiting"]), "refused": rp["refused"], "codes": {}, "number": rp["number"]},
         "number": lambda: {"forecast": rp["number"]},
     }[question]()))
 
@@ -262,6 +268,8 @@ def kit():
         if word in ("--project", "--dir", "--domain", "--wait"):
             value = rest.pop(0)
             place = value if word == "--dir" else place
+            if word == "--domain" and value != domain_of():
+                wrong(f"the command has the domain {value}")
         elif word == "--dry-run" or not word.startswith("--"):
             words.append(word)
     key = " ".join(words)
@@ -279,7 +287,11 @@ def kit():
     elif words[:2] == ["tool", "proof"]:
         step(key, lambda found: print(json.dumps(found["proof"])))
     elif words[:2] == ["tool", "comparison"]:
+        if ("--domain" in args) != (domain_of() == "demand"):
+            wrong("the comparison is of another domain")
         sys.exit(step(key, compare))
+    elif words[:2] == ["tool", "adapter"]:
+        step(key, lambda found: print("DRY-RUN: tool adapter would ask" if "--dry-run" in args else ADAPTER))
     elif words[:2] == ["tool", "gateway"]:
         sys.exit(step(key, prove))
     elif words[0] == "gateway-key":
@@ -327,7 +339,8 @@ def take_guard_off(found, asked):
 def look(found, asked):
     odoo = found["odoo"]
     names = ("owner", "address", "since", "runs", "demand_loads", "rows", "highest", "number", "signals", "feed")
-    return {**{name: odoo[name] for name in names}, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
+    owned = sorted([*odoo.get("others", []), *([asked["domain"]] if odoo["owner"] == "rp" else [])])
+    return {**{name: odoo[name] for name in names}, "owned_by_rp": owned, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
 
 
 def app():
@@ -1724,7 +1737,7 @@ class Usage(unittest.TestCase):
 
     def test_wrong_calls(self):
         good = ["--domain", "forecast", "--project", PROJECT]
-        cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "demand"], "Give --domain"),
+        cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "orders"], "Give --domain"),
                  (["cut", "--domain", "forecast"], "Give --project"), (["cut", *good, "--rp-lost"], "--rp-lost does not belong to cut"),
                  (["check", *good, "--backup", "x"], "--backup does not belong to check"), (["key", *good, "--rights", "x"], "--rights does not belong to key"), (["status", *good, "--dry-run"], "--dry-run does not belong to status"),
                  (["back", *good, "--at"], "Missing value for --at"), (["back", *good, "now"], "Unknown argument: now"),

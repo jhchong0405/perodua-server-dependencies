@@ -472,6 +472,7 @@ the standard error.
 | `refresh --with-roll-lock`, `backup --with-roll-lock` | For a caller that holds the lock of the rolls. The command checks that `/root/grey-oracle.lock` or `/root/uat.lock` is held at this moment. It cannot see who holds it: the caller takes both |
 | `tool guard on\|off\|state --domain D [--wait N]` | Stops or permits the writes of the App on the tables of the domain `forecast`, `seasons` or `demand`. It prints `on` or `off` |
 | `tool comparison [--last]` | Compares all forecasts of both sides, or shows the last report of the worker. It ends with 0 (equal), 4 (a difference, or the App refuses a change) or 1 (not compared) |
+| `tool comparison --domain demand [--last]` | The same for the demand history: each row and each proof of a transfer |
 | `tool proof show`, `tool proof add FILE` | Shows the proof of the forecasts, or adds the result of two copies |
 | `tool gateway` | Asks the Gateway of the App for a batch that does not exist, with the saved key and then with a wrong key. It ends with 0 only when the App takes the first and refuses the second |
 | `tool adapter` | Proves that the Oracle adapter knows the saved key as the key of RP and has the approved queries. It asks Oracle nothing |
@@ -481,8 +482,10 @@ the standard error.
 | `tool sql waiting` | `{"rows": 0, "codes": {}, "refused": 0, "waiting": 0, "decisions": 0}`: `waiting` is the sum of the rows and the decisions on their way to the App. `refused` and `codes` are the rows that the App refused |
 | `tool sql owner` | `{"forecast": {"owner": "rp", "since": "2026-12-27T05:00:00Z"}}`: the owner of each domain in RP |
 | `tool sql number` | `{"forecast": 500432}`: the highest number of a forecast in RP |
+| `tool sql demand` | `{"runs": 0, "codes": {}, "number": 814220, "refused": 0, "waiting": 0}`: the demand loads that run in RP, the changes on their way to the App, the refused rows, and the highest number |
 | `api stop`, `api start` | Takes the pages of RP away and back. The worker goes on |
 | `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused |
+| `owner demand odoo` | The way back of the demand history. The pages stay open. It needs no demand load that runs, and no change that waits or that the App refused. `rp-cut.sh back --domain demand` does all steps |
 
 `tool sql`, `tool gateway` and `tool adapter` only read and need no lock. All other commands of this table end with 3 while
 another command of the same service runs.
