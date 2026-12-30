@@ -146,6 +146,7 @@ class ImageTest(unittest.TestCase):
         self.closed("is not on origin/claude/tested", self.branch("claude/other", check="2"), "--branch", "claude/tested")
         self.closed("Cannot read origin/claude/absent", commit, "--branch", "claude/absent")
         self.assertEqual(self.run_script("build", commit, "--branch", "--force").returncode, 2)
+        self.assertEqual(self.calls(), [])
 
     def test_a_commit_that_is_not_pushed_is_refused_also_behind_a_tag_with_the_name_of_the_branch(self):
         self.branch("claude/tested", check="1")
@@ -166,6 +167,14 @@ class ImageTest(unittest.TestCase):
         self.commit("second")
         self.closed("does not hold origin/master", commit, "--branch", "claude/behind")
         self.closed("does not hold origin/master", self.first, "--branch", "master")
+
+    def test_a_commit_that_left_master_is_refused_in_a_clone_that_does_not_track_master(self):
+        second = self.commit("second")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+        self.assertIn(second, self.ok("build", second, "--dry-run"))
+        self.git(self.origin, "reset", "-q", "--hard", self.first)
+        self.closed("is not on origin/master", second)
 
     def test_a_folder_below_the_root_of_the_clone_is_refused(self):
         commit = self.branch("claude/tested", check="1")

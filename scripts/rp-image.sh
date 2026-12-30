@@ -57,26 +57,22 @@ take_lock() {
         || die 'Another run of rp-image.sh works on this Mac. Nothing was changed'
 }
 
-tip_of() {
-    app ls-remote --exit-code origin "refs/heads/$1" < /dev/null | awk -v ref="refs/heads/$1" '$2 == ref { print $1; found = 1 } END { exit !found }'
-}
-
 migrations() {
     mkdir "$2"
     app archive --format=tar "$1" rp/migrations | tar -x -C "$2" || die "The commit $1 has no rp/migrations"
 }
 
 check_commit() {
-    local master=refs/remotes/origin/master tip
-    if [ -z "$BRANCH" ]; then
-        app fetch --quiet origin master < /dev/null || die "Cannot read origin/master of $REPO"
-    else
+    local master=refs/rp-image/master tip=refs/rp-image/master
+    set -- "+refs/heads/master:$master"
+    if [ -n "$BRANCH" ]; then
         [ -z "$(app rev-parse --show-prefix)" ] || die "--repo must be the root of the clone: $REPO"
-        master=$(tip_of master) && tip=$(tip_of "$BRANCH") || die "Cannot read origin/$BRANCH of $REPO"
-        app fetch --quiet origin refs/heads/master "refs/heads/$BRANCH" < /dev/null || die "Cannot read origin/$BRANCH of $REPO"
+        tip=refs/rp-image/branch
+        set -- "$@" "+refs/heads/$BRANCH:$tip"
     fi
+    app fetch --quiet --no-write-fetch-head origin "$@" < /dev/null || die "Cannot read origin/${BRANCH:-master} of $REPO"
     SHA=$(app rev-parse --verify --quiet "$COMMIT^{commit}") || die "$COMMIT is not a commit of $REPO"
-    app merge-base --is-ancestor "$SHA" "${tip:-$master}" || die "The commit $SHA is not on origin/${BRANCH:-master}"
+    app merge-base --is-ancestor "$SHA" "$tip" || die "The commit $SHA is not on origin/${BRANCH:-master}"
     if [ -n "$BRANCH" ]; then
         app merge-base --is-ancestor "$master" "$SHA" || die "The commit $SHA does not hold origin/master"
         migrations "$master" "$WORK/migrations-master"
