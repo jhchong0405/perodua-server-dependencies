@@ -68,7 +68,7 @@ SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
+NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
 TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
@@ -885,17 +885,26 @@ drop_adapter_key() {
 }
 owned_by_rp() {
     local side
+    SILENT=()
     for side; do
-        if owners_in "$side" > "$TEMP_DIR/owners" 2> /dev/null; then
-            awk '$2 == "rp" { print $1 }' "$TEMP_DIR/owners"
+        if owners_in "$side" > "$TEMP_DIR/owners" 2>> "$TEMP_DIR/silent.log"; then
+            awk '$2 != "odoo" { print $1 ($2 == "rp" ? "" : "+") }' "$TEMP_DIR/owners"
         else
+            SILENT+=("$side")
             printf 'forecast?\ndemand?\n'
         fi
     done > "$TEMP_DIR/owned"
 }
 check_sets() {
-    local code=0
+    local code=0 sides
     owned_by_rp "$@"
+    sides=${SILENT[*]}
+    sides=${sides/ / and }
+    if [[ $COMMAND == refresh ]] && ((${#SILENT[@]})); then
+        cat "$TEMP_DIR/silent.log" >&2
+        SETS="RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT cannot be used now: there is no answer from $sides who owns each domain, and a domain of RP can need these page sets. Correct the cause (above) and run refresh again, or load all page sets: $(how 'refresh --all')."
+        return 1
+    fi
     SETS=$(quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --entrypoint python "$RP_REFRESH_IMAGE" - left-out "$RP_REFRESH_WITHOUT" "$(sort -u "$TEMP_DIR/owned" | tr '\n' ' ')" \
         < "$CHECKS" 2> "$TEMP_DIR/sets.log") || code=$?

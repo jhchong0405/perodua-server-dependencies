@@ -152,9 +152,11 @@ sudo bash rp-service.sh refresh
 - While RP owns a domain, its sets stay. The forecasts need `planning` and `partners`, and the
   demand history needs `parts`, with the sets that these three need: `lookups` and `parts`.
   `update` and each refresh ask for the owner and refuse such a name. A refresh asks the App too,
-  because a cut changes the owner there first. Without an answer, the command keeps the sets of
-  the forecasts and of the demand history. For a domain that this kit does not know, the setting
-  must be empty.
+  because a cut changes the owner there first. Without an answer of one of the two, a refresh with
+  this setting does not start: correct the cause, or run `refresh --all`. `update` loads nothing,
+  so without an answer it keeps only the sets of the forecasts and of the demand history.
+- For a domain that this kit does not know, the setting must be empty. This is also so when Odoo
+  keeps the data of a domain and only its pages are in RP (owner `pages`).
 - A cut stops when the last refresh closed pages that were open before. After the first refresh
   with a new name, run a second one before a cut.
 
@@ -779,7 +781,7 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Refresh: failed` | `sudo journalctl -u perodua-rp-refresh.service`, correct the cause, then `refresh` |
 | `Refresh: failed`, and the journal has `The refresh ran longer than N minutes and was stopped.` | Read the last line in the message: it is the last step that ended. Correct the cause of the slow step, or set a higher `RP_REFRESH_LIMIT` with `update --config FILE`. Then run `refresh` |
 | `The last refresh used N of the 60 minutes of RP_REFRESH_LIMIT` | Set a higher `RP_REFRESH_LIMIT` with `update --config FILE` before a longer refresh is stopped, or leave out page sets that nobody needs |
-| `RP_REFRESH_WITHOUT=... cannot be used` | The message has the reason: a name that the release does not have, or a set that a domain of RP needs. Correct the setting with `update --config FILE`. `refresh --all` loads all sets at once |
+| `RP_REFRESH_WITHOUT=... cannot be used` | The message has the reason: a name that the release does not have, a set that a domain of RP needs, or no answer who owns each domain. Correct the cause, or the setting with `update --config FILE`. `refresh --all` loads all sets at once |
 | `Refresh: failed`, and the message has `Run refresh again` | The refresh ended without a final report. Run `refresh`. After a good refresh, `status` shows the time of the data |
 | The message has `could not be stopped` or `Docker does not answer` | Docker has a fault. Examine it with `sudo docker ps --all` and `sudo journalctl -u docker`, and correct it. Then run `refresh`: it removes the old container first |
 | `Refresh:  done`, but a page is not in the menu | Read [Pages that RP closes](#pages-that-rp-closes) |

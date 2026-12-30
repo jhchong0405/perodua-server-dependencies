@@ -13,6 +13,7 @@ LOAD = [*kit.RUN, "refresh", "--source", "odoo", "--scope", "demo", "--company",
 RUNS_OF_THE_APP = "it has the forecast runs of the App, and the check of a refresh stops without it"
 NEEDS_PLANNING = f"forecast needs the page set planning: {RUNS_OF_THE_APP}. Take planning out of the setting."
 NO_SET = "This release has no page set other. Its page sets are: lookups partners parts calendars campaigns sales purchase planning generation jobs prices"
+NOT_KNOWN = "and this kit does not know the page sets that it needs. Use an empty RP_REFRESH_WITHOUT."
 KEEPS = "The refresh did not start, and the running data stays."
 
 
@@ -53,6 +54,7 @@ class Names(unittest.TestCase):
             ("lookups stock parts", "forecast", f"RP owns forecast, and forecast needs the page set planning: {RUNS_OF_THE_APP}. Take lookups parts out of the setting."),
             ("parts", "demand", "RP owns demand, and demand needs the page set parts: the page Transfer Demand History shows its part supersessions. Take parts out of the setting."),
             ("stock", "goodsin", "RP owns goodsin, and this kit does not know the page sets that it needs. Use an empty RP_REFRESH_WITHOUT."),
+            ("parts", "masters+", f"RP has the pages of masters, {NOT_KNOWN}"),
         ):
             with self.subTest(given=given, owned=owned):
                 self.assertEqual(self.refused(given, owned), wanted)
@@ -160,6 +162,7 @@ class PageSets(kit.ServiceCase):
             (dict(rp_owners="forecast rp\nseasons odoo\n"), "stock planning", f"RP owns forecast, and {NEEDS_PLANNING}"),
             (dict(rp_owners="demand rp\nforecast rp\n"), "parts", "RP owns demand, and demand needs the page set parts: "),
             (dict(rp_owners="goodsin rp\n"), "stock", "RP owns goodsin, and this kit does not know the page sets that it needs."),
+            (dict(rp_owners="masters pages\n"), "parts", f"RP has the pages of masters, {NOT_KNOWN}"),
             (dict(rp_owners=None), "planning", f"There is no answer who owns forecast, and {NEEDS_PLANNING}"),
             (dict(rp_owners="", running=[]), "planning", f"There is no answer who owns forecast, and {NEEDS_PLANNING}"),
         ):
@@ -190,13 +193,49 @@ class PageSets(kit.ServiceCase):
                 self.ok("refresh", "--all")
                 self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json"]])
                 good = self.last_refresh()["GOOD"]
-        self.set_state(odoo_owners=None, rp_owners="")
-        self.assertIn("There is no answer who owns forecast", self.refused(1, "refresh"))
         self.set_state(odoo_owners=[["forecast", "rp"]], rp_owners="forecast rp\n")
         self.ok(*self.leave_out("stock"))
         self.ok("refresh")
         self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json", "--without", "stock"]])
         self.assertEqual([call["action"][:8] for call in self.actions("run")][0], kit.OWNERS_RUN)
+
+    def test_a_refresh_refuses_a_set_when_rp_has_the_pages_of_a_domain(self):
+        self.ok(*self.leave_out("parts", "install"))
+        text = f"RP_REFRESH_WITHOUT=parts cannot be used. RP has the pages of masters, {NOT_KNOWN} {KEEPS}"
+        for state in (dict(odoo_owners=[["masters", "pages"]]), dict(odoo_owners=[["masters", "odoo"]], rp_owners="masters pages\n")):
+            with self.subTest(state=state):
+                self.set_state(**{"rp_owners": "", **state})
+                self.assertIn(text, self.refused(1, "refresh", "--dry-run"))
+                self.assertIn(text, self.refused(1, "refresh"))
+                self.assertEqual((self.loads(), self.last_refresh()["RESULT"]), ([], "failed"))
+        self.ok("refresh", "--all")
+        self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json"]])
+        self.set_state(odoo_owners=[["masters", "odoo"]], rp_owners="masters odoo\n")
+        self.ok("refresh")
+        self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json", "--without", "parts"]])
+
+    def test_a_refresh_leaves_out_nothing_without_an_answer_of_both_sides(self):
+        self.ok(*self.leave_out("purchase", "install"))
+        for state, side, cause in (
+            (dict(odoo_owners=None, rp_owners="purchase odoo\n"), "Odoo", "The database of the App does not say who owns each domain: "),
+            (dict(odoo_owners=[["purchase", "odoo"]], rp_owners=None), "RP", ""),
+        ):
+            with self.subTest(side=side):
+                self.set_state(**state)
+                text = f"RP_REFRESH_WITHOUT=purchase cannot be used now: there is no answer from {side} who owns each domain, and a domain of RP can need these page sets."
+                for more in (("--dry-run",), ("--timer",), ()):
+                    message = self.refused(1, "refresh", *more)
+                    self.assertIn(text, message)
+                    self.assertIn(cause, message)
+                    self.assertIn(f"or load all page sets: sudo bash rp-service.sh refresh --all. {KEEPS}", message)
+                    self.assertEqual(self.loads(), [])
+                self.assertEqual(self.last_refresh()["RESULT"], "failed")
+        self.set_state(odoo_owners=[["purchase", "odoo"]], rp_owners="purchase odoo\n")
+        self.ok("refresh", "--timer")
+        self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json", "--without", "purchase"]])
+        self.set_state(odoo_owners=None)
+        self.ok("refresh", "--all")
+        self.assertEqual(self.loads(), [[*LOAD, "/reports/last.json"]])
 
     def test_a_release_that_does_not_start_gives_the_earlier_setting_back(self):
         self.ok(*self.leave_out("stock", "install"))

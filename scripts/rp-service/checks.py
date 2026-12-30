@@ -70,7 +70,7 @@ NEEDED = {
     "seasons": {},
 }
 SWAPPED = "swapped"
-UNKNOWN = "?"
+OWNED = {"": "RP owns", "+": "RP has the pages of", "?": "There is no answer who owns"}
 ALARMS = "rp.alarms/1"
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
 ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+(?: [A-Z]+)*)(?:: ?(.*))?")
@@ -400,8 +400,8 @@ def left_out(given, owned):
         raise ValueError(f"This release has no page set {', '.join(unknown)}. Its page sets are: {' '.join(carry.ORDER)}.")
     absent = without_need(carry.find(), names)
     for mark in owned.split():
-        owner = mark.removesuffix(UNKNOWN)
-        said = f"RP owns {owner}" if owner == mark else f"There is no answer who owns {owner}"
+        owner = mark.rstrip("+?")
+        said = f"{OWNED[mark.removeprefix(owner)]} {owner}"
         if owner not in NEEDED:
             raise ValueError(f"{said}, and this kit does not know the page sets that it needs. Use an empty RP_REFRESH_WITHOUT.")
         for name, reason in NEEDED[owner].items():
