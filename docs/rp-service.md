@@ -8,7 +8,7 @@ the App into a new database and then puts that database into service.
 | Part | Where |
 | --- | --- |
 | Folder | `/opt/perodua-rp` |
-| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs. With `RP_WORKER=on` also `worker` |
+| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs. With `RP_WORKER=on` also `worker`, and beside it `changes` with `RP_CHANGES=on` and `jobs` with `RP_JOBS=on` |
 | Port | `127.0.0.1:18762`, only for nginx on the same server |
 | Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes). `perodua-rp-backup.timer` and `perodua-rp-alarms.timer` are off by default |
 | Locks | One command of `rp-service.sh` for each service at a time. One `refresh`, `backup` or `restore` at a time on the server. `install`, `update`, `refresh`, `backup` and `restore` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
@@ -39,8 +39,12 @@ The commit of the application must be on `origin/master`.
    bash scripts/rp-image.sh build COMMIT > /tmp/release.env
    ```
 
-4. Copy the four lines of `/tmp/release.env` into `scripts/rp-service/release.env`
+4. Copy the five lines of `/tmp/release.env` into `scripts/rp-service/release.env`
    and commit the kit.
+
+`RP_ORACLE_QUERIES` has the digest of each demand query (`rp_pos_demand_*`) in the
+Oracle adapter of the commit, with the database link `ENTGP2`. RP reads Oracle only when
+the running adapter has the same queries. Keep this line when you merge two kit branches.
 
 The push uses the saved Docker login of the Mac. The three images are the service,
 the refresh and the database (PostgreSQL 16). The web image is not built: the
@@ -77,6 +81,7 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_APP_DIR` | The folder of the App: its web image, its database host and its password file |
 | `RP_SOURCE_DATABASE`, `RP_COMPANY` | The database and the company that the refresh reads. The database must be the `DB_NAME` of the App in `RP_APP_DIR` |
 | `RP_DB_MEMORY` | The memory limit of the database, 4g or more. With as many rows as `/dev`, a refresh needs more than 1 GB in its step `documents`. Above the limit the kernel stops the database: the refresh fails, the pages keep the old data, and they are away for some seconds |
+| `RP_REFRESH_MEMORY` | The memory limit of a refresh: 3g for a new service. A service of an older kit keeps its saved value, 2g. Raise it with `update --config FILE` |
 | The other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
 | `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped. A service with a proof of the forecasts (`reports/forecast-proof.json`) needs 120, because the proof is a part of the refresh |
@@ -86,13 +91,18 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_WORKER` | `on` or `off` (default). See [The worker](#the-worker) |
 | `RP_WORKER_MEMORY` | The memory limit of the worker (default 1g) |
 | `RP_GATEWAY_URL` | The address of the Gateway of the App in the network of the App: `http://odoo:8069/perodua/api/v1`. Empty by default |
+| `RP_ADAPTER_URL` | The address of the Oracle adapter of this App by the name of its container, such as `http://perodua-oracle-adapter2:8793`. Empty (default): RP reads nothing from Oracle. See [The Oracle adapter](#the-oracle-adapter) |
+| `RP_CHANGES` | `on` or `off` (default). `on` runs the container `changes`: it reads the changes of the App at once and compares the records of both sides. It needs the worker |
+| `RP_CHANGES_MEMORY` | The memory limit of `changes` (default 384m) |
+| `RP_JOBS` | `on` or `off` (default). `on` runs the container `jobs`: the timed jobs of RP and the queue of its Gateway. It needs the worker. A job works only when RP owns its domain |
+| `RP_JOBS_MEMORY` | The memory limit of `jobs` (default 384m) |
 
 When the server has no memory left, the kernel stops the containers of this
 service before the App. The database has at most 2 CPUs and the refresh 1 CPU.
 
 The database makes its two passwords at its first start and keeps them in Docker
-volumes. Only the refresh container and the worker have a way to the database server
-of the App. They read the password file of the App, mounted read only.
+volumes. Only the refresh container, the worker, `changes` and `jobs` have a way out of the
+networks of the service. All but `jobs` read the password file of the App, mounted read only.
 
 ## 3. First refresh
 
@@ -298,11 +308,94 @@ does not stay up after an `update`, the last good service runs again.
 A roll of the App makes a new `odoo` container. The worker finds it again without a command.
 To remove an App with its network, first switch the worker off.
 
+### The Oracle adapter
+
+The worker reads the demand history from Oracle through the Oracle adapter of its App. The
+page Demand Loads needs it. With an empty `RP_ADAPTER_URL` this page names what is missing, and
+all other pages work.
+
+Oracle locks the shared account of the adapter after three refused logins, and only the
+database administrator of the client opens it. So these commands ask Oracle nothing: `install`,
+`update`, `status`, `alarms`, `adapter-key`, `tool adapter` and `tool demand-source`. They read
+the version page of the adapter, which needs no login. Only `tool adapter oracle` opens Oracle,
+one time, and only after the key and all queries are good. It never tries a refused login again.
+
+First give the adapter an own key for RP (deploy note B-OXT4 of the application): a file beside
+`serve_api.key`, mounted read only into the container of the adapter, and the setting
+`ISS_SERVE_RP_API_KEY_FILE`. The key of the App does not open RP to Oracle: RP refuses it.
+
+1. Write a file with this line. For the App of `/uat` the name is
+   `http://perodua-oracle-adapter-uat:8793`.
+
+   ```
+   RP_ADAPTER_URL=http://perodua-oracle-adapter2:8793
+   ```
+
+2. Update the service:
+
+   ```bash
+   sudo bash rp-service.sh update --config FILE --dry-run
+   sudo bash rp-service.sh update --config FILE
+   sudo bash rp-service.sh status
+   ```
+
+   `update` finds the container of the adapter in the network of the App and the file of its key
+   for RP. It copies the key into the volume `adapter`, only for the user of the containers, and
+   proves it before the service changes. No command shows the key. `status` must show
+   `Adapter:  set, answers`.
+3. Open Oracle one time. The command shows the name of the database:
+
+   ```bash
+   sudo bash rp-service.sh tool adapter oracle
+   ```
+
+4. When RP owns the demand history, approve this database and the queries, one time for the HQ
+   and one time for the RPPCs. `N` is the number of the Odoo user who approves. The user must
+   have opened RP one time.
+
+   ```bash
+   sudo bash rp-service.sh tool demand-source hq --user N --database NAME
+   sudo bash rp-service.sh tool demand-source rppc --user N --database NAME
+   ```
+
+   To replace an approval, add `--version` with the version of the present one.
+
+A first `update` with the adapter stops before it changes the service when one of these is
+missing:
+
+| Need | Reason |
+| --- | --- |
+| `RP_WORKER=on` | Only the worker, and the timed jobs beside it, use the key |
+| `RP_ORACLE_QUERIES` in `release.env` | It has the approved queries |
+| The container of the address, in the network of the App in `RP_APP_DIR` | The service of `/dev` cannot take the adapter of `/uat` |
+| The own key of RP in the adapter | The adapter must know RP as RP. It then permits only the write targets of RP |
+| The same queries | A changed query needs a review and a new release |
+
+A later `update` gives only a warning when the adapter is away: RP then reads nothing from
+Oracle until the adapter answers. `status` shows the reason, and the timer of the alarms opens
+the alarm `ADAPTER`.
+
+After the adapter has a new key, run `adapter-key`. RP needs no restart:
+
+```bash
+sudo bash rp-service.sh adapter-key
+```
+
+To take the adapter away, run `update --config FILE` with the line `RP_ADAPTER_URL=`. It also
+removes the key from the volume. The key in the adapter does not change.
+
+The volume `imports` holds the rows of Oracle for each Dry-run. It is not in the backup: the rows
+are a copy of Oracle, and the database has the digest of each file, the plan and the result. A
+restore on the same server keeps the volume. On a new server it is empty: Apply of an older
+Dry-run then fails with `The capture is unavailable.`, and a new Dry-run reads the rows again.
+RP removes no file of this volume. `uninstall --purge` removes it.
+
 ### Alarms
 
 `timer on alarms` starts `perodua-rp-alarms.timer`. Each 5 minutes it reads the `ALARM` and
-`CLEAR` lines of the worker and the last comparison. It writes `reports/alarms.json` and one
-line into the journal for each change:
+`CLEAR` lines of the worker and the last comparison. With `RP_CHANGES=on` and `RP_JOBS=on` it also reads their
+lines, and with `RP_ADAPTER_URL` it asks the adapter for its version. It writes
+`reports/alarms.json` and one line into the journal for each change:
 
 ```bash
 sudo journalctl -u perodua-rp-alarms.service | grep -E 'ALARM|CLEAR'
@@ -314,7 +407,8 @@ or decision: they are in the journal and under `events` in the file, and they do
 
 | Code | Meaning |
 | --- | --- |
-| `WORKER` | The container of the worker does not run |
+| `WORKER`, `CHANGES`, `JOBS` | The container of the worker, `changes` or `jobs` does not run |
+| `ADAPTER` | RP cannot use the Oracle adapter. The text has the reason: see [The Oracle adapter](#the-oracle-adapter) |
 | `SETTINGS`, `ACCOUNT` | The address or the key is wrong, or the account has no right |
 | `SILENT` | The App does not answer |
 | `LATE`, `QUEUE` | Changes wait for more than 5 minutes, or the App does not work on them |
@@ -336,6 +430,9 @@ the standard error.
 | `tool comparison [--last]` | Compares all forecasts of both sides, or shows the last report of the worker. It ends with 0 (equal), 4 (a difference, or the App refuses a change) or 1 (not compared) |
 | `tool proof show`, `tool proof add FILE` | Shows the proof of the forecasts, or adds the result of two copies |
 | `tool gateway` | Asks the Gateway of the App for a batch that does not exist, with the saved key and then with a wrong key. It ends with 0 only when the App takes the first and refuses the second |
+| `tool adapter` | Proves that the Oracle adapter knows the saved key as the key of RP and has the approved queries. It asks Oracle nothing |
+| `tool adapter oracle` | The same, and then the adapter opens Oracle one time. It shows the name of the database |
+| `tool demand-source hq\|rppc --user N --database NAME [--version N]` | Approves the database and the queries of the release for the demand loads. RP must own the demand history |
 | `tool sql runs` | `{"open": 0, "names": []}`: the open runs of RP |
 | `tool sql waiting` | `{"rows": 0, "codes": {}, "refused": 0, "waiting": 0, "decisions": 0}`: `waiting` is the sum of the rows and the decisions on their way to the App. `refused` and `codes` are the rows that the App refused |
 | `tool sql owner` | `{"forecast": {"owner": "rp", "since": "2026-12-27T05:00:00Z"}}`: the owner of each domain in RP |
@@ -343,7 +440,7 @@ the standard error.
 | `api stop`, `api start` | Takes the pages of RP away and back. The worker goes on |
 | `owner forecast odoo` | The way back: RP gives the forecasts back. It needs `api stop`, no open run, and no row that waits or that the App refused |
 
-`tool sql` and `tool gateway` only read and need no lock. All other commands of this table end with 3 while
+`tool sql`, `tool gateway` and `tool adapter` only read and need no lock. All other commands of this table end with 3 while
 another command of the same service runs.
 
 ## Switch the refresh timer off and on
@@ -602,10 +699,13 @@ sudo sed -i '/^RP_REFRESH_LIMIT=/d' /opt/perodua-rp/rp-service.env /opt/perodua-
 An older kit also does not know the choice of `timer off`: its `update` starts the
 refresh timer again.
 
-`RP_BACKUP_TIME`, `RP_BACKUP_KEEP`, `RP_WORKER`, `RP_WORKER_MEMORY` and `RP_GATEWAY_URL` are in
-the saved settings only when they are not the default. Delete these lines too before you run
-`update` from an older kit. Before that, run `timer off alarms` and `update` with `RP_WORKER=off`
-from this kit: an older script does not stop the worker. When the
+`RP_BACKUP_TIME`, `RP_BACKUP_KEEP`, `RP_WORKER`, `RP_WORKER_MEMORY`, `RP_GATEWAY_URL`,
+`RP_ADAPTER_URL`, `RP_CHANGES`, `RP_CHANGES_MEMORY`, `RP_JOBS` and `RP_JOBS_MEMORY` are in
+the saved settings only when they are not the default. Delete the lines that the older kit does
+not know before you run its `update`. Before that, run `timer off alarms` and `update` with
+`RP_ADAPTER_URL=`, `RP_CHANGES=off`, `RP_JOBS=off` and, for a kit without a worker, `RP_WORKER=off`
+from this kit: an older script does not stop these containers and does not remove the key.
+A `release.env` with `RP_ORACLE_QUERIES` also needs this kit or a later one. When the
 first service goes back to an older kit, no load of the second service starts, because the
 older script does not know the lock of the loads.
 
@@ -650,6 +750,9 @@ RP_SOURCE_DATABASE=perodua_uat
 | `RP_WORKER is on` in a message of `update` | The message names what is missing: see [Switch it on](#switch-it-on) |
 | `Worker:   on, and its container does not run` | `sudo docker logs` of the `worker` container, correct the cause, then `update` |
 | `Alarms:   1 open` or more | Read the text under the line, and the table in [Alarms](#alarms) |
+| `Adapter:  set, and RP cannot use it` | The line has the reason. `refuses the key`: run `adapter-key`; when it says the same, start the adapter again, because it reads its key only at its start. `is not the approved one`: the adapter has a changed query, and RP waits for a release that approves it. `names no running container`: a roll made the adapter with another name, or it stopped |
+| `Oracle refused the login of the adapter` | Do not repeat the command and do not start the adapter again. Tell the database administrator of the client |
+| `Changes:` or `Jobs:` with `does not run` | `sudo docker logs` of this container, correct the cause, then `update` |
 | `Pages:    away` | Somebody ran `api stop`. Run `sudo bash rp-service.sh api start` |
 | `RP_REFRESH_LIMIT=60 is below 120` | Put `RP_REFRESH_LIMIT=120` into a file and run `update --config FILE` |
 | `Backup: failed` | Read the message, or `sudo journalctl -u perodua-rp-backup.service`. Correct the cause, then run `backup`. The older files stay |
