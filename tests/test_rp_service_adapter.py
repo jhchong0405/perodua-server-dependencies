@@ -417,7 +417,7 @@ class Background(AdapterCase):
                          {"RP_CHANGES_MEMORY": "384m", "RP_JOBS": "on", "RP_JOBS_MEMORY": "256m", "RP_ADAPTER_URL": ADDRESS})
         status = self.ok("status")
         self.assertIn("Changes:  on, running since 2026-12-27T05:00:00Z\nJobs:     on, running since 2026-12-27T05:00:00Z\n", status)
-        self.assertIn("refresh 2g, worker 1g, changes 384m, jobs 256m\n", status)
+        self.assertIn("refresh 3g, worker 1g, changes 384m, jobs 256m\n", status)
         for args, later in ((("update", "--release", self.release), ["up"]), (("stop",), ["stop", "db1"])):
             self.ok(*args)
             self.assertLess(self.place(self.ALL), self.place(later))
@@ -508,6 +508,17 @@ class Background(AdapterCase):
         self.deploy("update")
         self.assertEqual(self.ok("alarms"), "CLEAR kit ADAPTER\n")
         self.assertNotIn("/v1/health", self.server.asked)
+
+
+class Memory(AdapterCase):
+    def test_a_new_service_gives_a_refresh_3g_and_an_older_one_keeps_its_value(self):
+        self.deploy()
+        self.assertEqual(self.values()["RP_REFRESH_MEMORY"], "3g")
+        file = self.dir / "rp-service.env"
+        file.write_text(file.read_text().replace("RP_REFRESH_MEMORY=3g", "RP_REFRESH_MEMORY=2g"))
+        self.ok("update", "--release", self.release)
+        self.assertEqual(self.values()["RP_REFRESH_MEMORY"], "2g")
+        self.assertIn("RP_REFRESH_MEMORY=2g\n", file.read_text())
 
 
 if __name__ == "__main__":

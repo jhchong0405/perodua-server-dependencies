@@ -2112,7 +2112,7 @@ class Worker(WorkerCase):
         self.assertNotIn(["stop", "-t"], [args[:2] for args in self.docker()])
         status = self.ok("status")
         self.assertIn("Worker:   off\nGateway key: missing\n", status)
-        self.assertIn("refresh 2g\n", status)
+        self.assertIn("refresh 3g\n", status)
         self.assertIn("Adapter:  off\nChanges:  off\nJobs:     off\n", status)
         self.assertNotIn("Alarms:", status)
 
@@ -2129,7 +2129,7 @@ class Worker(WorkerCase):
         self.assertLess(self.place(["run", "--rm", "--pull", "never", "--network", "none"]), self.place(["up"]))
         status = self.ok("status")
         self.assertIn("Worker:   on, running since 2026-12-27T05:00:00Z\nGateway key: there\n", status)
-        self.assertIn("refresh 2g, worker 1g\n", status)
+        self.assertIn("refresh 3g, worker 1g\n", status)
         self.assertIn("Timer:    perodua-rp-alarms.timer: off, the default\n", status)
         self.ok("update", "--release", self.release)
         self.assertTrue(self.actions("up")[0]["worker"])
