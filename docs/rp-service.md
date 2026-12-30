@@ -375,6 +375,17 @@ A later `update` gives only a warning when the adapter is away: RP then reads no
 Oracle until the adapter answers. `status` shows the reason, and the timer of the alarms opens
 the alarm `ADAPTER`.
 
+When the queries of the adapter are not those of the running release, RP must not read with the
+older approval in its database. So `update` holds the key back before the new worker starts, and
+the timer of the alarms does the same at its next run. RP then has no key: the page Demand Loads
+says that RP is not connected, and the alarm `ADAPTER` names the query. When the queries are the
+same again, the timer of the alarms gives RP the key back without a restart. Without this timer,
+run `adapter-key`.
+
+An `update` that does not start leaves the adapter as it was: the last good release gets its
+address and its key back. A new key of the same adapter stays, because the adapter does not take
+the older one any more.
+
 After the adapter has a new key, run `adapter-key`. RP needs no restart:
 
 ```bash
@@ -750,7 +761,7 @@ RP_SOURCE_DATABASE=perodua_uat
 | `RP_WORKER is on` in a message of `update` | The message names what is missing: see [Switch it on](#switch-it-on) |
 | `Worker:   on, and its container does not run` | `sudo docker logs` of the `worker` container, correct the cause, then `update` |
 | `Alarms:   1 open` or more | Read the text under the line, and the table in [Alarms](#alarms) |
-| `Adapter:  set, and RP cannot use it` | The line has the reason. `refuses the key`: run `adapter-key`; when it says the same, start the adapter again, because it reads its key only at its start. `is not the approved one`: the adapter has a changed query, and RP waits for a release that approves it. `names no running container`: a roll made the adapter with another name, or it stopped |
+| `Adapter:  set, and RP cannot use it` | The line has the reason. `refuses the key`: run `adapter-key`; when it says the same, start the adapter again, because it reads its key only at its start. `is not the approved one`: the adapter has a changed query, and RP waits for a release that approves it. The key is held back until then. `answers again, and RP does not use it yet`: the queries are the approved ones again; wait for the timer of the alarms, or run `adapter-key`. `names no running container`: a roll made the adapter with another name, or it stopped |
 | `Oracle refused the login of the adapter` | Do not repeat the command and do not start the adapter again. Tell the database administrator of the client |
 | `Changes:` or `Jobs:` with `does not run` | `sudo docker logs` of this container, correct the cause, then `update` |
 | `Pages:    away` | Somebody ran `api stop`. Run `sudo bash rp-service.sh api start` |

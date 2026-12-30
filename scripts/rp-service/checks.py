@@ -51,6 +51,7 @@ ANSWER_LIMIT = 64 * 1024
 VERSION_LIMIT = 4 * 1024 * 1024
 ADAPTER_KEY = re.compile(r"[\x21-\x7e]{32,}")
 READS = "oracle-direct/1"
+UNAPPROVED = 5
 CHANNELS = ("norm", "stkmon", "camp")
 DEMAND = {"hq": "rp_pos_demand_", "rppc": "rp_pos_demand_centre_"}
 LOCKED = (
@@ -74,6 +75,10 @@ EMPTY = (
     " and a value with only rp removes them. Give the full present value,"
     " or {} when the hub must have no other client."
 )
+
+
+class Unapproved(ValueError):
+    pass
 
 
 def single(items):
@@ -306,9 +311,9 @@ def named_queries(root, version, text):
     there = {row["name"]: str(row.get("sqlSha256")) for row in version.get("datasets") or ()}
     for name, digest in approved(text).items():
         if name not in there:
-            raise ValueError(f"The adapter at {root} has no query {name}. RP reads nothing.")
+            raise Unapproved(f"The adapter at {root} has no query {name}. RP reads nothing.")
         if there[name] != digest:
-            raise ValueError(
+            raise Unapproved(
                 f"The query {name} of the adapter at {root} is not the approved one:"
                 f" {there[name][:12]} in place of {digest[:12]}. RP reads nothing before a release approves it."
             )
@@ -508,5 +513,8 @@ if __name__ == "__main__":
     try:
         if (answer := main(sys.argv[1:])) is not None:
             print(answer)
+    except Unapproved as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(UNAPPROVED)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         sys.exit(f"ERROR: {error}")

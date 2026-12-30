@@ -33,7 +33,8 @@ DB_NEEDS=4
 API=/uiux/api
 GATEWAY=http://odoo:8069/perodua/api/v1
 ADAPTER=http://perodua-oracle-adapter2:8793
-ADAPTER_KEY=ISS_SERVE_RP_API_KEY_FILE KEY_PLACE=/run/rp/adapter/key ADAPTER_FILE=''
+ADAPTER_KEY=ISS_SERVE_RP_API_KEY_FILE KEY_FOLDER=/run/rp/adapter ADAPTER_FILE=''
+HELD_KEY=.key.held OLD_KEY=.key.old UNAPPROVED=5 PROOF=''
 BACKGROUND=(worker changes jobs)
 LEDGER=forecast-proof.json PROOF_LIMIT=120
 DIFFERENT=2 WITH_DIFFERENCE=4
@@ -67,7 +68,7 @@ PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
 NO_CALCULATE=0 WITH_ROLL_LOCK=0 DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
-TEMP_DIR='' STAGE='' COPY='' LENT='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
+TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -119,7 +120,9 @@ update     The same on an installed service, with new images, settings or files.
            With RP_ADAPTER_URL the worker also reads Oracle through the adapter of
            this App. The command takes the own key of RP from the file that the
            adapter reads, proves it, and compares the queries of the adapter with
-           those that the release approves. It asks Oracle nothing. An empty
+           those that the release approves. It asks Oracle nothing. When the queries
+           are not the same later, update and alarms hold the key back, and RP reads
+           nothing from Oracle until they are the same again. An empty
            RP_ADAPTER_URL takes the key out of RP again. RP_CHANGES=on runs the
            reader of the changes of the App, and RP_JOBS=on runs the timed jobs of
            RP. Both need the worker.
@@ -747,11 +750,21 @@ adapter_place() {
     fi
     printf '%s' "$file"
 }
-had_adapter() { grep -qsxF -- "RP_ADAPTER_URL=$RP_ADAPTER_URL" "$DEPLOY_DIR/rp-service.env" && has_key adapter; }
+adapter_key_name() {
+    local folder name
+    folder=$(volume_folder adapter) && [[ -n $folder ]] || return 1
+    for name in key "$HELD_KEY"; do
+        [[ -s $folder/$name ]] || continue
+        printf '%s' "$name"
+        return 0
+    done
+    return 1
+}
+had_adapter() { grep -qsxF -- "RP_ADAPTER_URL=$RP_ADAPTER_URL" "$DEPLOY_DIR/rp-service.env" && adapter_key_name > /dev/null; }
 check_adapter() {
     local found
     if ! adapter_on; then
-        ! has_key adapter || warn 'RP_ADAPTER_URL is empty: this update takes the key of the Oracle adapter out of RP. RP then reads nothing from Oracle'
+        ! adapter_key_name > /dev/null || warn 'RP_ADAPTER_URL is empty: this update takes the key of the Oracle adapter out of RP. RP then reads nothing from Oracle'
         return 0
     fi
     [[ -n $RP_ORACLE_QUERIES ]] \
@@ -766,11 +779,11 @@ check_adapter() {
 }
 adapter_proof() {
     quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --network "$APP_NETWORK" --volume "${PROJECT}_adapter:${KEY_PLACE%/*}:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
-        - adapter-proof "$RP_ADAPTER_URL" "${KEY_PLACE%/*}/$1" "$RP_ORACLE_QUERIES" "${@:2}" < "$CHECKS"
+        --network "$APP_NETWORK" --volume "${PROJECT}_adapter:$KEY_FOLDER:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
+        - adapter-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$1" "$RP_ORACLE_QUERIES" "${@:2}" < "$CHECKS"
 }
 new_key_good() { adapter_proof .key.new; }
-save_key() {
+new_key() {
     local volume=$1 name=${PROJECT}_$1 folder
     quick docker volume create --label "com.docker.compose.project=$PROJECT" --label "com.docker.compose.volume=$volume" "$name" > /dev/null < /dev/null \
         || die "The volume $name was not made. The key was not saved."
@@ -778,42 +791,81 @@ save_key() {
     [[ -d $folder ]] || die "The folder of the volume $name is not on this server. The key was not saved."
     LENT=$folder/.key.new
     if rm -f -- "$LENT" && python3 "$CHECKS" "$volume-key" > "$LENT" && chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT" && chmod 0400 -- "$LENT" \
-        && "${2:-true}" && mv -f -- "$LENT" "$folder/key"; then
-        LENT=''
+        && "${2:-true}"; then
         return 0
     fi
     rm -f -- "$LENT"
     LENT=''
     return 1
 }
+use_new_key() {
+    local folder=${LENT%/*}
+    mv -f -- "$LENT" "$folder/key" || return 1
+    LENT=''
+    rm -f -- "$folder/$HELD_KEY"
+}
+save_key() { new_key "$@" && use_new_key; }
 same_adapter_key() {
+    local folder name
+    folder=$(volume_folder adapter) && name=$(adapter_key_name) || return 1
+    python3 "$CHECKS" adapter-key < "$ADAPTER_FILE" 2> /dev/null | cmp -s -- - "$folder/$name"
+}
+prove_adapter() {
+    local name text
+    PROOF=''
+    name=$(adapter_key_name) || return 0
+    PROOF=0
+    adapter_proof "$name" 2> "$TEMP_DIR/adapter.log" || PROOF=$?
+    ((PROOF)) || return 0
+    text=$(tail -n 1 "$TEMP_DIR/adapter.log")
+    text=${text#ERROR: }
+    warn "RP cannot use the Oracle adapter now, and reads nothing from Oracle until it can: ${text%.}. status shows the reason"
+}
+move_adapter_key() {
+    local name folder
+    name=$(adapter_key_name) && folder=$(volume_folder adapter) || return 0
+    case $1/$name in
+        "$UNAPPROVED/key") mv -f -- "$folder/key" "$folder/$HELD_KEY" ;;
+        "0/$HELD_KEY") mv -f -- "$folder/$HELD_KEY" "$folder/key" ;;
+    esac
+}
+place_adapter_key() {
+    local folder=${LENT%/*} name
+    if [[ -z $LENT ]]; then
+        move_adapter_key "$PROOF"
+        return
+    fi
+    if name=$(adapter_key_name) && [[ ! -e $folder/$OLD_KEY ]]; then ln -- "$folder/$name" "$folder/$OLD_KEY" || return 1; fi
+    use_new_key || return 1
+    printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+}
+take_adapter_back() {
     local folder
-    folder=$(volume_folder adapter) || return 1
-    python3 "$CHECKS" adapter-key < "$ADAPTER_FILE" 2> /dev/null | cmp -s -- - "$folder/key"
+    if [[ $RP_ADAPTER_URL != "$1" ]]; then
+        if [[ -n $LENT ]]; then
+            rm -f -- "$LENT"
+            LENT=''
+        elif folder=$(volume_folder adapter) && [[ -s $folder/$OLD_KEY ]]; then
+            mv -f -- "$folder/$OLD_KEY" "$folder/key" || return 1
+        fi
+    fi
+    ! adapter_on || [[ -n $LENT ]] || prove_adapter
 }
 give_adapter_key() {
-    local text
-    adapter_on && [[ -n $ADAPTER_FILE ]] || return 0
-    if had_adapter && same_adapter_key; then
-        if ! adapter_proof key 2> "$TEMP_DIR/adapter.log"; then
-            text=$(tail -n 1 "$TEMP_DIR/adapter.log")
-            text=${text#ERROR: }
-            warn "RP cannot use the Oracle adapter now, and reads nothing from Oracle until it can: ${text%.}. status shows the reason"
-        fi
-        return 0
-    fi
-    if save_key adapter new_key_good < "$ADAPTER_FILE"; then
-        printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
-    elif had_adapter; then
+    adapter_on || return 0
+    if [[ -n $ADAPTER_FILE ]] && ! { had_adapter && same_adapter_key; }; then
+        ! new_key adapter new_key_good < "$ADAPTER_FILE" || return 0
+        had_adapter || die 'The key of the Oracle adapter was not saved (above), and the running service did not change.'
         warn "The adapter has a new key, and it does not take RP with it (above). The saved key stays, and status shows if the adapter takes that one. Correct the adapter, then run: $(how adapter-key)"
-    else
-        die 'The key of the Oracle adapter was not saved (above), and the running service did not change.'
     fi
+    prove_adapter
 }
 drop_adapter_key() {
     local folder
-    ! adapter_on && has_key adapter && folder=$(volume_folder adapter) || return 0
-    rm -f -- "${folder:?}/key"
+    folder=$(volume_folder adapter) && [[ -n $folder ]] || return 0
+    rm -f -- "$folder/$OLD_KEY"
+    ! adapter_on && adapter_key_name > /dev/null || return 0
+    rm -f -- "$folder/key" "$folder/$HELD_KEY"
     printf 'The key of the Oracle adapter is not in RP any more.\n'
 }
 have_image() { docker image inspect "$1" > /dev/null 2>&1; }
@@ -929,6 +981,7 @@ wait_for_answer() {
 start() {
     local end LIMIT=(timeout -k 30 "$UP_SECONDS")
     stop_worker --all || return 1
+    place_adapter_key || return 1
     compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
     wait_for_answer || return 1
     worker_on || return 0
@@ -947,7 +1000,7 @@ save_good() {
     mv -- "$good.new" "$good"
 }
 switch_back() {
-    local file good=$DEPLOY_DIR/$LAST_GOOD changed=0
+    local file good=$DEPLOY_DIR/$LAST_GOOD changed=0 failed=$RP_ADAPTER_URL
     compose logs --no-color --tail 40 >&2 < /dev/null || true
     [[ -d $good ]] || die 'The RP service does not start (log above). Correct the cause, then run update.'
     for file in "${GENERATION[@]}"; do cmp -s -- "$good/$file" "$DEPLOY_DIR/$file" || changed=1; done
@@ -958,7 +1011,10 @@ switch_back() {
     printf '%s\n' "$UNSAVED" > "$TEMP_DIR/defaults.env"
     read_pairs "$TEMP_DIR/defaults.env" "${SETTINGS[@]}"
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
+    RP_ORACLE_QUERIES=''
+    read_pairs "$DEPLOY_DIR/release.env" "${RELEASE[@]}"
     read_keys
+    take_adapter_back "$failed" || warn "The earlier key of the Oracle adapter did not come back. Run: $(how adapter-key)"
     start || die 'The new release does not start, and the last good one does not start again (logs above). See docs/rp-service.md, Way back.'
     drop_adapter_key
     install_units
@@ -1839,7 +1895,7 @@ need_adapter() {
     adapter_on || die "RP_ADAPTER_URL is empty: RP does not use the Oracle adapter. Put RP_ADAPTER_URL=$ADAPTER into a file and run $(how update) --config FILE"
     find_app_network
     have_image "$RP_REFRESH_IMAGE" || die "The image $RP_REFRESH_IMAGE is not on this server. Run: $(how update)"
-    has_key adapter || die "The key of the Oracle adapter is missing. Run: $(how adapter-key)"
+    SAVED_KEY=$(adapter_key_name) || die "The key of the Oracle adapter is missing. Run: $(how adapter-key)"
 }
 tool_adapter() {
     need_adapter
@@ -1848,7 +1904,7 @@ tool_adapter() {
             "$([[ -z ${ARGS[1]:-} ]] || printf ', and then open Oracle one time')"
         return 0
     fi
-    adapter_proof key "${ARGS[@]:1}" || exit 1
+    adapter_proof "$SAVED_KEY" "${ARGS[@]:1}" || exit 1
 }
 tool_demand-source() {
     local code=0 of=${ARGS[1]} folder=$DEPLOY_DIR/reports more=()
@@ -1860,7 +1916,7 @@ tool_demand-source() {
             "$DATABASE" "$of" "$(< "$TEMP_DIR/queries.json")"
         return 0
     fi
-    adapter_proof key || die 'The adapter does not have the approved queries (above). Nothing was changed.'
+    adapter_proof "$SAVED_KEY" || die 'The adapter does not have the approved queries (above). Nothing was changed.'
     LENT=$folder/.demand-queries.json
     install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$TEMP_DIR/queries.json" "$LENT"
     [[ -z $OLDER ]] || more=(--version "$OLDER")
@@ -1888,8 +1944,8 @@ cmd_tool() {
 }
 
 adapter_answer() {
-    local id text
-    if ! has_key adapter; then
+    local id text name code=0
+    if ! name=$(adapter_key_name); then
         printf 'The key is missing. Run: %s' "$(how adapter-key)"
         return 1
     fi
@@ -1898,13 +1954,19 @@ adapter_answer() {
         printf 'The worker does not run'
         return 1
     fi
-    if text=$(quick docker exec -i "$id" python - adapter-proof "$RP_ADAPTER_URL" "$KEY_PLACE" "$RP_ORACLE_QUERIES" 2>&1 < "$CHECKS"); then
-        printf '%s' "$text"
-        return 0
-    fi
-    text=${text##*$'\n'}
+    text=$(quick docker exec -i "$id" python - adapter-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$name" "$RP_ORACLE_QUERIES" 2>&1 < "$CHECKS") || code=$?
+    ((code == 0)) || text=${text##*$'\n'}
     printf '%s' "${text#ERROR: }"
-    return 1
+    return "$code"
+}
+follow_adapter() {
+    local move
+    move=$1/$(adapter_key_name) || return 0
+    [[ $move == "$UNAPPROVED/key" || $move == "0/$HELD_KEY" ]] && open_lock || return 0
+    if had_adapter && grep -qxF -- "RP_ORACLE_QUERIES=$RP_ORACLE_QUERIES" "$DEPLOY_DIR/release.env"; then
+        move_adapter_key "$1" || warn 'The key of the Oracle adapter did not move. The next run of alarms tries again'
+    fi
+    exec 9>&-
 }
 container_state() {
     local id state=missing
@@ -1915,7 +1977,7 @@ container_state() {
     printf '%s %s' "$state" "$id"
 }
 cmd_alarms() {
-    local file=$DEPLOY_DIR/reports/alarms.json name found state=off since text more=()
+    local file=$DEPLOY_DIR/reports/alarms.json name found state=off since text code=0 more=()
     open_deployment
     exec 8> "$(lock_file "$PROJECT-alarms")"
     flock -w 60 8 || busy 'Another command reads the alarms.'
@@ -1945,7 +2007,9 @@ cmd_alarms() {
         if ! adapter_on; then
             printf 'ADAPTER \n' >> "$TEMP_DIR/kit"
         elif [[ $state == running ]]; then
-            if text=$(adapter_answer); then text=''; fi
+            text=$(adapter_answer) || code=$?
+            ((DRY_RUN)) || follow_adapter "$code"
+            ((code)) || text=''
             printf 'ADAPTER %s\n' "${text//$'\n'/ }" >> "$TEMP_DIR/kit"
         fi
         ask comparison > "$TEMP_DIR/comparison" || printf 'null\n' > "$TEMP_DIR/comparison"
@@ -2005,7 +2069,13 @@ worker_text() {
 adapter_text() {
     local text
     adapter_on || { printf 'off'; return 0; }
-    if text=$(adapter_answer); then printf 'set, answers. %s' "$text"; else printf 'set, and RP cannot use it. %s' "$text"; fi
+    if ! text=$(adapter_answer); then
+        printf 'set, and RP cannot use it. %s' "$text"
+    elif [[ $(adapter_key_name) == "$HELD_KEY" ]]; then
+        printf 'set, answers again, and RP does not use it yet. %s The timer of the alarms gives RP its key back, or run: %s' "$text" "$(how adapter-key)"
+    else
+        printf 'set, answers. %s' "$text"
+    fi
 }
 cmd_status() {
     local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason pages

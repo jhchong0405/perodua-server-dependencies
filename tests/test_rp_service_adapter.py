@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
@@ -18,7 +19,16 @@ ODOO = "made-up-line-of-odoo-0123456789abcdefgh"
 KINDS = {"hq": "rp_pos_demand_", "rppc": "rp_pos_demand_centre_"}
 NAMES = [prefix + channel for prefix in KINDS.values() for channel in ("norm", "stkmon", "camp")]
 DIGESTS = {name: f"{number:x}" * 64 for number, name in enumerate(NAMES, 1)}
-QUERIES = ",".join(f"{name}:{digest}" for name, digest in DIGESTS.items())
+OTHER = {**DIGESTS, "rp_pos_demand_camp": "a" * 64}
+NEW_HOST = "perodua-oracle-adapter3"
+HELD = ".key.held"
+
+
+def approval(digests):
+    return ",".join(f"{name}:{digest}" for name, digest in digests.items())
+
+
+QUERIES = approval(DIGESTS)
 GOOD = "The adapter 0.141.0 knows the key of RP and has the 6 approved queries. RP may write to: nothing."
 OPENS = " Oracle opens: the database is ENTPP2."
 LOCKED = "Do not ask again, and do not start the adapter again: after three refused logins the account is locked"
@@ -110,7 +120,8 @@ class Release(unittest.TestCase):
 class Adapter(AdapterCase):
     def test_an_update_gives_the_worker_the_own_key_of_rp(self):
         output = self.with_adapter()
-        self.assertIn(GOOD + "\nThe key of the Oracle adapter is saved. Only the user 10001 of the containers can read it.\n", output)
+        self.assertIn(GOOD + "\n", output)
+        self.assertIn("\nThe key of the Oracle adapter is saved. Only the user 10001 of the containers can read it.\n", output)
         file = self.key_file()
         found = file.stat()
         self.assertEqual((file.read_text(), stat.S_IMODE(found.st_mode), found.st_uid, found.st_gid), (OWN + "\n", 0o400, 10001, 10001))
@@ -290,6 +301,7 @@ class Adapter(AdapterCase):
         self.server.digests = {}
         self.ok("update", "--release", self.release)
         self.assertIn("has no query rp_pos_demand_norm. RP reads nothing. status shows the reason", self.outputs[-1])
+        self.assertEqual((len(self.actions("up")), self.left()), (1, [HELD]))
 
     def test_an_empty_address_takes_the_key_out_again(self):
         self.with_adapter()
@@ -336,6 +348,102 @@ class Adapter(AdapterCase):
         self.deploy("update")
         self.assertEqual((self.key_file().read_text(), self.key_file(kit.SECOND).read_text()), (OWN + "\n", NEXT + "\n"))
         self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+
+
+class RunningService(AdapterCase):
+    def new_place(self):
+        own = self.place_of_adapter / "new.key"
+        own.write_text(NEXT)
+        self.server.callers[NEXT] = "rp"
+        self.set_state(adapters={HOST: self.adapter(), NEW_HOST: self.adapter(mounts=[f"/run/rp-adapter/rp_api.key|{own}"])})
+        self.on(RP_ADAPTER_URL=f"http://{NEW_HOST}:8793")
+
+    def saved(self):
+        return self.key_file().read_text(), self.left(), self.values().get("RP_ADAPTER_URL")
+
+    def test_a_release_that_compose_refuses_changes_no_key(self):
+        self.with_worker()
+        self.on(RP_ADAPTER_URL=ADDRESS)
+        self.set_state(config=1)
+        self.assertIn("The running service did not change.", self.refused(1, *self.update()))
+        self.assertEqual(self.left(), [])
+        self.set_state(config=0)
+        self.deploy("update")
+        self.new_place()
+        self.set_state(config=1)
+        self.assertIn("The running service did not change.", self.refused(1, *self.update()))
+        self.assertEqual(self.saved(), (OWN + "\n", ["key"], ADDRESS))
+
+    def test_the_last_good_release_gets_the_key_of_its_own_adapter_back(self):
+        self.with_adapter()
+        self.new_place()
+        self.set_state(up=[1, 0])
+        self.assertIn("The last good release runs again", self.refused(1, *self.update()))
+        self.assertEqual(self.saved(), (OWN + "\n", ["key"], ADDRESS))
+        self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+        self.deploy("update")
+        self.assertEqual(self.saved(), (NEXT + "\n", ["key"], f"http://{NEW_HOST}:8793"))
+
+    def test_a_new_key_of_the_same_adapter_stays_when_a_release_does_not_start(self):
+        self.with_adapter()
+        self.server.callers = {NEXT: "rp"}
+        self.own.write_text(NEXT)
+        (self.key_file().parent / ".key.old").write_text("left by an update that was stopped\n")
+        self.newer()
+        self.set_state(up=[1, 0])
+        self.assertIn("The last good release runs again", self.refused(1, "update", "--release", self.release))
+        self.assertEqual(self.saved(), (NEXT + "\n", ["key"], ADDRESS))
+        self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+
+    def test_a_release_with_other_queries_holds_the_key_until_the_adapter_has_them(self):
+        self.with_adapter()
+        self.pins = approval(OTHER)
+        self.newer()
+        for turn in range(2):
+            self.ok("update", "--release", self.release)
+            self.assertIn("The query rp_pos_demand_camp of the adapter at", self.outputs[-1])
+            self.assertIn("is not the approved one: 333333333333 in place of aaaaaaaaaaaa. RP reads nothing before a release approves it.", self.outputs[-1])
+            self.assertEqual((len(self.actions("up")), self.left()), (1, [HELD]), turn)
+        self.assertIn("set, and RP cannot use it. The query rp_pos_demand_camp", self.adapter_line())
+        for args in (("tool", "adapter", "oracle"), ("tool", "demand-source", "hq", "--user", "7", "--database", "ENTPP2"), ("adapter-key",)):
+            self.assertIn("is not the approved one", self.refused(1, *args))
+        self.assertRegex(self.ok("alarms"), r"^ALARM kit ADAPTER: The query rp_pos_demand_camp .* is not the approved one")
+        self.assertEqual(self.left(), [HELD])
+        self.server.digests = OTHER
+        self.assertIn("set, answers again, and RP does not use it yet. ", self.adapter_line())
+        self.assertEqual(self.ok("alarms"), "CLEAR kit ADAPTER\n")
+        self.assertEqual((self.saved(), self.actions("up")), ((OWN + "\n", ["key"], ADDRESS), []))
+        self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+        self.assertNotIn("/v1/health", self.server.asked)
+
+    def test_a_release_with_other_queries_that_does_not_start_leaves_the_key(self):
+        self.with_adapter()
+        self.pins = approval(OTHER)
+        self.newer()
+        self.set_state(up=[1, 0])
+        self.assertIn("The last good release runs again", self.refused(1, "update", "--release", self.release))
+        self.assertEqual(self.saved(), (OWN + "\n", ["key"], ADDRESS))
+        self.assertEqual(self.adapter_line(), f"set, answers. {GOOD}")
+
+    def test_the_alarms_hold_the_key_of_an_adapter_that_comes_back_with_other_queries(self):
+        self.with_adapter()
+        self.server.digests = OTHER
+        self.ok("alarms", "--dry-run")
+        self.assertEqual(self.left(), ["key"])
+        with open(self.lock, "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.ok("alarms")
+        self.assertEqual(self.left(), ["key"])
+        self.ok("alarms")
+        self.assertEqual(self.left(), [HELD])
+        self.server.digests = DIGESTS
+        self.assertIn("RP uses it from its next question.", self.ok("adapter-key"))
+        self.assertEqual(self.left(), ["key"])
+        self.server.digests = OTHER
+        self.ok("alarms")
+        self.on(RP_ADAPTER_URL="")
+        self.assertIn("The key of the Oracle adapter is not in RP any more.\n", self.deploy("update"))
+        self.assertEqual(self.left(), [])
 
 
 class Tools(AdapterCase):
