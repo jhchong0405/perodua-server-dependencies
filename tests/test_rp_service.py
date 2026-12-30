@@ -815,6 +815,13 @@ class Alarms(unittest.TestCase):
         self.assertEqual(self.read(75, self.line(71, "CLEAR forecast-feed SILENT")), ["CLEAR forecast-feed SILENT"])
         self.assertEqual(self.codes(), [])
 
+    def test_an_alarm_with_a_name_of_two_words_is_told_and_ends(self):
+        text = "ALARM change-feed NOT COMPARED: RP could not compare its records with Odoo for one hour (no answer)."
+        self.assertEqual(self.read(5, self.line(1, text)), [text])
+        self.assertEqual(self.codes(), ["NOT COMPARED"])
+        self.assertEqual(self.read(10, self.line(6, "CLEAR change-feed NOT COMPARED")), ["CLEAR change-feed NOT COMPARED"])
+        self.assertEqual(self.codes(), [])
+
     def test_an_alarm_between_two_reads_is_told_too(self):
         late = "ALARM forecast-decision LATE: A decision waits since 2026-12-27T05:01:00Z."
         self.assertEqual(self.read(5, self.line(1, late), self.line(2, "CLEAR forecast-decision LATE")), [late, "CLEAR forecast-decision LATE"])
