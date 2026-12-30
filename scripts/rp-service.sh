@@ -42,14 +42,15 @@ STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
           RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
-          RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY)
+          RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
 LATER=(RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
-       RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY)
+       RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
 RP_DB_MEMORY=4g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=3g
 RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
+RP_REFRESH_WITHOUT=
 RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
 RP_WORKER=off RP_WORKER_MEMORY=1g RP_GATEWAY_URL=
 RP_ADAPTER_URL=
@@ -67,7 +68,7 @@ SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-NO_CALCULATE=0 WITH_ROLL_LOCK=0 DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
+NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 PERSON='' DATABASE='' OLDER=''
 TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
@@ -76,7 +77,7 @@ Usage, on the App server:
        sudo bash rp-service.sh install [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
-       sudo bash rp-service.sh refresh [--timer | --with-roll-lock] [--no-calculate] [--dry-run]
+       sudo bash rp-service.sh refresh [--timer | --with-roll-lock] [--all] [--no-calculate] [--dry-run]
        sudo bash rp-service.sh backup [--timer | --with-roll-lock] [--dry-run]
        sudo bash rp-service.sh restore FILE [--dry-run]
        sudo bash rp-service.sh timer on|off [refresh|backup|alarms] [--dry-run]
@@ -126,6 +127,11 @@ update     The same on an installed service, with new images, settings or files.
            RP_ADAPTER_URL takes the key out of RP again. RP_CHANGES=on runs the
            reader of the changes of the App, and RP_JOBS=on runs the timed jobs of
            RP. Both need the worker.
+           RP_REFRESH_WITHOUT names the page sets of the release that a refresh leaves
+           out, such as "stock export". Their pages are then closed in RP, and the
+           refresh is shorter. Empty, the default, loads all sets. The command refuses
+           a name that the release does not have, and a set that a domain of RP needs.
+           It loads nothing: the next refresh follows the setting.
 --project  The service: ${PROJECTS[0]} (the App of /dev) or ${PROJECTS[1]} (the App of
            /uat). Each one has its own folder, containers, networks, volumes, database,
            port, timers, locks, users and settings. Without --config, an install takes
@@ -141,7 +147,9 @@ refresh    Loads a new RP database from the database of the App and puts it into
            while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, while
            a refresh, a backup or a restore of the other project runs, or when the
            disk has less free space than RP_FREE_DISK. A refresh that runs longer
-           than RP_REFRESH_LIMIT minutes is stopped and counts as failed.
+           than RP_REFRESH_LIMIT minutes is stopped and counts as failed. The end of a
+           refresh and status warn when it used more than three quarters of them.
+           --all loads all page sets one time, in spite of RP_REFRESH_WITHOUT.
            --dry-run loads and checks the new database and then removes it: the
            pages do not change.
            --timer is for the nightly timer: it waits up to 15 minutes for another
@@ -532,6 +540,7 @@ problem() {
     local issuer="^https://($label\\.)+$label(:[0-9]{1,5})?(/[a-z0-9-]+)*$API/oidc\$"
     local base='^http://127\.0\.0\.1:[1-9][0-9]{0,4}(/[a-z0-9-]+)*$'
     local memory='^([1-9][0-9]{0,4})([mg])$' path='^/[A-Za-z0-9._/-]+$'
+    local sets='^([a-z][a-z0-9_]{0,39}( [a-z][a-z0-9_]{0,39})*)?$'
     local gateway="^(http://$label:[1-9][0-9]{0,4}/perodua/api/v1)?\$" adapter='^(http://[a-z][a-z0-9_-]{0,62}:([1-9][0-9]{0,4}))?$'
     case $1 in
         RP_HOST) [[ $value =~ $host ]] || echo 'a full host name in lower case' ;;
@@ -555,6 +564,7 @@ problem() {
             fi ;;
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
+        RP_REFRESH_WITHOUT) [[ $value =~ $sets ]] || echo 'the names of page sets with one space between them, such as stock export, or empty' ;;
         RP_WORKER|RP_CHANGES|RP_JOBS) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
         RP_ADAPTER_URL)
             [[ $value =~ $adapter ]] && ((${BASH_REMATCH[2]:-1} <= 65535)) \
@@ -575,6 +585,11 @@ check_settings() {
 name_low_limit() {
     [[ ! -f $DEPLOY_DIR/reports/$LEDGER ]] || ((RP_REFRESH_LIMIT >= PROOF_LIMIT)) \
         || warn "RP_REFRESH_LIMIT=$RP_REFRESH_LIMIT is below $PROOF_LIMIT, and a refresh of this service also makes the proof of the forecasts. Above the limit the refresh is stopped, and the proof of that night is lost. Put RP_REFRESH_LIMIT=$PROOF_LIMIT into a file and run $(how update) --config FILE"
+}
+name_long_refresh() {
+    local limit=$((RP_REFRESH_LIMIT * MINUTE))
+    [[ $2 =~ ^[0-9]+$ ]] && (($2 * 4 > limit * 3)) || return 0
+    warn "$1 used $((($2 + MINUTE - 1) / MINUTE)) of the $RP_REFRESH_LIMIT minutes of RP_REFRESH_LIMIT. A refresh that needs more is stopped, and the pages keep their old data. Put a higher RP_REFRESH_LIMIT (up to 600) into a file and run $(how update) --config FILE"
 }
 name_low_memory() {
     local size=${RP_DB_MEMORY%[mg]}
@@ -868,6 +883,42 @@ drop_adapter_key() {
     rm -f -- "$folder/key" "$folder/$HELD_KEY"
     printf 'The key of the Oracle adapter is not in RP any more.\n'
 }
+owned_by_rp() {
+    local side
+    for side; do
+        if owners_in "$side" > "$TEMP_DIR/owners" 2> /dev/null; then
+            awk '$2 == "rp" { print $1 }' "$TEMP_DIR/owners"
+        else
+            printf 'forecast?\ndemand?\n'
+        fi
+    done > "$TEMP_DIR/owned"
+}
+check_sets() {
+    local code=0
+    owned_by_rp "$@"
+    SETS=$(quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --entrypoint python "$RP_REFRESH_IMAGE" - left-out "$RP_REFRESH_WITHOUT" "$(sort -u "$TEMP_DIR/owned" | tr '\n' ' ')" \
+        < "$CHECKS" 2> "$TEMP_DIR/sets.log") || code=$?
+    ((code)) || return 0
+    SETS=$(tail -n 1 "$TEMP_DIR/sets.log")
+    case $SETS in
+        'ERROR: '*) SETS="RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT cannot be used. ${SETS#ERROR: }" ;;
+        *) SETS="RP_REFRESH_WITHOUT is set, and the image $RP_REFRESH_IMAGE does not say its page sets (${SETS:-no answer})." ;;
+    esac
+    return 1
+}
+check_new_sets() {
+    local sides=()
+    [[ -n $RP_REFRESH_WITHOUT ]] || return 0
+    ! installed || sides=(RP)
+    check_sets "${sides[@]}" || die "$SETS $1"
+}
+left_out() { python3 "$CHECKS" left-out-text "$DEPLOY_DIR/reports" "$RP_REFRESH_WITHOUT" || true; }
+show_left_out() {
+    local text
+    text=$(left_out)
+    [[ -z $text ]] || printf 'Left out: %s\n' "$text"
+}
 have_image() { docker image inspect "$1" > /dev/null 2>&1; }
 pull_image() {
     ! have_image "$1" || return 0
@@ -1134,6 +1185,7 @@ plan() {
     ! refresh_off || printf '  keep the timer %s off, by choice\n' "${TIMERS[0]}"
     ! backup_on || printf '  back up at %s KL, and at %s KL when the backup is still missing\n' "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
     ! alarms_on || printf '  read the alarms of the worker each 5 minutes\n'
+    [[ -z $RP_REFRESH_WITHOUT ]] || printf '  leave out of each refresh: %s\n' "${SETS:-$RP_REFRESH_WITHOUT (these names are checked after the pull)}"
     printf 'Nothing was changed.\n'
 }
 
@@ -1162,6 +1214,7 @@ cmd_deploy() {
     name_low_limit
     name_other_list
     if ((DRY_RUN)); then
+        ! have_image "$RP_REFRESH_IMAGE" || check_new_sets 'Nothing was changed'
         plan
         return 0
     fi
@@ -1174,6 +1227,7 @@ cmd_deploy() {
     check_revision "$RP_SERVICE_IMAGE"
     check_revision "$RP_REFRESH_IMAGE"
     check_worker_image
+    check_new_sets 'The running service did not change'
     give_adapter_key
     stage
     publish
@@ -1187,6 +1241,7 @@ cmd_deploy() {
     (($(user_count))) || printf 'Next: %s (nobody can sign in yet)\n' "$(how 'allow FILE')"
     route_listed || printf 'Next: add this line to %s, then run: sudo bash https.sh apply\n  %s\n' "$ROUTES_FILE" "$(route_line)"
     ! worker_on || alarms_on || printf 'Next: %s (nobody reads the alarms of the worker yet)\n' "$(how 'timer on alarms')"
+    show_left_out
 }
 
 last() { [[ ! -f $DEPLOY_DIR/$RECORD ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/$RECORD"; }
@@ -1197,6 +1252,7 @@ record() {
     [[ $1 != "done" ]] || good=$ended
     printf 'RESULT=%s\nSTARTED=%s\nENDED=%s\nEXIT=%s\nGOOD=%s\n' "$1" "$2" "$ended" "$3" "$good" > "$file.$$"
     [[ -z ${4:-} ]] || printf 'FILE=%s\n' "$4" >> "$file.$$"
+    [[ -z $USED ]] || printf 'USED=%s\n' "$USED" >> "$file.$$"
     mv -f -- "$file.$$" "$file"
 }
 fresh() {
@@ -1221,7 +1277,7 @@ data_text() {
     fi
 }
 cmd_refresh() {
-    local code=0 started reason report=last.json extra=() LIMIT=(until_end) state='' cause
+    local code=0 started reason report=last.json extra=() LIMIT=(until_end) state='' cause name USED='' names=()
     take_lock 'The refresh did not start, and the running data stays.'
     started=$(now)
     open_deployment
@@ -1234,6 +1290,12 @@ cmd_refresh() {
     name_low_limit
     hold_loads "$started" 'The refresh did not start, and the running data stays.'
     need_database "$started" refresh
+    if ((ALL_SETS == 0)) && [[ -n $RP_REFRESH_WITHOUT ]]; then
+        check_sets Odoo RP || give_up failed "$started" 1 "$SETS The refresh did not start, and the running data stays."
+        printf 'This refresh leaves out: %s\n' "$SETS"
+        read -ra names <<< "$RP_REFRESH_WITHOUT"
+        for name in "${names[@]}"; do extra+=(--without "$name"); done
+    fi
     ((DRY_RUN)) || record running "$started" ''
     END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     drop_unfinished
@@ -1245,6 +1307,7 @@ cmd_refresh() {
     ((DRY_RUN)) || put_report_away
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
+    USED=$((SECONDS - END + RP_REFRESH_LIMIT * MINUTE))
     if ((code == WITHOUT_REPORT)); then
         warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
         code=0
@@ -1265,6 +1328,7 @@ cmd_refresh() {
         [[ -z $LEFT ]] || cause+=', and its container could not be stopped. Correct Docker'
         die "$cause. $(data_text "$code" "$state")${LAST_STEP:+ Its last line was: $LAST_STEP}"
     fi
+    name_long_refresh 'This refresh' "$USED"
     if ((DRY_RUN)); then
         [[ -z $LEFT ]] || die 'The new database is correct, and the container of the check could not be stopped. The running data stays. Correct Docker.'
         printf 'DRY-RUN: the new database is correct, and it is removed again. The running data did not change.\n'
@@ -2109,6 +2173,7 @@ cmd_status() {
     fi
     printf 'Source:   database %s of the App in %s, company %s\n' "$RP_SOURCE_DATABASE" "$RP_APP_DIR" "$RP_COMPANY"
     printf 'Refresh:  %s\n' "$(record_text)"
+    show_left_out
     printf 'Backup:   %s\n' "$(backup_text)"
     [[ ! -f $DEPLOY_DIR/last-restore ]] || printf 'Restore:  %s\n' "$(restore_text)"
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
@@ -2118,6 +2183,7 @@ cmd_status() {
         "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(! worker_on || printf ', worker %s' "$RP_WORKER_MEMORY")" \
         "$(! on changes || printf ', changes %s' "$RP_CHANGES_MEMORY")" "$(! on jobs || printf ', jobs %s' "$RP_JOBS_MEMORY")"
     name_low_limit
+    name_long_refresh 'The last refresh' "$(last USED)"
     reason=$(disk_problem "$DEPLOY_DIR")
     printf 'Disk:     %s\n' "${reason:-more than $RP_FREE_DISK free}"
     compose ps --all < /dev/null
@@ -2219,6 +2285,7 @@ while (($#)); do
         --timer) TIMER=1; GIVEN+=("$1"); shift ;;
         --no-calculate) NO_CALCULATE=1; GIVEN+=("$1"); shift ;;
         --with-roll-lock) WITH_ROLL_LOCK=1; GIVEN+=("$1"); shift ;;
+        --all) ALL_SETS=1; GIVEN+=("$1"); shift ;;
         --last) ONLY_LAST=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
@@ -2244,7 +2311,7 @@ allowed() {
 }
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
-    refresh) allowed --dry-run --timer --with-roll-lock --no-calculate ;;
+    refresh) allowed --dry-run --timer --with-roll-lock --no-calculate --all ;;
     backup) allowed --dry-run --timer --with-roll-lock ;;
     keys|stop|allow|timer|restore|gateway-key|adapter-key|alarms|api|owner) allowed --dry-run ;;
     tool)

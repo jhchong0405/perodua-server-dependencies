@@ -58,6 +58,8 @@ MAKE_KEY = "Run: sudo bash rp-cut.sh key --domain forecast --project "
 NO_BATCH = (404, '{"code": "GATEWAY.BATCH_NOT_FOUND", "detail": "No batch 0."}')
 NO_SIGN_IN = (401, '{"detail": "Incorrect username or password"}')
 STOP_WORKER = ["stop", "-t", "30", "worker1"]
+PAGE_SETS = ["lookups", "partners", "parts", "calendars", "campaigns", "sales", "purchase", "planning", "generation", "jobs", "prices", "pallets",
+             "receiving", "export", "stock", "import", "special", "supersessions", "claims", "finance", "sends", "iss", "ledger", "users", "portals", "audit"]
 UAT_ISSUER = ISSUER.replace("/dev/", "/uat/")
 JWK = {"kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256", "n": "u" * 342, "e": "AQAB"}
 ARCHIVE = "ab" * 32
@@ -253,7 +255,9 @@ def save_report():
         final = state["report_state"] or {"0": "swapped", "4": "running", "137": "running"}.get(str(state["result"]), "failed")
         value = "running" if state["result"] in ("runs", "stopped") else final
         with open(state["reports"] + "/last.json", "w") as file:
-            json.dump({"state": value, "steps": [{"state": "done"}], "run": state["runs"]}, file, indent=1)
+            without = [state["asked"][place + 1] for place, word in enumerate(state["asked"]) if word == "--without"]
+            domains = {name: {"state": "off" if name in without else "loaded"} for name in state["page_sets"]}
+            json.dump({"state": value, "steps": [{"state": "done"}], "run": state["runs"], "documents": {"domains": domains}}, file, indent=1)
 
 
 if (args[0] in ("inspect", "stop", "ps", "rm", "info") or args[:2] == ["logs", "--tail"]) and (
@@ -365,6 +369,11 @@ elif args[:7] == ["run", "--rm", "--pull", "never", "--network", "none", "--entr
     if state["no_module"] in (True, args[args.index("-m") + 1]):
         sys.stderr.write("/usr/bin/python: No module named " + args[args.index("-m") + 1] + "\n")
         status = 1
+elif args[:3] == ["run", "--rm", "--init"] and "left-out" in args:
+    words = args[args.index("-"):]
+    asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True, cwd=os.environ["PYTHONPATH"])
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
 elif args[:3] == ["run", "--rm", "--init"]:
     volume, folder, _ = args[args.index("--volume") + 1].split(":")
     place = f"{os.environ['FAKE_VOLUMES']}/{volume}/_data"
@@ -392,6 +401,7 @@ elif args[:1] == ["pull"]:
     else:
         state["images"].append(args[-1])
 elif args == ["logs", "--follow", "run1"]:
+    time.sleep(0 if state["tool"] else state["slow_load"])
     out = state["tool_out"] if state["tool"] else "copy done tables=48\n"
     if state["result"] == "stopped":
         parent = os.getppid()
@@ -477,6 +487,23 @@ def connect(**given):
     if state["odoo_owners"] is None:
         raise Error(f"connection to {given['host']} port {given['port']} refused: {given['dbname']} for {given['user']}")
     return Connection(state["odoo_owners"])
+'''
+FAKE_CARRY = r'''from collections import namedtuple
+
+Domain = namedtuple("Domain", "name needs")
+NEEDS = {
+    "lookups": "", "partners": "lookups", "parts": "lookups partners", "calendars": "lookups partners", "campaigns": "lookups partners parts",
+    "sales": "lookups parts partners", "purchase": "parts partners", "planning": "parts partners", "generation": "parts partners",
+    "jobs": "sales purchase", "prices": "lookups partners parts sales", "pallets": "jobs", "receiving": "partners parts", "export": "sales",
+    "stock": "parts jobs", "import": "purchase jobs", "special": "sales planning import", "supersessions": "parts", "claims": "jobs",
+    "finance": "sales purchase jobs", "sends": "lookups partners parts", "iss": "sales jobs", "ledger": "", "system": None, "users": "partners",
+    "portals": "", "audit": "",
+}
+ORDER = tuple(NEEDS)
+
+
+def find():
+    return tuple(Domain(name, tuple(needs.split())) for name, needs in NEEDS.items() if needs is not None)
 '''
 FAKE_CURL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -908,7 +935,7 @@ class ServiceCase(unittest.TestCase):
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
-            "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [],
+            "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [], "page_sets": PAGE_SETS, "slow_load": 0,
             "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
@@ -921,6 +948,8 @@ class ServiceCase(unittest.TestCase):
             (fakes / name).chmod(0o755)
         (self.tmp / "modules").mkdir()
         (self.tmp / "modules" / "psycopg.py").write_text(FAKE_PSYCOPG)
+        (self.tmp / "modules" / "tools" / "odoo_exit").mkdir(parents=True)
+        (self.tmp / "modules" / "tools" / "odoo_exit" / "carry.py").write_text(FAKE_CARRY)
         self.lock = lock_path(PROJECT)
         for name in (PROJECT, f"{PROJECT}-keys", SECOND, f"{SECOND}-keys", LOADS):
             self.addCleanup(lock_path(name).unlink, missing_ok=True)

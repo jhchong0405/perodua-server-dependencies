@@ -84,7 +84,8 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_REFRESH_MEMORY` | The memory limit of a refresh: 3g for a new service. A service of an older kit keeps its saved value, 2g. Raise it with `update --config FILE` |
 | The other `_MEMORY` lines | The memory limit of each container |
 | `RP_REFRESH_TIME` | The time of the refresh, KL time. The timer starts again 2 hours later |
-| `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped. A service with a proof of the forecasts (`reports/forecast-proof.json`) needs 120, because the proof is a part of the refresh |
+| `RP_REFRESH_LIMIT` | The longest time of a refresh in whole minutes, 5 to 600 (default 60). A refresh that runs longer is stopped. A service with a proof of the forecasts (`reports/forecast-proof.json`) needs 120, because the proof is a part of the refresh. The end of a refresh and `status` warn when it used more than three quarters of the limit |
+| `RP_REFRESH_WITHOUT` | The page sets that each refresh leaves out, with one space between the names. Empty (default): all sets. See [Leave out page sets](#leave-out-page-sets) |
 | `RP_FREE_DISK` | The free space that the disk must have before a refresh, a backup, a restore and a pull. Below it the command stops |
 | `RP_BACKUP_TIME` | The time of the backup, KL time, when its timer is on (default 01:00). The timer starts again 2 hours later |
 | `RP_BACKUP_KEEP` | The number of backup files that stay, 1 to 365 (default 7) |
@@ -126,6 +127,36 @@ The dry run loads and checks the data and then removes it. `status` must show
 the last good refresh before it is `last.good.json`. When a step fails before the swap, the pages keep the data of the last good refresh. A warning about the report
 file means that the refresh is complete and only its report is missing. A warning about
 a stop after the swap means that the new data is live.
+
+### Leave out page sets
+
+A refresh loads the documents of the App in page sets and compares each page of them with the
+App. A page set that no user of RP needs yet only makes the refresh longer. `RP_REFRESH_WITHOUT`
+names the sets that a refresh leaves out:
+
+```bash
+echo 'RP_REFRESH_WITHOUT=stock export' | sudo tee /root/rp-sets.env
+sudo bash rp-service.sh update --config /root/rp-sets.env --dry-run
+sudo bash rp-service.sh update --config /root/rp-sets.env
+sudo bash rp-service.sh refresh
+```
+
+- The names are those of the release. A wrong name stops `install` and `update` with the list of
+  the right names. A set that needs a named one is left out too, and the message names it.
+- The pages of these sets are closed in RP from the next refresh on. A user opens them in the
+  App. The other pages do not change.
+- `update` loads nothing by itself. The next refresh follows the setting: the nightly one, a
+  refresh by hand, a dry run and the load of a cut.
+- `refresh --all` loads all sets one time. The next refresh follows the setting again.
+- `status` shows `Left out:` with the names, and it says when the running data is different.
+- While RP owns a domain, its sets stay. The forecasts need `planning` and `partners`, and the
+  demand history needs `parts`, with the sets that these three need: `lookups` and `parts`.
+  `update` and each refresh ask for the owner and refuse such a name. A refresh asks the App too,
+  because a cut changes the owner there first. Without an answer, the command keeps the sets of
+  the forecasts and of the demand history. For a domain that this kit does not know, the setting
+  must be empty.
+- A cut stops when the last refresh closed pages that were open before. After the first refresh
+  with a new name, run a second one before a cut.
 
 ## 4. Publish the pages
 
@@ -711,8 +742,8 @@ An older kit also does not know the choice of `timer off`: its `update` starts t
 refresh timer again.
 
 `RP_BACKUP_TIME`, `RP_BACKUP_KEEP`, `RP_WORKER`, `RP_WORKER_MEMORY`, `RP_GATEWAY_URL`,
-`RP_ADAPTER_URL`, `RP_CHANGES`, `RP_CHANGES_MEMORY`, `RP_JOBS` and `RP_JOBS_MEMORY` are in
-the saved settings only when they are not the default. Delete the lines that the older kit does
+`RP_ADAPTER_URL`, `RP_CHANGES`, `RP_CHANGES_MEMORY`, `RP_JOBS`, `RP_JOBS_MEMORY` and
+`RP_REFRESH_WITHOUT` are in the saved settings only when they are not the default. Delete the lines that the older kit does
 not know before you run its `update`. Before that, run `timer off alarms` and `update` with
 `RP_ADAPTER_URL=`, `RP_CHANGES=off`, `RP_JOBS=off` and, for a kit without a worker, `RP_WORKER=off`
 from this kit: an older script does not stop these containers and does not remove the key.
@@ -747,6 +778,8 @@ RP_SOURCE_DATABASE=perodua_uat
 | `Keys: none` or an old time | `sudo bash rp-service.sh keys`. The App must run |
 | `Refresh: failed` | `sudo journalctl -u perodua-rp-refresh.service`, correct the cause, then `refresh` |
 | `Refresh: failed`, and the journal has `The refresh ran longer than N minutes and was stopped.` | Read the last line in the message: it is the last step that ended. Correct the cause of the slow step, or set a higher `RP_REFRESH_LIMIT` with `update --config FILE`. Then run `refresh` |
+| `The last refresh used N of the 60 minutes of RP_REFRESH_LIMIT` | Set a higher `RP_REFRESH_LIMIT` with `update --config FILE` before a longer refresh is stopped, or leave out page sets that nobody needs |
+| `RP_REFRESH_WITHOUT=... cannot be used` | The message has the reason: a name that the release does not have, or a set that a domain of RP needs. Correct the setting with `update --config FILE`. `refresh --all` loads all sets at once |
 | `Refresh: failed`, and the message has `Run refresh again` | The refresh ended without a final report. Run `refresh`. After a good refresh, `status` shows the time of the data |
 | The message has `could not be stopped` or `Docker does not answer` | Docker has a fault. Examine it with `sudo docker ps --all` and `sudo journalctl -u docker`, and correct it. Then run `refresh`: it removes the old container first |
 | `Refresh:  done`, but a page is not in the menu | Read [Pages that RP closes](#pages-that-rp-closes) |

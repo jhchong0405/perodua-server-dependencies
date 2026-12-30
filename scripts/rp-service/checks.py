@@ -20,6 +20,8 @@ checks.py adapter-key             (one line with the key of the Oracle adapter o
 checks.py adapter-proof URL FILE QUERIES [oracle]
 checks.py queries hq|rppc QUERIES (the approved queries of one kind of demand load)
 checks.py owners                  (the owner of each domain in the App, in the container refresh)
+checks.py left-out NAMES OWNED      (in the refresh image: the page sets that a load leaves out, the domains of RP)
+checks.py left-out-text FOLDER NAMES (the folder of the reports)
 checks.py alarms-since FILE
 checks.py alarms-text FILE
 checks.py alarms FILE NEW STATE LOG COMPARISON [KIT]
@@ -59,6 +61,16 @@ LOCKED = (
     " the account is locked, and only the database administrator of the client opens it."
 )
 OWNERS = "public.perodua_domain_owner"
+NEEDED = {
+    "forecast": {
+        "planning": "it has the forecast runs of the App, and the check of a refresh stops without it",
+        "partners": "a calculation reads the company of a supplier contact in it",
+    },
+    "demand": {"parts": "the page Transfer Demand History shows its part supersessions"},
+    "seasons": {},
+}
+SWAPPED = "swapped"
+UNKNOWN = "?"
 ALARMS = "rp.alarms/1"
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z ")
 ALARM = re.compile(r"(\S+) \S+ \S+ (ALARM|CLEAR) ([a-z-]+) ([A-Z]+(?: [A-Z]+)*)(?:: ?(.*))?")
@@ -371,6 +383,55 @@ def owners():
     return "\n".join(f"{domain} {owner}" for domain, owner in found) or None
 
 
+def without_need(domains, names):
+    absent = {name: {name} for name in names}
+    for domain in domains:
+        lost = [need for need in domain.needs if need in absent]
+        if domain.name not in absent and lost:
+            absent[domain.name] = set().union(*(absent[need] for need in lost))
+    return absent
+
+
+def left_out(given, owned):
+    from tools.odoo_exit import carry
+
+    names = list(dict.fromkeys(given.split()))
+    if unknown := [name for name in names if name not in carry.ORDER]:
+        raise ValueError(f"This release has no page set {', '.join(unknown)}. Its page sets are: {' '.join(carry.ORDER)}.")
+    absent = without_need(carry.find(), names)
+    for mark in owned.split():
+        owner = mark.removesuffix(UNKNOWN)
+        said = f"RP owns {owner}" if owner == mark else f"There is no answer who owns {owner}"
+        if owner not in NEEDED:
+            raise ValueError(f"{said}, and this kit does not know the page sets that it needs. Use an empty RP_REFRESH_WITHOUT.")
+        for name, reason in NEEDED[owner].items():
+            if name in absent:
+                cause = " ".join(sorted(absent[name], key=carry.ORDER.index))
+                raise ValueError(f"{said}, and {owner} needs the page set {name}: {reason}. Take {cause} out of the setting.")
+    others = [name for name in absent if name not in names]
+    return " ".join(names) + (f", and so also {' '.join(others)}" if others else "")
+
+
+def loaded_domains(folder):
+    for name in ("last.json", "last.good.json"):
+        try:
+            found = json.loads((Path(folder) / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(found, dict) and found.get("state") == SWAPPED:
+            return (found.get("documents") or {}).get("domains") or {}
+    return {}
+
+
+def left_out_text(folder, given):
+    names, domains = given.split(), loaded_domains(folder)
+    there = [name for name, entry in domains.items() if entry.get("state") == "off"]
+    if domains and set(there) != {name for name in names if name in domains}:
+        now = f"The running data is without {' '.join(there)}." if there else "The running data has all page sets."
+        return f"{' '.join(names) or 'nothing'}, from the next refresh on. {now}"
+    return " ".join(names) or None
+
+
 def alarm_file(path):
     try:
         found = json.loads(Path(path).read_text())
@@ -499,6 +560,10 @@ def main(arguments):
         return queries(*arguments[1:])
     if arguments == ["owners"]:
         return owners()
+    if len(arguments) == 3 and arguments[0] == "left-out":
+        return left_out(*arguments[1:])
+    if len(arguments) == 3 and arguments[0] == "left-out-text":
+        return left_out_text(*arguments[1:])
     if len(arguments) == 2 and arguments[0] == "alarms-since":
         return alarm_file(arguments[1]).get("read_to") or None
     if len(arguments) == 2 and arguments[0] == "alarms-text":
