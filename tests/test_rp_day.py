@@ -38,12 +38,14 @@ ROLES = {"step": "rights", "until": "role-file", "text": "Run the text of python
          " Then run the same command with --role-file FILE"}
 DOOR = {"step": "door", "until": "door", "text": "Let the web tier send /perodua/api/v1/ to RP. Then run the same command with --door and the words of the person who did it"}
 UNDONE, STANDS = {"step": "load", "fail": "undone"}, {"step": "senders", "fail": "stands"}
+SHOWN = {"step": "look", "fail": "shown"}
 WORLD = {
     "go": [], "back": [], "open": False, "command": None, "owner": "pages", "stop": "", "apps": [], "of_rp": 0, "size": 1000, "rights": 0, "targets": 0,
     "owners": {"forecast": "rp", "mvp": "pages"}, "background_fails": 0, "answers": "401", "slow": 0, "dump_fails": 0, "busy": 0,
+    "said": {}, "runs": 0, "shown": False, "of_rp_later": 0, "plans": 3, "plans_fail": 0, "backup_fails": 0, "dies_after": 0,
 }
 FAKE = r'''
-import contextlib, fcntl, io, json, os, re, shlex, signal, sys, time
+import contextlib, fcntl, gzip, io, json, os, re, shlex, signal, sys, time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -101,6 +103,14 @@ def stop(text, code):
     sys.exit(code)
 
 
+def tell(names, command=None, result="running"):
+    found, name = world(), "+".join(names)
+    if command:
+        world(runs=found["runs"] + 1, said={**found["said"], name: f"{command} {name} of 2027-01-05T09:{found['runs']:02}:00+00:00: {result}"})
+    else:
+        world(said={**found["said"], name: found["said"][name].rpartition(": ")[0] + f": {result}"})
+
+
 def day_switch(words):
     command, rest = words[0], words[1:]
     names = [word for word in rest if not word.startswith("--")]
@@ -122,19 +132,24 @@ def day_switch(words):
         print("A1   pages  NCR and Storage Zones. Domains: ncr, zones. After: -")
         out("B1   rp     Goods in. Domains: mvp, zones, goodsin. After: A1, A3, A4, forecast")
     if command == "open":
-        print(json.dumps({"day": "B1", "domain": "mvp", "of_odoo": {"document": 2}, "numbers": {}, "of_rp": {"document": found["of_rp"]} if found["of_rp"] else {}, "moves": 0, "stays": 2}))
-        print(json.dumps({"day": "B1", "jobs_that_odoo_still_runs": []}))
+        for name in names or ("B1", "B2"):
+            count = found["of_rp" if name == "B1" else "of_rp_later"]
+            print(json.dumps({"day": name, "domain": "mvp", "of_odoo": {"document": 2}, "numbers": {}, "of_rp": {"document": count} if count else {}, "moves": 0, "stays": 2}))
+            print(json.dumps({"day": name, "jobs_that_odoo_still_runs": []}))
         out("Open documents of Odoo: 2. A deletion waits until this number is 0.", 1)
     if command == "status":
-        out(f"go {'+'.join(names)} of 2027-01-05: done")
+        out(found["said"].get("+".join(names), f"{'+'.join(names)}: no command ran yet") + "\nClosed time: none")
     if command == "abort":
         if not found["open"]:
             stop("STOP: No day is open here.", 4)
+        if found["shown"]:
+            stop(f"STOP: People can work on these pages already. Run back {' '.join(names)}.", 4)
         if not apply:
             out("DRY RUN of abort. Nothing was changed. --apply does it")
         if found["owner"] == "rp":
             out("RP owns the domains already. The day does not go back by itself", 1)
         world(open=False)
+        tell(names, result="undone")
         out("The day did not take place. Odoo works as before. Cause: abort")
     if command in ("check", "go") and not (apply and found["open"]):
         if options.get("address") != "https://rp.example.com/rp" or "rights" not in options:
@@ -143,6 +158,9 @@ def day_switch(words):
             wrong("the file of the rights is not there")
         if found["stop"]:
             print(f"STOP owners   {found['stop']}")
+            out("Result: STOP. Not ready: owners", 4)
+        if found["owner"] == "rp" and names[0].startswith("B"):
+            print("STOP owners   RP owns mvp already")
             out("Result: STOP. Not ready: owners", 4)
         print("GO   release  2 pages")
         if not apply:
@@ -157,32 +175,43 @@ def day_switch(words):
             world(slow=0, open=True)
             os.kill(int((ROOT / "run/lock/perodua-rp-cut-perodua-rp.lock").read_text()), signal.SIGTERM)
         time.sleep(60)
+    if not found["open"] or not found["said"].get("+".join(names), "").startswith(f"{command} "):
+        tell(names, command)
     world(open=True)
-    walk(command, options)
+    walk(command, options, names)
 
 
 def reports(path):
     return RP / "reports" / Path(path).relative_to("/reports")
 
 
-def walk(command, options):
+def walk(command, options, names):
     queue = world()[command]
     while queue:
         item = queue[0]
         if "fail" in item:
-            world(**{command: queue[1:], "open": item["fail"] != "undone", "owner": "rp" if item["fail"] == "stands" else world()["owner"]})
+            world(**{command: queue[1:], "open": item["fail"] != "undone", "owner": "rp" if item["fail"] == "stands" else world()["owner"], "shown": item["fail"] == "shown"})
+            tell(names, result="undone" if item["fail"] == "undone" else "failed")
             out(f"FAILED {item['step']}: made by the test", 1)
         if not served(item, options):
+            tell(names, result="waits")
             print(f"{item['step']}: starts. Wanted: something")
             out(f"{item['step']}: {item['text']}", 5)
         queue = queue[1:]
         world(**{command: queue})
         print(f"{item['step']}: done after 1.0 s. found")
-    world(open=False, owner="rp" if command == "go" else "pages")
+    world(open=False, shown=False, owner="rp" if command == "go" else "pages")
+    tell(names, result="done")
+    if world()["dies_after"]:
+        world(dies_after=0)
+        out("The container was stopped", 137)
     out(f"{command} is done. Closed time: 1500 s")
 
 
 def served(item, options):
+    if "types" in item:
+        world(plans=item["types"])
+        return True
     if item["until"] == "series":
         return "series" in world()["apps"]
     if item["until"] not in options:
@@ -241,6 +270,16 @@ def kit():
         if found["targets"]:
             stop("ERROR: The adapter 0.141.0 does not let RP write to: power_asn.\nWrite the list with: sudo bash rp-service.sh tool targets B1.", found["targets"])
         out("RP may write to: svcpart_mvp.")
+    if words[:2] == ["tool", "typed-plans"]:
+        note("typed-plans")
+        if found["plans_fail"]:
+            stop("ERROR: RP does not give the rows of its MVPs", 1)
+        digest, name = f"d{found['plans']}", f"typed-plans-{found['plans']}.jsonl.gz"
+        if digest not in words[2:]:
+            (RP / "reports/day-files").mkdir(exist_ok=True)
+            with gzip.open(RP / "reports/day-files" / name, "wt") as file:
+                file.write('mvp_line {"adjustment": 5}\n' * found["plans"])
+        out(json.dumps({"file": None if digest in words[2:] else f"/reports/day-files/{name}", "rows": found["plans"], "digest": digest, "tables": {}, "absent": found.get("absent", [])}))
     if words[:2] == ["tool", "gateway"]:
         out("Odoo takes the saved key of rp-forecast and refuses a wrong key.")
     if words == ["tool", "sql", "owner"]:
@@ -250,9 +289,13 @@ def kit():
         if dry:
             out(f"DRY-RUN: background would switch these containers {words[1]}: {' '.join(names)}. Nothing was changed.")
         note(" ".join(words))
-        if found["background_fails"]:
+        if found["background_fails"] == 1:
             stop("ERROR: These containers do not start (log above)", 1)
         settings(**{f"RP_{name.upper()}": words[1] for name in names})
+        if found["background_fails"] == "stop":
+            world(background_fails=0)
+            os.kill(int((ROOT / "run/lock/perodua-rp-cut-perodua-rp.lock").read_text()), signal.SIGTERM)
+            time.sleep(60)
         out(f"These containers are {words[1]} now: {' '.join(names)}. The choice stays after an update.")
     if words[0] == "timer":
         note(" ".join(words))
@@ -264,6 +307,8 @@ def kit():
         return None
     if words[0] == "backup":
         note("backup")
+        if found["backup_fails"]:
+            stop("ERROR: The disk is full", 1)
         if "--with-roll-lock" not in args:
             wrong("the backup does not know the roll lock")
         (RP / "backups/perodua-rp-new.tar.gz").write_text("the backup")
@@ -387,11 +432,16 @@ class DayCase(unittest.TestCase):
         (self.rp / "last-backup").write_text(f"RESULT=done\nGOOD={good:%Y-%m-%d %H:%M:%S %z}\nFILE=old.tar.gz\n")
         first = datetime.fromisoformat(NOW).astimezone(timezone.utc) - timedelta(hours=14)
         steps = [{"time": (first + timedelta(seconds=seconds)).isoformat(), "seconds": taken} for seconds, taken in ((40, 40.0), (840, 800.0))]
-        (self.rp / "reports/last.json").write_text(json.dumps({"state": "swapped", "steps": steps}))
+        self.steps = steps
+        self.loaded(mvp="loaded", ncr="kept")
         for name in ("B5-back.json", "B5-release.json"):
             (self.rp / "reports/days" / name).write_text(json.dumps({"digest": "d1", "text": "a 'word' and \\ a line\n"}))
         self.set(**WORLD)
         self.settings()
+
+    def loaded(self, name="last.json", state="swapped", **sets):
+        domains = {key: {"state": value} for key, value in sets.items()}
+        (self.rp / "reports" / name).write_text(json.dumps({"state": state, "steps": self.steps, "documents": {"domains": domains}}))
 
     def settings(self, **changes):
         values = {**SETTINGS, "RP_APP_DIR": str(self.tmp / "app"), **changes}
@@ -516,6 +566,10 @@ class Check(DayCase):
         cases = [
             ("service", lambda: self.set(answers="000"), "RP answers 000 in place of 401"),
             ("sets", lambda: self.settings(RP_REFRESH_WITHOUT="stock"), "RP_REFRESH_WITHOUT=stock leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file"),
+            ("sets", lambda: self.loaded(mvp="loaded", stock="off", export="skipped"), "The last load left the page sets stock export out, and a day needs all of them. Run sudo bash rp-service.sh refresh --project perodua-rp"),
+            ("sets", lambda: (self.loaded(state="failed"), self.loaded("last.good.json", stock="off")), "The last load left the page sets stock out"),
+            ("sets", self.loaded, "The last load does not name its page sets"),
+            ("sets", lambda: [file.unlink() for file in (self.rp / "reports").glob("last*.json")], "There is no report of a good load"),
             ("services", lambda: self.settings(RP_WOM_ENDPOINT=None), "RP_WOM_ENDPOINT is empty"),
             ("targets", lambda: self.set(targets=4), "does not let RP write to: power_asn. Write the list with: sudo bash rp-service.sh tool targets B1"),
             ("backups", (self.rp / "backup-timer-on").unlink, "The daily backup of RP is off"),
@@ -528,6 +582,7 @@ class Check(DayCase):
             with self.subTest(name=name):
                 self.set(**WORLD)
                 self.settings()
+                self.loaded(mvp="loaded")
                 (self.rp / "backup-timer-on").write_text("")
                 make()
                 text = self.run_day("check", "B1", code=4)
@@ -551,7 +606,7 @@ class Check(DayCase):
 
     def test_usage(self):
         for words in (("check",), ("check", "X1"), ("go", "B1", "B2"), ("go", "A1", "B1"), ("days", "A1"), ("check", "B1", "--apply"), ("status", "B1", "--sends", "x"),
-                      ("go", "B1", "--apply", "--dry-run"), ("back", "B1", "--at", "18:00"), ("go", "B1", "--sends", " "), ("cut", "B1")):
+                      ("go", "B1", "--", "--new=1", "--apply"), ("check", "B1", "--", "--app"), ("back", "B1", "--apply", "--", "--apply"), ("go", "B1", "--apply", "--dry-run"), ("back", "B1", "--at", "18:00"), ("go", "B1", "--sends", " "), ("cut", "B1")):
             with self.subTest(words=words):
                 self.run_day(*words, code=2)
                 self.assertEqual(self.log(), [])
@@ -594,7 +649,7 @@ class Go(DayCase):
         self.settings(RP_CHANGES="on", RP_JOBS="on")
         self.go()
         self.assertEqual(self.state()["facts"]["started"], ["timed"])
-        self.assertIn("background on timed", self.changes())
+        self.assertIn("background on changes jobs timed", self.changes())
 
     def test_the_options_of_the_check_go_on(self):
         self.run_day("check", "B1", "--sends", SENDS, "--owner-decision", "The turn of the month is fine")
@@ -653,6 +708,58 @@ class Go(DayCase):
         self.assertIn("These containers do not start", text)
         self.assertNotIn("day go B1 --apply", self.log())
 
+    def test_a_container_that_does_not_run_starts_though_its_setting_says_on(self):
+        self.set(background_fails="stop")
+        self.go(code=128 + signal.SIGTERM)
+        self.assertEqual({self.shown_settings()[name] for name in ("RP_CHANGES", "RP_JOBS", "RP_TIMED")}, {"on"})
+        self.go()
+        self.assertEqual(self.changes()[0], "background on changes jobs timed")
+        self.assertEqual(self.state()["facts"]["started"], ["changes", "jobs", "timed"])
+
+    def test_the_users_of_wom_start_though_the_setting_says_on(self):
+        self.settings(RP_WOM_PEOPLE="on")
+        self.go(day="B6")
+        self.assertIn("background on wom_people", self.changes())
+        self.assertNotIn("wom_people", self.state("B6")["facts"]["started"])
+
+    def test_the_check_of_the_last_day_asks_for_the_users_of_wom(self):
+        self.assertIn("changes jobs timed wom_people", self.points(self.run_day("check", "B6"))["services"][1])
+        self.assertNotIn("wom_people", self.points(self.run_day("check", "B5"))["services"][1])
+
+    def test_a_day_that_is_done_does_not_start_again(self):
+        self.go()
+        text = self.go(code=1)
+        self.assertIn(f"The day B1 is done: RP owns its data. Nothing was changed. To bring it back: sudo bash rp-day.sh back B1 --project {PROJECT} --apply", text)
+        self.assertEqual((self.changes(), self.state()["command"], self.state()["result"]), ([], "go", "done"))
+
+    def test_a_day_that_came_to_its_end_without_its_answer_goes_on(self):
+        self.set(dies_after=1)
+        text = self.go(code=1)
+        self.assertIn("The day stops at the step day", text)
+        self.assertEqual(self.changes(), ["background on changes jobs timed", "timer off refresh", "day go B1 --apply"])
+        text = self.go()
+        self.assertIn("the program of the day came to its end before", text)
+        self.assertEqual(self.changes(), ["timer on refresh", "backup", "timer on alarms"])
+        self.assertEqual(self.state()["result"], "done")
+
+    def test_a_page_day_that_people_use_keeps_its_containers(self):
+        self.set(go=[SHOWN])
+        text = self.run_day("go", "A1", "--apply", code=1)
+        self.assertIn("The day stops at the step day", text)
+        self.assertNotIn("The day did not take place", text)
+        self.assertNotIn("background off changes", self.changes())
+        self.assertEqual((self.state("A1")["command"], self.state("A1")["result"]), ("go", "failed"))
+
+    def test_a_second_go_of_page_days_that_is_refused_stops_nothing(self):
+        self.run_day("go", "A1", "--apply")
+        self.set(stop="A page is closed")
+        self.assertIn("The day did not take place", self.run_day("go", "A1", "--apply", code=4))
+        self.assertFalse([line for line in self.changes() if line.startswith("background off")])
+        self.assertEqual(self.state("A1")["facts"]["started"], ["changes"])
+        self.set(stop="", owners={"forecast": "rp", "ncr": "odoo"})
+        self.run_day("back", "A1", "--apply")
+        self.assertIn("background off changes", self.changes())
+
     def test_a_backup_that_fails_leaves_the_day_open(self):
         self.set(go=[BACKUP], dump_fails=1)
         text = self.go(code=1)
@@ -690,6 +797,7 @@ class Go(DayCase):
     def test_the_start_time(self):
         text = self.go("--at", "17:20", speed=2000)
         self.assertIn("The users know the start time 17:20. The day waits for it", text)
+        self.set(**WORLD)
         self.assertIn("is over, or it is more than 12 hours away", self.go("--at", "16:00", code=1))
 
     def test_the_locks(self):
@@ -749,7 +857,7 @@ class Back(DayCase):
     def test_the_way_back_stops_the_containers_of_the_day(self):
         self.done()
         self.run_day("back", "B1", "--apply")
-        self.assertEqual(self.changes(), ["timer off refresh", "day back B1 --apply", "background off jobs timed", "timer on refresh", "backup"])
+        self.assertEqual(self.changes(), ["typed-plans", "timer off refresh", "day back B1 --apply", "typed-plans", "background off jobs timed", "timer on refresh", "backup"])
         self.assertEqual((self.state()["command"], self.state()["result"], self.state()["facts"]["started"]), ("back", "done", ["changes"]))
         self.assert_night_on()
 
@@ -764,6 +872,47 @@ class Back(DayCase):
         text = self.run_day("back", "B1", "--apply")
         self.assertIn("stay on: RP finishes 3 documents of its own. To stop them later: sudo bash rp-service.sh background off changes jobs timed --project perodua-rp", text)
         self.assertFalse([line for line in self.changes() if line.startswith("background")])
+
+    def test_documents_of_a_later_day_keep_the_containers_too(self):
+        self.done(of_rp_later=2)
+        text = self.run_day("back", "B1", "--apply")
+        self.assertIn("stay on: RP finishes 2 documents of its own", text)
+        self.assertFalse([line for line in self.changes() if line.startswith("background")])
+
+    def test_the_values_that_users_typed_are_in_a_file(self):
+        self.done(back=[{"step": "commands", "types": 7}])
+        text = self.run_day("back", "B1", "--apply")
+        files = [self.rp / "reports/day-files" / f"typed-plans-{count}.jsonl.gz" for count in (3, 7)]
+        self.assertTrue(all(file.is_file() for file in files))
+        self.assertIn(f"{files[0]} has the 3 rows of the MVPs of RP, and each of them was read again", text)
+        self.assertIn(f"Values that users typed in the MVPs of RP are not in Odoo. They are in: {files[0]}, {files[1]}", (self.folder() / "log").read_text())
+        self.assertEqual(self.changes()[:4], ["typed-plans", "timer off refresh", "day back B1 --apply", "typed-plans"])
+
+    def test_a_file_that_is_not_new_is_not_written_again(self):
+        self.done()
+        text = self.run_day("back", "B1", "--apply")
+        self.assertRegex(text, r"typed-new: done after .* no value changed after the file \S+/typed-plans-3\.jsonl\.gz")
+        self.assertEqual(len(self.state()["facts"]["typed"]), 1)
+
+    def test_without_the_file_of_the_values_nothing_goes_back(self):
+        self.done(plans_fail=1)
+        text = self.run_day("back", "B1", "--apply", code=1)
+        self.assertIn("RP does not give the rows of its MVPs", text)
+        self.assertEqual((self.changes(), self.world()["owner"]), (["typed-plans"], "rp"))
+        self.set(plans_fail=0, absent=["plan_note"])
+        self.assertIn("WARNING: this release of RP has no table plan_note", self.run_day("back", "B1", "--apply"))
+        self.assertEqual(self.world()["owner"], "pages")
+
+    def test_only_the_day_of_the_mvp_has_such_a_file(self):
+        self.done(day="B5")
+        self.run_day("back", "B5", "--apply")
+        self.assertNotIn("typed-plans", self.changes())
+
+    def test_a_way_back_that_came_to_its_end_without_its_answer_goes_on(self):
+        self.done(dies_after=1)
+        self.run_day("back", "B1", "--apply", code=1)
+        self.assertIn("the program of the day came to its end before", self.run_day("back", "B1", "--apply"))
+        self.assertEqual((self.state()["result"], (self.rp / "refresh-timer-off").exists()), ("done", False))
 
     def test_another_owner_day_keeps_the_jobs(self):
         self.done(owners={"mvp": "pages", "purchase": "rp"})
@@ -838,6 +987,37 @@ class Abort(DayCase):
         self.assertEqual((self.state()["command"], self.state()["result"]), ("back", "done"))
         self.assert_night_on()
 
+    def test_a_day_that_is_done_in_rp_stays_when_a_later_step_failed(self):
+        for day, steps in (("B1", ["background on changes jobs timed"]), ("B6", ["background on changes jobs timed", "background on wom_people"])):
+            with self.subTest(day=day):
+                self.set(**WORLD)
+                self.set(backup_fails=1)
+                self.run_day("go", day, "--sends", SENDS, "--apply", code=1)
+                self.assertEqual([line for line in self.changes() if line.startswith("background")], steps)
+                self.assertEqual(self.state(day)["steps"]["backup"]["state"], "failed")
+                night = (self.rp / "refresh-timer-off").exists()
+                for words in ((), ("--apply",)):
+                    text = self.run_day("abort", day, *words, code=1)
+                    self.assertIn(f"RP has the day {day} already, and abort cannot end it. Nothing was changed. Go on with sudo bash rp-day.sh go {day}", text)
+                    self.assertEqual(self.changes(), [])
+                self.assertEqual((self.state(day)["command"], self.state(day)["result"], (self.rp / "refresh-timer-off").exists()), ("go", "failed", night))
+                self.set(backup_fails=0)
+                self.run_day("go", day, "--apply")
+                self.assertEqual(self.state(day)["result"], "done")
+
+    def test_a_day_that_ended_while_this_script_was_away_stays(self):
+        self.set(dies_after=1)
+        self.run_day("go", "B1", "--sends", SENDS, "--apply", code=1)
+        self.assertIn("RP has the day B1 already, and abort cannot end it", self.run_day("abort", "B1", "--apply", code=1))
+        self.assertEqual((self.changes(), self.state()["command"]), ([], "go"))
+
+    def test_pages_that_people_use_do_not_go_back_with_abort(self):
+        self.set(go=[SHOWN])
+        self.run_day("go", "A1", "--apply", code=1)
+        text = self.run_day("abort", "A1", "--apply", code=1)
+        self.assertIn("RP has the day A1 already: STOP: People can work on these pages already. Run back A1.", text)
+        self.assertEqual((self.changes(), self.state("A1")["command"], self.state("A1")["result"]), (["day abort A1 --apply"], "go", "failed"))
+
     def test_no_day_is_open(self):
         self.assertIn("No day B1 is open. Nothing was changed", self.run_day("abort", "B1", "--apply", code=1))
         self.run_day("go", "B1", "--sends", SENDS, "--apply")
@@ -852,7 +1032,7 @@ class Reads(DayCase):
         text = self.run_day("status", "B1")
         self.assertIn("no command ran yet", text)
         self.assertIn("Jobs:     off", text)
-        self.assertIn("go B1 of 2027-01-05: done", text)
+        self.assertIn("B1: no command ran yet", text)
         self.assertEqual(self.changes(), [])
 
 

@@ -235,6 +235,9 @@ class Service:
         words = ["tool", "day", *lock, "--project", self.project, "--dir", self.folder, "--", *words]
         return self.run("day", ["bash", script, *words], seconds)
 
+    def typed_plans(self, *known, seconds=2100):
+        return object_in(self.good("typed-plans", "tool", "typed-plans", *known, seconds=seconds).out)
+
     def background(self, action, *names, seconds=900):
         return self.good("background", "background", action, *names, seconds=seconds)
 

@@ -30,7 +30,7 @@ class Calls:
 
     def job(self, *names, **changes):
         settings = {"RP_WORKER": "off", **rules.read_pairs(self.dir / "rp-service.env"), **changes}
-        return SimpleNamespace(settings=settings, service=self.service, names=list(names), is_owner=names[0].startswith("B"), domain="+".join(names),
+        return SimpleNamespace(settings=settings, service=self.service, names=list(names), is_owner=names[0].startswith("B"), is_last=names == (day.LAST_DAY,), domain="+".join(names),
                                options=SimpleNamespace(rp_dir=self.dir), kit=lambda words: f"sudo bash rp-service.sh {words}")
 
 
@@ -79,8 +79,20 @@ class Program(Calls, days.DayCase):
     def test_the_open_documents(self):
         self.answered(1, json.dumps({"day": "B1", "of_rp": {"document": 2, "other": 1}}) + "\nOpen documents of Odoo: 2.\n")
         job = self.job("B1")
-        job.program = lambda command, is_shown: self.service.day([command, *job.names], 60)
-        self.assertEqual(day.of_rp(job), 3)
+        job.program = lambda command, is_shown, names: self.service.day([command, *names], 60)
+        self.assertEqual((day.of_rp(job), self.ran()), (3, [["day", "open"]]))
+
+    def test_the_file_of_the_typed_values(self):
+        tables = dict.fromkeys(kit.load_checks().TYPED_PLANS, ()) | {"mvp_line": ['{"id":"a"}']}
+        self.set_state(plans=tables)
+        job, texts = self.job("B1"), []
+        job.say = texts.append
+        job.state = SimpleNamespace(facts={}, note=lambda **facts: job.state.facts.update(facts))
+        text = day.plans_kept(job)
+        file, = (self.dir / "reports/day-files").glob("typed-plans-*")
+        self.assertEqual(text, f"{file} has the 1 rows of the MVPs of RP, and each of them was read again")
+        self.assertEqual((day.plans_kept(job), texts), (f"no value changed after the file {file}", []))
+        self.assertEqual(job.state.facts["typed"], [str(file)])
 
 
 class Services(Calls, background.BackgroundCase):
@@ -99,6 +111,19 @@ class Services(Calls, background.BackgroundCase):
         self.assertEqual(shown, ["Worker", "Changes", "Jobs", "Timed", "People", "WOM", "WOM key", "Numbers"])
         self.service.background("off", *day.SERVICES[True], day.PEOPLE)
         self.assertFalse(any(day.is_on(self.job("B1"), name) for name in (*day.SERVICES[True], day.PEOPLE)))
+
+    def test_the_last_day_asks_for_the_users_of_wom_before_it_starts(self):
+        last = self.job("B6")
+        self.assertIn("would switch these containers on: changes jobs timed wom_people", day.point_services(last))
+        self.service.background("on", *day.SERVICES[True])
+        self.set_state(free_memory=100)
+        with self.assertRaisesRegex(rules.Wrong, "the containers wom_people need 256 MB more"):
+            day.point_services(last)
+        self.set_state(free_memory=8 * kit.GB)
+        self.wom_file().unlink()
+        for name in ("B5", "B6"):
+            with self.assertRaisesRegex(rules.Wrong, "the key of WOM is missing"):
+                day.point_services(self.job(name))
 
     def test_a_day_without_the_address_of_wom_stops(self):
         with self.assertRaisesRegex(rules.Wrong, "RP_WOM_ENDPOINT is empty"):

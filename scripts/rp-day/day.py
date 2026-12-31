@@ -5,10 +5,12 @@ import os
 import re
 import shutil
 import sys
+from contextlib import suppress
 from datetime import timedelta
 from math import ceil
 from pathlib import Path
 from time import monotonic
+from typing import NamedTuple
 
 import calls
 import cut
@@ -44,6 +46,8 @@ RANGES = {"power-range": "RP_POWER_RANGE", "batch-range": "RP_BATCH_RANGE"}
 SERVICES = {False: ("changes",), True: ("changes", "jobs", "timed")}
 NEEDED_BY = {"changes": ("pages", "rp"), "jobs": ("rp",), "timed": ("rp",)}
 PEOPLE = "wom_people"
+TYPED_DAY = "B1"
+LEFT_OUT, FOLLOWS = "off", "skipped"
 SHOWN = re.compile(r"^(Worker|Changes|Jobs|Timed|People|WOM|WOM key|Numbers):.*$", re.MULTILINE)
 WAITS = 5
 BUSY_TRIES, BUSY_REST = 30, 10
@@ -57,6 +61,8 @@ SHELL_SECONDS = 1800
 DUMP_SECONDS = 3600
 ANSWER = "answer.json"
 CARRIED = ("night", "started")
+SAID = re.compile(r"^(go|back) \S+ of \S+: (\w+)", re.MULTILINE)
+ENDED, NOT_DONE = "done", "undone"
 BACK = re.compile(r"RP_BACK_STEP=(\S+) RP_BACK_FILE=(\S+)")
 SERIES = re.compile(r"_perodua_take_back\((\[.*\])\), then env\.cr\.commit\(\)")
 TAKE_BACK = """
@@ -111,10 +117,9 @@ class Day(cut.Job):
         found |= {**self.given, **self.made}
         return [f"--{name}={value}" for name, value in found.items()] + self.more
 
-    def program(self, command, *more, is_shown=True):
-        is_applied = "--apply" in more
+    def program(self, command, *more, is_applied=False, is_shown=True, names=None):
+        words = [command, *(self.names if names is None else names), *(["--apply"] if is_applied else []), *more]
         for _ in range(BUSY_TRIES):
-            words = [command, *(self.names if command != "days" else ()), *more]
             answer = self.service.day(words, self.limit_of_program(is_applied), held=is_applied)
             if answer.code != calls.BUSY:
                 break
@@ -164,6 +169,36 @@ class Day(cut.Job):
         return path
 
 
+class Said(NamedTuple):
+    line: str
+    command: str
+    result: str
+
+
+def said(job):
+    answer = job.program("status", is_shown=False)
+    if answer.code:
+        raise Wrong(f"The program of the day does not say its state: {answer.last()}")
+    found = SAID.search(answer.out)
+    return Said(*found.group(0, 1, 2)) if found else Said("", "", "")
+
+
+def is_ended(job, command):
+    found = said(job)
+    return (found.command, found.result) == (command, ENDED) and found.line != job.state.facts.get("said")
+
+
+def is_in_rp(job):
+    try:
+        found = said(job)
+    except Wrong as error:
+        job.say(f"{error}. So the day stays open")
+        return True
+    if found.command != "go" or found.result == NOT_DONE:
+        return False
+    return found.result != ENDED or found.line != job.state.facts.get("said")
+
+
 def last_line(answer):
     lines = [line for line in answer.out.splitlines() if line.strip()]
     return lines[-1] if lines else answer.last()
@@ -192,17 +227,32 @@ def of_check(job):
     return found["given"] if found["result"] == "GO" and is_new else {}
 
 
+def last_load(job):
+    for name in ("last.json", "last.good.json"):
+        with suppress(Wrong):
+            if (found := job.report(name)).get("state") == "swapped":
+                return found
+    raise Wrong(f"There is no report of a good load. Run {job.kit('refresh')}")
+
+
 def point_sets(job):
     if left := job.settings.get("RP_REFRESH_WITHOUT"):
         raise Wrong(
             f"RP_REFRESH_WITHOUT={left} leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file,"
             f" run {job.kit('update --config FILE')} and then {job.kit('refresh')}"
         )
-    return "the load has the page sets of all domains"
+    found = (last_load(job).get("documents") or {}).get("domains") or {}
+    if not found:
+        raise Wrong(f"The last load does not name its page sets. Run {job.kit('refresh')}")
+    states = {name: entry.get("state") for name, entry in found.items()}
+    if LEFT_OUT in states.values():
+        absent = [name for name, one in states.items() if one in (LEFT_OUT, FOLLOWS)]
+        raise Wrong(f"The last load left the page sets {' '.join(absent)} out, and a day needs all of them. Run {job.kit('refresh')}")
+    return f"the last load left out none of its {len(found)} page sets"
 
 
 def point_services(job):
-    names = SERVICES[job.is_owner]
+    names = (*SERVICES[job.is_owner], *([PEOPLE] if job.is_last else []))
     if job.is_owner and not job.settings.get("RP_WOM_ENDPOINT"):
         raise Wrong(f"RP_WOM_ENDPOINT is empty. Put it into a file, run {job.kit('update --config FILE')} and then {job.kit('wom-key')}")
     return job.service.background("on", *names, "--dry-run", seconds=calls.QUICK).last()
@@ -273,7 +323,7 @@ def rounded(seconds):
 
 def parts(job):
     job.run.limit(calls.QUICK)
-    text = job.program("days", is_shown=False).out
+    text = job.program("days", is_shown=False, names=()).out
     found = [re.search(rf"^{name}\s+\w+\s+(.+?)\. Domains:", text, re.MULTILINE) for name in job.names]
     return "; ".join(one[1] if one else name for one, name in zip(found, job.names, strict=True))
 
@@ -347,19 +397,24 @@ def is_on(job, name):
     return job.settings.get(f"RP_{name.upper()}") == "on"
 
 
+def joined(first, more):
+    return [*dict.fromkeys([*(first or ()), *more])]
+
+
+def note_started(job, names):
+    facts = job.state.facts
+    job.state.note(started=joined(facts.get("started"), names), fresh=joined(facts.get("fresh"), names))
+
+
 def services_on(job):
-    names = [name for name in SERVICES[job.is_owner] if not is_on(job, name)]
-    job.state.note(started=[*dict.fromkeys([*job.state.facts.get("started", ()), *names])])
-    if names:
-        job.service.background("on", *names)
-    return f"started: {', '.join(names) or 'none, all run already'}"
+    wanted = SERVICES[job.is_owner]
+    note_started(job, [name for name in wanted if not is_on(job, name)])
+    return job.service.background("on", *wanted).last()
 
 
 def people_on(job):
-    if not is_on(job, PEOPLE):
-        job.state.note(started=[*dict.fromkeys([*job.state.facts.get("started", ()), PEOPLE])])
-        job.service.background("on", PEOPLE)
-    return "RP sends the users to WOM"
+    note_started(job, [name for name in (PEOPLE,) if not is_on(job, name)])
+    return f"RP sends the users to WOM. {job.service.background('on', PEOPLE).last()}"
 
 
 def people_off(job):
@@ -369,15 +424,16 @@ def people_off(job):
 
 
 def services_off(job):
-    names = job.state.facts.get("started") or []
+    facts = job.state.facts
+    names = facts.get("fresh") or []
     if names:
         job.service.background("off", *names)
-        job.state.note(started=[])
-    return f"stopped: {', '.join(names) or 'none, this day started none'}"
+        job.state.note(started=[name for name in facts.get("started") or () if name not in names], fresh=[])
+    return f"stopped: {', '.join(names) or 'none, this go started none'}"
 
 
 def of_rp(job):
-    rows = [json.loads(line) for line in job.program("open", is_shown=False).out.splitlines() if line.startswith("{")]
+    rows = [json.loads(line) for line in job.program("open", is_shown=False, names=()).out.splitlines() if line.startswith("{")]
     if not rows:
         raise Wrong("The program of the day does not say which documents are open")
     return sum(sum(row["of_rp"].values()) for row in rows if row.get("of_rp"))
@@ -431,11 +487,15 @@ def both_backups(job, _):
     return {"backups": job.lend(path, "backups.txt")}
 
 
-def file_of_program(job, name):
+def path_of_report(job, name):
     place = Path(name)
     if not place.is_relative_to(REPORTS) or ".." in place.parts:
         raise Wrong(f"The program of the day names the file {name}, which is not in {REPORTS}")
-    path = job.options.rp_dir / "reports" / place.relative_to(REPORTS)
+    return job.options.rp_dir / "reports" / place.relative_to(REPORTS)
+
+
+def file_of_program(job, name):
+    path = path_of_report(job, name)
     try:
         return path.read_text()
     except OSError as error:
@@ -481,8 +541,10 @@ SERVED = (
 
 def run_day(job):
     seen = set()
+    if job.state.data["steps"]["day"]["tries"] > 1 and is_ended(job, job.command):
+        return "the program of the day came to its end before"
     while True:
-        answer = job.program(job.command, "--apply", *job.words())
+        answer = job.program(job.command, *job.words(), is_applied=True)
         said = last_line(answer)
         if answer.code == 0:
             return said
@@ -500,12 +562,28 @@ def run_day(job):
 
 
 def end_day(job):
-    answer = job.program("abort", "--apply")
+    answer = job.program("abort", is_applied=True)
     if answer.code == STOPPED:
+        if is_in_rp(job):
+            raise Wrong(f"RP has the day {job.domain} already: {answer.last()}")
         return "no day was open in RP"
     if answer.code:
         raise Wrong(f"The program of the day ended with {answer.code}: {answer.last()}")
     return last_line(answer)
+
+
+def plans_kept(job):
+    facts = job.state.facts
+    found = job.service.typed_plans(*([facts["typed_digest"]] if facts.get("typed_digest") else []))
+    if found["absent"]:
+        job.say(f"WARNING: this release of RP has no table {', '.join(found['absent'])}. Values of an MVP in another table are not in the file")
+    if not found["file"]:
+        return f"no value changed after the file {facts['typed'][-1]}"
+    file = path_of_report(job, found["file"])
+    if not file.is_file() or not file.stat().st_size:
+        raise Wrong(f"The file {file} is not there")
+    job.state.note(typed=[*(facts.get("typed") or ()), str(file)], typed_digest=found["digest"])
+    return f"{file} has the {found['rows']} rows of the MVPs of RP, and each of them was read again"
 
 
 def go_steps(job):
@@ -532,10 +610,13 @@ def abort_steps(job, is_ended=False):
 
 def back_steps(job):
     limit = job.limit_of_program(is_applied=True) + 4 * SHELL_SECONDS
+    has_plans = TYPED_DAY in job.names
     return [
+        *([Step("typed", "a file with the values that users typed in the MVPs of RP", 2400, plans_kept)] if has_plans else []),
         *([Step("people", f"{PEOPLE} is off", 600, people_off)] if job.is_last else []),
         Step("timer-off", "the nightly load is off", 3600, cut.timer_off),
         Step("day", f"the way back of {job.domain} is done", limit, run_day),
+        *([Step("typed-new", "the values that users typed after the first file are in a file too", 2400, plans_kept)] if has_plans else []),
         *([] if "page" in job.given else [Step("services", "only the containers that are necessary run", 1200, services_after_back)]),
         Step("timer-on", "the nightly load is on" if job.is_last else "the nightly load is as before", 300, night_on),
         *([Step("backup", "a new backup of RP", 3600, cut.backup)] if job.is_owner else []),
@@ -597,6 +678,9 @@ def go(job):
         job.state.go_on()
         job.state.note(given=job.given)
     else:
+        begun = said(job)
+        if job.is_owner and (begun.command, begun.result) == ("go", ENDED):
+            raise Wrong(f"The day {job.domain} is done: RP owns its data. {cut.UNCHANGED}. To bring it back: {job.how('back')}")
         if job.options.at:
             wait_for_start(job)
         job.at = rules.now()
@@ -605,7 +689,7 @@ def go(job):
             return STOPPED
         hold_rolls(job)
         before = carried(job)
-        job.state.begin("go", given=job.given, **({"started": before["started"]} if before.get("started") else {}))
+        job.state.begin("go", given=job.given, said=begun.line, started=before.get("started") or [])
     try:
         cut.go(job, go_steps(job))
     except cut.Pause as pause:
@@ -630,7 +714,7 @@ def is_open_in_rp(job):
     if not job.state.is_begun("day"):
         return False
     job.run.limit(job.limit_of_load())
-    return job.program("abort", is_shown=False).code != STOPPED
+    return is_in_rp(job)
 
 
 def go_failed(job, failure):
@@ -650,7 +734,9 @@ def go_failed(job, failure):
 
 def begin_abort(job, cause):
     held = {**job.state.data, "before": None} if job.state.data else None
-    job.state.begin("abort", cause=cause, before=held, **carried(job))
+    is_go = job.state.is_open() and job.state.command == "go"
+    more = {name: job.state.facts[name] for name in ("fresh", "said") if is_go and name in job.state.facts}
+    job.state.begin("abort", cause=cause, before=held, **carried(job), **more)
 
 
 def run_abort(job, steps):
@@ -670,8 +756,18 @@ def run_abort(job, steps):
     return 0
 
 
+def refuse_ended(job):
+    held = job.state
+    if held.is_open() and held.command == "go" and (held.is_done("day") or is_ended(job, "go")):
+        raise Wrong(
+            f"RP has the day {job.domain} already, and abort cannot end it. {cut.UNCHANGED}."
+            f" Go on with {job.how('go')}, or bring it back with {job.how('back')}"
+        )
+
+
 def abort(job):
     goes_on = other_command(job)
+    refuse_ended(job)
     if not job.options.apply:
         cut.show(job, abort_steps(job))
         return code_of(job.program("abort"))
@@ -709,8 +805,7 @@ def back(job):
             job.say(f"The way back does not start. {cut.UNCHANGED}")
             return code_of(answer)
         hold_rolls(job)
-        before = carried(job)
-        job.state.begin("back", given=job.given, **before)
+        job.state.begin("back", given=job.given, said=said(job).line, **carried(job))
     try:
         cut.go(job, back_steps(job))
     except cut.Pause as pause:
@@ -720,6 +815,8 @@ def back(job):
         job.say(f"The way back stops at the step {failure.step}. Correct the cause, then go on with {job.how('back')}")
         return 1
     job.state.end("done")
+    if files := job.state.facts.get("typed"):
+        job.say(f"Values that users typed in the MVPs of RP are not in Odoo. They are in: {', '.join(files)}")
     job.tell("The way back is done. Text for the users:", back_text(job, parts(job)))
     return 0
 
@@ -790,6 +887,8 @@ def words(text):
 
 def check_options(parser, options):
     command, writes = options.command, ("go", "back", "abort")
+    if any(word.startswith("--ap") and "--apply".startswith(word.partition("=")[0]) for word in options.more):
+        parser.error("Give --apply before the words --")
     if options.apply and command not in writes:
         parser.error(f"{command} changes nothing: leave out --apply")
     if options.apply and options.dry_run:
