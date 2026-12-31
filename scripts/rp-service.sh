@@ -267,7 +267,8 @@ tool       guard       Stops or permits the writes of the App on the tables of o
                        $WITH_DIFFERENCE when a table is missing. Nothing is written to Oracle.
            rights      Compares the rights that the script of the page rights read in Odoo (FILE)
                        with those of RP, and ends with $WITH_DIFFERENCE for a difference.
-           day-file    Gives one FILE to the program of the days, as $DAY_FILES/NAME.
+           day-file    Gives one FILE, or the JSON files of a folder, to the program of the
+                       days, as $DAY_FILES/NAME.
            day         Runs the program of the page days and the owner days. rp-day.sh uses it,
                        makes the backups and holds the locks. The exit code is that of the
                        program: 0 done, 4 a STOP, 5 it waits.
@@ -2277,9 +2278,17 @@ tool_gateway() {
 day_folder() { install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$DEPLOY_DIR/reports/$DAY_FILES"; }
 tool_day-file() {
     local name=${ARGS[1]} file=${ARGS[2]} folder=$DEPLOY_DIR/reports/$DAY_FILES
-    [[ -f $file && -r $file ]] || die "Cannot read $file. Nothing was changed."
+    [[ -r $file && ( -f $file || -d $file ) ]] || die "Cannot read $file. Nothing was changed."
     day_folder
     [[ $name != */* ]] || install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$folder/${name%/*}"
+    if [[ -d $file ]]; then
+        compgen -G "$file/*.json" > /dev/null || die "The folder $file has no JSON file. Nothing was changed."
+        rm -rf -- "${folder:?}/$name"
+        install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$folder/$name"
+        install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -t "$folder/$name" -- "$file"/*.json
+        printf '/reports/%s/%s\n' "$DAY_FILES" "$name"
+        return 0
+    fi
     install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$file" "$folder/$name"
     printf '/reports/%s/%s\n' "$DAY_FILES" "$name"
 }
@@ -2777,7 +2786,7 @@ elif [[ $COMMAND == tool ]]; then
             [[ ${#ARGS[@]} -le 3 && ${ARGS[1]} =~ ^[A-Z][A-Z0-9]{1,3}$ && ${ARGS[2]:-check} == check ]] || usage_error 'tool targets needs one owner day such as B1, and then check or nothing'
             ((DRY_RUN == 0)) || [[ -z ${ARGS[2]:-} ]] || usage_error 'tool targets DAY check changes nothing: leave out --dry-run' ;;
         'rights '?*) ((${#ARGS[@]} == 2)) || usage_error 'tool rights needs one file' ;;
-        'day-file '?*) [[ ${#ARGS[@]} -eq 3 && ${ARGS[1]} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$ ]] || usage_error 'tool day-file needs a name such as rights.json, and one file' ;;
+        'day-file '?*) [[ ${#ARGS[@]} -eq 3 && ${ARGS[1]} =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*(/[A-Za-z0-9][A-Za-z0-9._+-]*)?$ ]] || usage_error 'tool day-file needs a name such as rights.json, and one file' ;;
         day) [[ ${WORDS[0]:-} =~ ^(days|check|go|back|abort|status|open)$ ]] || usage_error 'tool day needs -- and then days, check, go, back, abort, status or open' ;;
         *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc, targets DAY [check], rights FILE, day-file NAME FILE, day -- COMMAND' ;;
     esac

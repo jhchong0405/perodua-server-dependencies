@@ -30,6 +30,11 @@ SHELL = (
     'PGPASSWORD="$DB_PASSWORD" exec odoo shell -c /etc/odoo/odoo.conf -d "$DB_NAME" --db_host="$DB_HOST"'
     ' --db_port="$DB_PORT" --db_user="$DB_USER" --no-http --log-level=warn'
 )
+PLACE = '--no-password --host="$DB_HOST" --port="$DB_PORT" --username="$DB_USER" --dbname="$DB_NAME"'
+DUMP = f'PGPASSWORD="$DB_PASSWORD" exec pg_dump --format=custom {PLACE}'
+SIZE = f"""PGPASSWORD="$DB_PASSWORD" exec psql -X -A -t -q {PLACE} -c "SELECT current_database() || ' ' || pg_database_size(current_database())\""""
+NO_LOG = "services:\n  odoo:\n    logging:\n      driver: none\n"
+A_TABLE = " TABLE DATA public ir_module_module"
 OFF = ("PERODUA_MAIL=off", "PERODUA_DEMO_SEED=none", "PERODUA_DEMO_PERSONAS=0")
 NOISE = (" Container ", " Network ", "Container ", "Network ")
 
@@ -225,6 +230,17 @@ class Service:
     def proof(self):
         return object_in(self.good("proof", "tool", "proof", "show").out)
 
+    def day(self, words, seconds, *, held=False):
+        script, lock = self.folder / "rp-service.sh", ["--with-roll-lock"] if held else []
+        words = ["tool", "day", *lock, "--project", self.project, "--dir", self.folder, "--", *words]
+        return self.run("day", ["bash", script, *words], seconds)
+
+    def background(self, action, *names, seconds=900):
+        return self.good("background", "background", action, *names, seconds=seconds)
+
+    def targets(self, day):
+        return self.good("targets", "tool", "targets", day, "check", seconds=2 * QUICK, fine=(0, DIFFERENT))
+
     def comparison(self, seconds, domain="forecast"):
         more = [] if domain == "forecast" else ["--domain", domain]
         answer = self.good("comparison", "tool", "comparison", *more, seconds=seconds, fine=(0, DIFFERENT))
@@ -346,17 +362,41 @@ class App:
             raise Wrong(f"Docker does not show the image of the App in {self.folder}")
         return found
 
-    def ask(self, script, command, seconds, secret="", **request):
+    def compose(self, *files):
         _, project = self.container("--all")
         self.run("clear", ["docker", "rm", "--force", self.name], QUICK)
-        words = ["docker", "compose", "--project-name", project, "--file", self.folder / "compose.yml"]
-        words += ["run", "--rm", "--no-deps", "-T", "--name", self.name]
+        words = ["docker", "compose", "--project-name", project]
+        for file in (self.folder / "compose.yml", *files):
+            words += ["--file", file]
+        return [*words, "run", "--rm", "--no-deps", "-T", "--name", self.name]
+
+    def size(self):
+        answer = self.run("app-size", [*self.compose(), "odoo", "bash", "-c", SIZE], QUICK)
+        database, _, size = (answer.out.strip().rpartition("\n")[2]).partition(" ")
+        if answer.code or database != self.database or not size.isdigit():
+            raise Wrong(f"The App does not say the size of {self.database}: {answer.last()}")
+        return int(size)
+
+    def dump(self, file, seconds):
+        no_log = file.with_name("no-log.yml")
+        no_log.write_text(NO_LOG)
+        answer = self.run("dump", ["bash", "-c", 'exec "$@" > "$0"', file, *self.compose(no_log), "odoo", "bash", "-c", DUMP], seconds)
+        if answer.code:
+            file.unlink(missing_ok=True)
+            raise Wrong(f"The backup of {self.database} ended with {answer.code}: {answer.last()}")
+        found = self.run("dump-list", ["bash", "-c", 'exec "$@" < "$0"', file, *self.compose(no_log), "odoo", "pg_restore", "--list"], 900)
+        if found.code or A_TABLE not in found.out:
+            raise Wrong(f"The backup {file} cannot be read back: {found.last()}")
+
+    def ask(self, script, command, seconds, secret="", **request):
+        text = (HERE / script).read_text()
+        return self.send(f"SECRET = {secret!r}\n{text}" if secret else text, command, seconds, **request)
+
+    def send(self, text, command, seconds, **request):
+        words = self.compose()
         for value in (*OFF, "RP_CUT=" + json.dumps({"database": self.database, **request})):
             words += ["-e", value]
-        name, text = f"app-{request['action']}", (HERE / script).read_text()
-        if secret:
-            text = f"SECRET = {secret!r}\n{text}"
-        answer = self.run(name, [*words, "odoo", *command], seconds, text)
+        answer = self.run(f"app-{request['action']}", [*words, "odoo", *command], seconds, text)
         for line in reversed(answer.out.splitlines()):
             if line.startswith(MARK):
                 return json.loads(line[len(MARK) :])

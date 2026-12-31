@@ -83,6 +83,10 @@ class Again(Wrong):
     pass
 
 
+class Pause(Wrong):
+    pass
+
+
 class Job:
     def __init__(self, options):
         self.options = options
@@ -102,6 +106,7 @@ class Job:
         self.at = rules.now()
         self.decision = options.owner_decision
         self.load_seconds = None
+        self.busy_seconds = CUT_SECONDS
         self.seen = None
         self.holding = set()
         self.is_resumed = False
@@ -416,7 +421,7 @@ def point_night(job):
         file = job.options.rp_dir.parent / other / "rp-service.env"
         if other != job.project and file.is_file():
             times += rules.nightly({"RP_BACKUP_TIME": BACKUP_TIMES[other], **rules.read_pairs(file)}, other)
-    if reason := rules.taken_time(job.at, CUT_SECONDS, times):
+    if reason := rules.taken_time(job.at, job.busy_seconds, times):
         raise Wrong(reason)
     return f"no nightly load and no backup near {job.at:%H:%M}"
 
@@ -1070,6 +1075,10 @@ def go(job, steps):
         except Stopped:
             job.state.step(step.name, "stopped", None, round(monotonic() - begun, 1))
             raise
+        except Pause as pause:
+            job.state.step(step.name, "waits", str(pause), round(monotonic() - begun, 1))
+            job.say(f"{step.name}: waits after {rules.long(monotonic() - begun)}. {pause}")
+            raise
         except Exception as error:
             text = str(error) if isinstance(error, Wrong) else f"{type(error).__name__}: {error}"
             job.state.step(step.name, "failed", text, round(monotonic() - begun, 1))
@@ -1593,32 +1602,35 @@ def parsed(arguments):
 
 
 def main(arguments=None):
-    options = parsed(arguments)
+    return serve(parsed(arguments), Job, COMMANDS, next_command, "rp-cut.sh")
+
+
+def serve(options, make, commands, next_one, script):
     job = lock = None
     if options.command != "status":
         lock = calls.take(calls.lock_file(own_lock(options.project)))
         if lock is None:
             holder = calls.lock_file(own_lock(options.project)).read_text().strip()
-            print(f"BUSY: another rp-cut.sh runs for {options.project}. Nothing was changed.", file=sys.stderr)
+            print(f"BUSY: another {script} runs for {options.project}. Nothing was changed.", file=sys.stderr)
             print(f"To stop it at a safe point: sudo kill -TERM {holder or 'PID'}", file=sys.stderr)
             return calls.BUSY
         os.ftruncate(lock, 0)
         os.pwrite(lock, f"{os.getpid()}\n".encode(), 0)
     try:
-        job = Job(options)
+        job = make(options)
         job.run.listen()
-        return COMMANDS[options.command](job)
+        return commands[options.command](job)
     except Stopped as stopped:
         if job.state.result == "running" and job.state.data["pid"] == os.getpid():
             job.state.end("stopped")
-            job.say(f"Stopped by a signal. Run {next_command(job)}: it goes on at the right step")
+            job.say(f"Stopped by a signal. Run {next_one(job)}: it goes on at the right step")
         else:
             job.say(f"Stopped by a signal. {job.left}")
         return 128 + stopped.number
     except Occupied as error:
         print(f"BUSY: {error}", file=sys.stderr)
         if job.state.is_open():
-            print(f"The command {job.state.command} is not at its end. Run it again later: {next_command(job)}", file=sys.stderr)
+            print(f"The command {job.state.command} is not at its end. Run it again later: {next_one(job)}", file=sys.stderr)
         return calls.BUSY
     except Wrong as error:
         print(f"ERROR: {error}", file=sys.stderr)
@@ -1626,7 +1638,7 @@ def main(arguments=None):
     except Exception as error:
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr)
         if job and job.state.is_open():
-            print(f"The command {job.state.command} is not at its end. Run {next_command(job)}", file=sys.stderr)
+            print(f"The command {job.state.command} is not at its end. Run {next_one(job)}", file=sys.stderr)
         return 1
 
 

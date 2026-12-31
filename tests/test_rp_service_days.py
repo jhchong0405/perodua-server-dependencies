@@ -171,6 +171,15 @@ class Days(DayCase):
                 self.assertEqual((file.read_text(), stat.S_IMODE(found.st_mode), found.st_uid), ("PAGE=WORDS\n", 0o400, 10001))
                 self.assertEqual((stat.S_IMODE(file.parent.stat().st_mode), file.parent.stat().st_uid), (0o700, 10001))
         self.assertIn("Cannot read", self.refused(1, "tool", "day-file", "looked.txt", self.tmp / "none"))
+        receipts = self.tmp / "receipts"
+        receipts.mkdir()
+        self.assertIn("has no JSON file", self.refused(1, "tool", "day-file", "A1+A3/receipts", receipts))
+        for name in ("one.json", "two.json", "notes.txt"):
+            (receipts / name).write_text("{}\n")
+        self.assertEqual(self.ok("tool", "day-file", "A1+A3/receipts", receipts), "/reports/day-files/A1+A3/receipts\n")
+        (receipts / "one.json").unlink()
+        self.ok("tool", "day-file", "A1+A3/receipts", receipts)
+        self.assertEqual([path.name for path in (self.dir / "reports/day-files/A1+A3/receipts").iterdir()], ["two.json"])
         for name in ("../x", ".x", "a/b/c", "a b", ""):
             with self.subTest(name=name):
                 self.refused(2, "tool", "day-file", name, given)
