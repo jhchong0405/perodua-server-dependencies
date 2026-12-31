@@ -297,9 +297,10 @@ elif args[:1] == ["compose"]:
     elif action[:8] == ["run", "--detach", "--no-deps", "-T", "--entrypoint", "python", "refresh", "-c"]:
         values = dict(line.split("=", 1) for line in entry["values"].splitlines())
         source = {f"SOURCE_{name}": values[f"RP_SOURCE_{name}"] for name in ("HOST", "PORT", "USER", "DATABASE", "PASSWORD_FILE")}
-        asked = subprocess.run([sys.executable, *action[7:]], env={**os.environ, **source}, capture_output=True, text=True)
+        words = [args[4] + word if word.startswith("/reports/") else word for word in action[7:]]
+        asked = subprocess.run([sys.executable, *words], env={**os.environ, **source, "RP_ADMIN_DSN": "dbname=rp user=rp_owner"}, capture_output=True, text=True)
         entry["action"] = action[:8] + action[9:]
-        out, state["once"], state["tool"], state["result"], state["tool_out"] = "run1\n", ["run1"], ["owners"], asked.returncode, asked.stdout
+        out, state["once"], state["tool"], state["result"], state["tool_out"] = "run1\n", ["run1"], ["owners"], asked.returncode, asked.stdout.replace(args[4] + "/reports/", "/reports/")
         sys.stderr.write(asked.stderr)
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"]:
         out, state["once"], state["tool"] = "run1\n", ["run1"], []
@@ -483,8 +484,12 @@ class Found:
         self.fetchall, self.fetchone = lambda: rows, lambda: rows[0]
 
 
+class IsolationLevel:
+    REPEATABLE_READ = "repeatable read"
+
+
 class Connection:
-    read_only = False
+    read_only, isolation_level = False, None
 
     def __init__(self, owners, settings):
         self.owners, self.settings = owners, settings
@@ -504,8 +509,45 @@ class Connection:
         return Found(self.owners)
 
 
-def connect(**given):
+class Plans(Connection):
+    def __init__(self, tables):
+        self.tables, self.is_open = tables, False
+
+    def execute(self, text, values=()):
+        assert self.read_only and self.isolation_level == "repeatable read", "no snapshot"
+        if text == "SET LOCAL row_security = off":
+            self.is_open = True
+            return None
+        assert "to_regclass" in text, text
+        return Found([[values[0] if values[0].removeprefix("rp.") in self.tables else None]])
+
+    def cursor(self, name):
+        return Reader(self)
+
+
+class Reader:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def execute(self, text):
+        assert self.conn.is_open and self.itersize, text
+        found = self.conn.tables[text.split(" FROM rp.")[1].split()[0]]
+        if found == "gone":
+            raise Error("the server closed the connection")
+        return ((row,) for row in found)
+
+
+def connect(place=None, **given):
     state = json.load(open(os.environ["FAKE_STATE"]))
+    if place:
+        assert place == "dbname=rp user=rp_owner", place
+        return Plans(state["plans"])
     assert given["password"] == os.environ["WANTED_PASSWORD"], "another password"
     if state["odoo_owners"] is None:
         raise Error(f"connection to {given['host']} port {given['port']} refused: {given['dbname']} for {given['user']}")
@@ -962,7 +1004,7 @@ class ServiceCase(unittest.TestCase):
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
             "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [], "page_sets": PAGE_SETS, "slow_load": 0,
-            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "app_settings": {}, "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
+            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "app_settings": {}, "plans": {}, "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
                      str(self.tmp / "app-uat"): {"id": "odoo2", "project": "app-uat", "networks": [["shared", "odoo"], ["app-uat_default", "odoo"]]}}}))

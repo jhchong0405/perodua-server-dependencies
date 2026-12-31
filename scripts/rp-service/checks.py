@@ -1,10 +1,12 @@
 import base64
+import gzip
 import json
 import os
 import re
 import secrets
 import sys
 from datetime import datetime, timedelta
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -25,6 +27,7 @@ checks.py targets-proof URL FILE TARGETS
 checks.py wom-key                 (one line with the key of WOM on the standard input)
 checks.py wom-place               (in the refresh image: the address of WOM in the App)
 checks.py wom-token               (in the refresh image: the key of WOM in the App, for wom-key only)
+checks.py typed-plans FILE [DIGEST] (all rows of the MVPs of RP into FILE, in the container refresh)
 checks.py owners                  (the owner of each domain in the App, in the container refresh)
 checks.py left-out NAMES OWNED      (in the refresh image: the page sets that a load leaves out, the domains of RP)
 checks.py left-out-text FOLDER NAMES (the folder of the reports)
@@ -70,6 +73,21 @@ OWNERS = "public.perodua_domain_owner"
 WOM_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{12,}")
 WOM_SETTING = "SELECT value FROM public.ir_config_parameter WHERE key = %s"
 WOM_PLACE, WOM_WORD = "perodua_integration.endpoint.WOM", "perodua_integration.auth_token.WOM"
+TYPED_PLANS = (
+    "mvp_allowance_plan",
+    "mvp_allowance",
+    "mvp_opening",
+    "mvp_opening_day",
+    "mvp_plan",
+    "mvp_line",
+    "mvp_commitment",
+    "plan_note",
+    "plan_iddi_month",
+    "plan_iddi_part",
+    "plan_iddi_below",
+    "iddi_stop_note",
+)
+ROWS_AT_ONCE = 10_000
 NEEDED = {
     "forecast": {
         "planning": "it has the forecast runs of the App, and the check of a refresh stops without it",
@@ -472,6 +490,74 @@ def wom_key(stream):
     return one_line(stream, WOM_TOKEN, "The key of WOM is not one line of 12 or more letters, digits and . _ ~ + / = -.")
 
 
+class Rows:
+    def __init__(self):
+        self.count, self.total = dict.fromkeys(TYPED_PLANS, 0), 0
+
+    def add(self, line):
+        self.count[line.partition(" ")[0]] += 1
+        self.total = (self.total + int.from_bytes(sha256(line.encode()).digest())) % 2**256
+
+    def digest(self):
+        text = json.dumps([self.count, self.total], sort_keys=True)
+        return sha256(text.encode()).hexdigest()
+
+
+def absent_plans(conn):
+    return [table for table in TYPED_PLANS if conn.execute("SELECT to_regclass(%s)", (f"rp.{table}",)).fetchone()[0] is None]
+
+
+def plan_lines(conn, tables):
+    for table in tables:
+        with conn.cursor(name=f"typed_{table}") as reader:
+            reader.itersize = ROWS_AT_ONCE
+            for (text,) in reader.execute(f"SELECT row_to_json(t)::text FROM rp.{table} t"):
+                yield f"{table} {text}"
+
+
+def rows_of(lines):
+    found = Rows()
+    for line in lines:
+        found.add(line)
+    return found
+
+
+def written(lines, file):
+    for line in lines:
+        file.write(line + "\n")
+        yield line
+
+
+def typed_plans(name, before=None):
+    import psycopg
+
+    path = Path(name)
+    try:
+        with psycopg.connect(os.environ["RP_ADMIN_DSN"], application_name="rp typed plans") as conn:
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            conn.read_only = True
+            conn.execute("SET LOCAL row_security = off")
+            absent = absent_plans(conn)
+            tables = [table for table in TYPED_PLANS if table not in absent]
+            with gzip.open(path, "xt", encoding="utf-8", newline="\n") as file:
+                live = rows_of(written(plan_lines(conn, tables), file))
+        with gzip.open(path, "rt", encoding="utf-8", newline="\n") as file:
+            kept = rows_of(line.removesuffix("\n") for line in file)
+        if kept.digest() != live.digest():
+            raise ValueError(f"The file has {sum(kept.count.values())} rows and RP has {sum(live.count.values())}, or they are not the same.")
+    except psycopg.Error as error:
+        path.unlink(missing_ok=True)
+        raise ValueError(f"RP does not give the rows of its MVPs: {error}") from error
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    is_known = kept.digest() == before
+    if is_known:
+        path.unlink()
+    found = {"file": None if is_known else name, "rows": sum(kept.count.values()), "digest": kept.digest(), "tables": kept.count, "absent": absent}
+    return json.dumps(found)
+
+
 def without_need(domains, names):
     absent = {name: {name} for name in names}
     for domain in domains:
@@ -670,6 +756,8 @@ def main(arguments):
         return wom_place()
     if arguments == ["wom-token"]:
         return wom_token()
+    if len(arguments) in (2, 3) and arguments[0] == "typed-plans":
+        return typed_plans(*arguments[1:])
     if arguments == ["owners"]:
         return owners()
     if len(arguments) == 3 and arguments[0] == "left-out":

@@ -39,7 +39,7 @@ BACKGROUND=(worker changes jobs timed wom_people) WOM=https://stgisswom.perodua.
 BACKGROUND_KEYS='RP_CHANGES_MEMORY|RP_JOBS|RP_JOBS_MEMORY|RP_TIMED_MEMORY|RP_PEOPLE_MEMORY|RP_WOM_ENDPOINT|RP_RPPC_MODE'
 LEDGER=forecast-proof.json PROOF_LIMIT=120
 DIFFERENT=2 WITH_DIFFERENCE=4
-DAY_FILES=day-files DAY_REST=60 TARGETS_SETTING=ISS_SERVE_RP_TARGETS
+DAY_FILES=day-files DAY_REST=60 PLANS_SECONDS=1800 TARGETS_SETTING=ISS_SERVE_RP_TARGETS
 STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
@@ -78,7 +78,7 @@ PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
 NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 AFTER_LOST=0 KEPT='' PERSON='' DATABASE='' OLDER=''
-TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=() WORDS=()
+TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() STARTING=() NEW_ROLES=() ARGS=() GIVEN=() WORDS=()
 
 usage() {
     cat <<HELP
@@ -112,6 +112,7 @@ Usage, on the App server:
        sudo bash rp-service.sh tool targets DAY [check] [--dry-run]
        sudo bash rp-service.sh tool rights FILE
        sudo bash rp-service.sh tool day-file NAME FILE
+       sudo bash rp-service.sh tool typed-plans [DIGEST]
        sudo bash rp-service.sh tool day [--with-roll-lock] -- COMMAND [DAY]... [OPTION]...
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
@@ -269,6 +270,10 @@ tool       guard       Stops or permits the writes of the App on the tables of o
                        with those of RP, and ends with $WITH_DIFFERENCE for a difference.
            day-file    Gives one FILE, or the JSON files of a folder, to the program of the
                        days, as $DAY_FILES/NAME.
+           typed-plans Writes all rows of the MVPs of RP, with the values that users typed, into
+                       a new file in reports/$DAY_FILES and reads the file again. The last line
+                       names the file, its rows and their digest. With the DIGEST of an earlier
+                       file it writes a file only when the rows are not the same any more.
            day         Runs the program of the page days and the owner days. rp-day.sh uses it,
                        makes the backups and holds the locks. The exit code is that of the
                        program: 0 done, 4 a STOP, 5 it waits.
@@ -300,6 +305,7 @@ cleanup() {
     [[ -z $LENT ]] || rm -f -- "${LENT:?}"
     [[ -z $COPY ]] || rm -rf -- "${COPY:?}"
     ((UNDO == 0)) || mv -f -- "$STAGE/before.env" "$DEPLOY_DIR/compose.env"
+    ((${#STARTING[@]} == 0)) || undo_background
     [[ -z $TEMP_DIR ]] || rm -rf -- "${TEMP_DIR:?}"
     [[ -z $STAGE ]] || rm -rf -- "${STAGE:?}"
 }
@@ -1933,15 +1939,23 @@ stop_these() {
     quick docker stop -t 30 "${ids[@]}" > /dev/null || return 1
     quick docker rm --force "${ids[@]}" > /dev/null
 }
-save_background() {
+keep_background() {
     new_stage
-    cp -p -- "$DEPLOY_DIR/rp-service.env" "$STAGE/settings.before" && cp -p -- "$DEPLOY_DIR/compose.env" "$STAGE/compose.before" || return 1
+    cp -p -- "$DEPLOY_DIR/rp-service.env" "$STAGE/settings.before" && cp -p -- "$DEPLOY_DIR/compose.env" "$STAGE/compose.before"
+}
+save_background() {
     saved_settings > "$STAGE/rp-service.env" || return 1
     { grep -vE "^($BACKGROUND_KEYS)=" "$DEPLOY_DIR/compose.env"; background_values; } > "$STAGE/compose.env" || return 1
     mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env" && mv -f -- "$STAGE/rp-service.env" "$DEPLOY_DIR/rp-service.env"
 }
 background_before() {
     mv -f -- "$STAGE/compose.before" "$DEPLOY_DIR/compose.env" && mv -f -- "$STAGE/settings.before" "$DEPLOY_DIR/rp-service.env"
+}
+undo_background() {
+    local names=("${STARTING[@]}")
+    STARTING=()
+    background_before || warn "The settings before this command are not back. Run: $(how status)"
+    stop_these "${names[@]}" || warn "These containers did not stop: ${names[*]}. Correct Docker"
 }
 cmd_background() {
     local word=${ARGS[0]} name found names=() LIMIT=(timeout -k 30 "$UP_SECONDS")
@@ -1952,36 +1966,37 @@ cmd_background() {
         found=$(containers "$name") || die 'Docker does not answer. Nothing was changed.'
         if [[ $word == on ]]; then
             deployed_has "$name" || die "The release ${RP_COMMIT:0:12} has no $name. First run $(how update) with a later release. Nothing was changed"
-            ! on "$name" || [[ -z $found ]] || continue
+            ! on "$name" || [[ $(life "$name" || true) != 'running '* ]] || continue
         elif ! on "$name" && [[ -z $found ]]; then
             continue
         fi
         names+=("$name")
         printf -v "RP_${name^^}" '%s' "$word"
     done
+    [[ $word == off ]] || check_wom
     if ((${#names[@]} == 0)); then
         printf 'These containers are %s already: %s. Nothing was changed.\n' "$word" "${ARGS[*]:1}"
         return 0
     fi
     if [[ $word == on ]]; then
         database_runs || die "The database of the RP service does not run. Run: $(how update). Nothing was changed"
-        check_wom
         check_memory
     fi
     if ((DRY_RUN)); then
         printf 'DRY-RUN: background would switch these containers %s: %s. Nothing was changed.\n' "$word" "${names[*]}"
         return 0
     fi
+    keep_background || die "The settings in $DEPLOY_DIR cannot be copied (above). Nothing was changed."
+    [[ $word == off ]] || STARTING=("${names[@]}")
     save_background || die "The settings in $DEPLOY_DIR were not saved (above). Run: $(how status)"
     if [[ $word == off ]]; then
         stop_these "${names[@]}" || die "The containers did not stop. Correct Docker, then run $(how "background off ${names[*]}") again"
     elif ! compose up --detach --no-build --no-deps "${names[@]}" < /dev/null || ! steady; then
         compose logs --no-color --tail 40 "${names[@]}" >&2 < /dev/null || true
-        background_before || warn "The settings before this command are not back. Run: $(how status)"
-        for name in "${names[@]}"; do printf -v "RP_${name^^}" off; done
-        stop_these "${names[@]}" || warn "These containers did not stop: ${names[*]}. Correct Docker"
-        die "These containers do not start (log above): ${names[*]}. They are off, and the others did not change"
+        undo_background
+        die "These containers do not start (log above): ${names[*]}. They do not run, and the others did not change"
     fi
+    STARTING=()
     save_good
     printf 'These containers are %s now: %s. The choice stays after an update.\n' "$word" "${names[*]}"
 }
@@ -2303,7 +2318,22 @@ tool_rights() {
     ((code == 0 || code == WITH_DIFFERENCE)) || die "The comparison of the rights failed with exit $code (above)"
     exit "$code"
 }
-day_writes() { [[ " ${WORDS[*]} " == *' --apply '* ]]; }
+day_writes() {
+    local word
+    for word in "${WORDS[@]}"; do
+        [[ $word != --ap* || --apply != "$word"* ]] || return 0
+    done
+    return 1
+}
+tool_typed-plans() {
+    local file code=0 LIMIT=(timeout -k 10 "$PLANS_SECONDS")
+    database_runs || die "The database of the RP service does not run. Run: $(how update). No file was written."
+    day_folder
+    file=/reports/$DAY_FILES/typed-plans-$(date '+%Y%m%d-%H%M%S').jsonl.gz
+    run_once --entrypoint python refresh -c "$(< "$CHECKS")" typed-plans "$file" "${ARGS[@]:1}" || code=$?
+    [[ -z $LEFT ]] || warn 'The container of the command could not be stopped. Correct Docker'
+    ((code == 0)) || die "The values that users typed in the MVPs of RP are in no file (above, exit $code)"
+}
 tool_day() {
     local code=0 started reason stays='The day did not start.' minutes=$RP_REFRESH_LIMIT RECORD=last-day LIMIT=(until_end)
     worker_on || die "RP_WORKER is off, and a day needs the Gateway of the App. Put RP_WORKER=on into a file and run $(how update) --config FILE. $stays"
@@ -2341,6 +2371,7 @@ tool_targets() {
     wanted=$(quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --entrypoint python "$RP_REFRESH_IMAGE" - day-targets "$day" < "$CHECKS") || die "The release ${RP_COMMIT:0:12} does not say what RP writes from the day $day on (above). Nothing was changed"
     if [[ ${ARGS[2]:-} == check ]]; then
+        [[ $SAVED_KEY == key ]] || die "RP does not use its key of the Oracle adapter now, because an update held it back. Run: $(how adapter-key)"
         quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
             --network "$APP_NETWORK" --volume "${PROJECT}_adapter:$KEY_FOLDER:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
             - targets-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$SAVED_KEY" "$wanted" < "$CHECKS" || code=$?
@@ -2406,6 +2437,7 @@ cmd_tool() {
             tool_adapter
             return 0 ;;
         targets)
+            [[ ${ARGS[2]:-} == check ]] || lock
             open_deployment
             tool_targets
             return 0 ;;
@@ -2746,9 +2778,9 @@ case $COMMAND in
             gateway|adapter) allowed --dry-run ;;
             demand-source) allowed --user --database --version --dry-run ;;
             targets) allowed --dry-run ;;
-            rights|day-file) allowed ;;
+            rights|day-file|typed-plans) allowed ;;
             day) allowed --with-roll-lock -- ;;
-            *) usage_error 'tool needs guard, comparison, proof, sql, gateway, adapter, demand-source, targets, rights, day-file or day' ;;
+            *) usage_error 'tool needs guard, comparison, proof, sql, gateway, adapter, demand-source, targets, rights, day-file, typed-plans or day' ;;
         esac ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
@@ -2787,8 +2819,9 @@ elif [[ $COMMAND == tool ]]; then
             ((DRY_RUN == 0)) || [[ -z ${ARGS[2]:-} ]] || usage_error 'tool targets DAY check changes nothing: leave out --dry-run' ;;
         'rights '?*) ((${#ARGS[@]} == 2)) || usage_error 'tool rights needs one file' ;;
         'day-file '?*) [[ ${#ARGS[@]} -eq 3 && ${ARGS[1]} =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*(/[A-Za-z0-9][A-Za-z0-9._+-]*)?$ ]] || usage_error 'tool day-file needs a name such as rights.json, and one file' ;;
+        typed-plans|'typed-plans '?*) [[ ${#ARGS[@]} -le 2 && ${ARGS[1]:-0} =~ ^[0-9a-f]+$ ]] || usage_error 'tool typed-plans takes nothing, or the digest of an earlier file' ;;
         day) [[ ${WORDS[0]:-} =~ ^(days|check|go|back|abort|status|open)$ ]] || usage_error 'tool day needs -- and then days, check, go, back, abort, status or open' ;;
-        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc, targets DAY [check], rights FILE, day-file NAME FILE, day -- COMMAND' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc, targets DAY [check], rights FILE, day-file NAME FILE, typed-plans [DIGEST], day -- COMMAND' ;;
     esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"

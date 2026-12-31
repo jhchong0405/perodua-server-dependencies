@@ -1,3 +1,4 @@
+import gzip
 import json
 import re
 import stat
@@ -120,6 +121,13 @@ class Days(DayCase):
                 self.assertEqual(self.ran(), [["day", command, "B1", "--apply"]])
         self.assertEqual(self.day("check", "B1").returncode, 0)
 
+    def test_only_the_option_makes_a_day_write(self):
+        self.with_worker()
+        for words, loads in ((("check", "B1", "--sends=wait before --apply now"), "free"), (("go", "B1", "--sends", "--apply it"), "free"), (("go", "B1", "--app"), "held")):
+            with self.subTest(words=words):
+                self.day(*words)
+                self.assertEqual(({call["loads"] for call in self.actions("run")}, bool(self.actions("exec"))), ({loads}, loads == "held"))
+
     @unittest.skipUnless(kit.IN_CONTAINER, "makes the roll locks in /root of a container")
     def test_the_locks_of_the_rolls(self):
         self.with_worker()
@@ -207,6 +215,51 @@ class Days(DayCase):
                 self.assertEqual(self.run_script(*args).returncode, 2, self.outputs[-1])
 
 
+class TypedPlans(DayCase):
+    def setUp(self):
+        super().setUp()
+        self.with_worker()
+        self.tables = dict.fromkeys(kit.load_checks().TYPED_PLANS, ()) | {"mvp_line": ['{"id":"a","adjustment":5}', '{"id":"b","adjustment":0.10}'], "plan_note": ['{"own":["one\\ntwo"]}']}
+        self.set_state(plans=self.tables)
+
+    def files(self):
+        return sorted((self.dir / "reports" / "day-files").glob("*"))
+
+    def test_the_file_has_each_row(self):
+        found = json.loads(self.ok("tool", "typed-plans"))
+        file, = self.files()
+        self.assertEqual((found["file"], found["rows"], found["absent"], found["tables"]["mvp_line"]), (f"/reports/day-files/{file.name}", 3, [], 2))
+        self.assertRegex(file.name, r"^typed-plans-\d{8}-\d{6}\.jsonl\.gz$")
+        with gzip.open(file, "rt") as text:
+            self.assertEqual(text.read().splitlines(), [f"{table} {row}" for table, rows in self.tables.items() for row in rows])
+        self.assertEqual(stat.S_IMODE(file.parent.stat().st_mode), 0o700)
+
+    def test_the_same_rows_make_no_second_file(self):
+        digest = json.loads(self.ok("tool", "typed-plans"))["digest"]
+        kept, = self.files()
+        kept.rename(kept.with_name("first"))
+        self.set_state(plans={**self.tables, "mvp_line": self.tables["mvp_line"][::-1]})
+        self.assertIsNone(json.loads(self.ok("tool", "typed-plans", digest))["file"])
+        self.assertEqual([path.name for path in self.files()], ["first"])
+        self.set_state(plans={**self.tables, "mvp_line": self.tables["mvp_line"][:1]})
+        found = json.loads(self.ok("tool", "typed-plans", digest))
+        self.assertEqual((found["rows"], len(self.files())), (2, 2))
+
+    def test_no_half_file_stays(self):
+        self.set_state(plans={**self.tables, "plan_note": "gone"})
+        message = self.refused(1, "tool", "typed-plans")
+        self.assertIn("RP does not give the rows of its MVPs: the server closed the connection", message)
+        self.assertIn("The values that users typed in the MVPs of RP are in no file", message)
+        self.assertEqual(self.files(), [])
+        del self.tables["plan_note"]
+        self.set_state(plans=self.tables)
+        self.assertEqual(json.loads(self.ok("tool", "typed-plans"))["absent"], ["plan_note"])
+
+    def test_usage(self):
+        for args in (("tool", "typed-plans", "FILE"), ("tool", "typed-plans", "ab", "cd"), ("tool", "typed-plans", "--dry-run")):
+            self.refused(2, *args)
+
+
 class TargetCase(DayCase):
     def setUp(self):
         super().setUp()
@@ -268,6 +321,26 @@ class Targets(TargetCase):
         self.assertEqual(set(self.server.asked), {"/v1/version"})
         self.server.callers.clear()
         self.assertIn("refuses the key that RP has (HTTP 401)", self.refused(1, "tool", "targets", "B1", "check"))
+
+    def test_a_key_that_an_update_held_back_is_no_go(self):
+        self.server.targets = [*TARGETS.split(",")]
+        self.key_file().rename(self.key_file().with_name(adapter.HELD))
+        asked = len(self.server.asked)
+        message = self.refused(1, "tool", "targets", "B1", "check")
+        self.assertIn("RP does not use its key of the Oracle adapter now, because an update held it back. Run: sudo bash rp-service.sh adapter-key", message)
+        self.assertEqual(len(self.server.asked), asked)
+
+    def test_the_list_has_one_writer_and_the_check_waits_for_nobody(self):
+        self.server.targets = [*TARGETS.split(",")]
+        held = self.hold(self.lock)
+        for more in ((), ("--dry-run",)):
+            self.assertIn("Another rp-service.sh command runs now", self.refused(3, "tool", "targets", "B1", *more))
+        self.ok("tool", "targets", "B1", "check")
+        self.assertFalse(self.list.exists())
+        held.close()
+        self.ok("tool", "targets", "B1")
+        proof, = (call for call in self.calls() if "targets-try" in call.get("args", ()))
+        self.assertEqual(proof["lock"], "held")
 
     def test_nothing_shows_a_key(self):
         for args in (("tool", "targets", "B1"), ("tool", "targets", "B1", "--dry-run")):

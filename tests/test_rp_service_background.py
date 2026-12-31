@@ -1,7 +1,11 @@
 import json
+import os
 import re
 import shutil
+import signal
 import stat
+import subprocess
+import time
 import unittest
 
 import test_rp_service as kit
@@ -104,9 +108,46 @@ class Background(BackgroundCase):
         before = self.pair()
         self.set_state(other_status={"timed": "restarting"})
         message = self.refused(1, "background", "on", "jobs", "timed")
-        self.assertIn("These containers do not start (log above): jobs timed. They are off, and the others did not change", message)
+        self.assertIn("These containers do not start (log above): jobs timed. They do not run, and the others did not change", message)
         self.assertEqual((self.pair(), self.running()), (before, ["db1", "api1", "web1", "worker1"]))
         self.assertEqual([path.name for path in self.dir.iterdir() if path.name == ".stage"], [])
+
+    def test_a_container_that_is_away_starts_though_its_setting_says_on(self):
+        self.with_worker()
+        self.ok("background", "on", "changes", "jobs", "timed")
+        self.set_state(running=[name for name in self.running() if name != "jobs1"])
+        self.assertIn("DRY-RUN: background would switch these containers on: jobs.", self.ok("background", "on", "changes", "jobs", "timed", "--dry-run"))
+        self.assertIn("These containers are on now: jobs.", self.ok("background", "on", "changes", "jobs", "timed"))
+        self.assertIn("jobs1", self.running())
+        before = self.pair()
+        self.set_state(other_status={"timed": "exited"})
+        self.assertIn("These containers do not start (log above): timed.", self.refused(1, "background", "on", "changes", "jobs", "timed"))
+        self.assertEqual(self.pair(), before)
+
+    def test_a_signal_during_the_start_brings_the_settings_back(self):
+        self.with_worker()
+        before = self.pair()
+        self.log.unlink(missing_ok=True)
+        command = ["bash", str(self.script), "background", "on", "jobs", "timed", "--dir", str(self.dir), "--unit-dir", str(self.units)]
+        running = subprocess.Popen(command, env=dict(self.env, PERODUA_RP_STEADY="40"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        for _ in range(300):
+            if self.actions("up"):
+                break
+            time.sleep(0.1)
+        time.sleep(1)
+        self.assertEqual((self.settings()["RP_JOBS"], "jobs1" in self.running()), ("on", True))
+        os.killpg(running.pid, signal.SIGTERM)
+        self.assertEqual(running.wait(30), 128 + signal.SIGTERM)
+        self.assertEqual((self.pair(), self.running()), (before, ["db1", "api1", "web1", "worker1"]))
+        self.assertIn("These containers are on now: jobs timed.", self.ok("background", "on", "jobs", "timed"))
+
+    def test_the_key_of_wom_is_asked_for_though_all_containers_run(self):
+        self.with_wom()
+        self.ok("background", "on", "jobs", "timed")
+        self.wom_file().unlink()
+        for more in ((), ("--dry-run",)):
+            self.assertIn("the key of WOM is missing", self.refused(1, "background", "on", "jobs", "timed", *more))
 
     def test_what_each_container_needs(self):
         self.with_worker()
