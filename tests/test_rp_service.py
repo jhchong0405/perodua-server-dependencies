@@ -151,7 +151,7 @@ with open(os.environ["FAKE_LOADS"], "a") as lock:
         entry["loads"] = "held"
 MARK = '{"schema": "rp.refresh-database/1", "live": "rp", "kind": "viewer", "run": "%s"}'
 CREATE = "CREATE DATABASE rp_restore TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8';\n"
-TOOLS = ("guard", "comparison", "proof", "demand-load", "demand-comparison")
+TOOLS = ("guard", "comparison", "proof", "demand-load", "demand-comparison", "page-rights")
 PROFILES = ("worker", "changes", "jobs", "timed", "people")
 BOXES = {"people": "wom_people"}
 KEYS = {"perodua-rp": "running", "perodua-rp-uat": "running of the second"}
@@ -289,9 +289,9 @@ elif args[:1] == ["compose"]:
         if status == 0:
             state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + [BOXES.get(name, name) + IDS[args[2]][0][-1] for name in entry["profiles"]]
             state["halted"][args[2]] = []
-    elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and action[4] == "refresh" and action[5] in TOOLS:
+    elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and (action[4] == "day" or action[4] == "refresh" and action[5] in TOOLS):
         out, state["once"], state["tool"], state["result"] = "run1\n", ["run1"], action[5:], state["tool_code"]
-        for given in (args[4] + "/reports/.proof-result.json", args[4] + "/reports/.demand-queries.json"):
+        for given in (args[4] + "/reports/.proof-result.json", args[4] + "/reports/.demand-queries.json", args[4] + "/reports/.rights-odoo.json"):
             if os.path.exists(given):
                 entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
     elif action[:8] == ["run", "--detach", "--no-deps", "-T", "--entrypoint", "python", "refresh", "-c"]:
@@ -341,6 +341,12 @@ elif args[:4] == ["inspect", "--type", "container", "--format"]:
     status = 0 if one else 1
     if one and "State.Status" in args[4]:
         out = " ".join([one["status"], *one["networks"]]) + "\n"
+    elif one and ".Config.Image" in args[4]:
+        out = one.get("image", "") + "\n"
+    elif one and ".Config.User" in args[4]:
+        out = one.get("user", "") + "\n"
+    elif one and ".Args" in args[4]:
+        out = "".join(line + "\n" for line in one.get("args", ()))
     elif one:
         out = "".join(line + "\n" for line in one["env" if ".Config.Env" in args[4] else "mounts"]) + "\n"
 elif args[:2] == ["exec", "-i"]:
@@ -374,6 +380,14 @@ elif args[:3] == ["run", "--rm", "--init"] and args[-1] in ("wom-place", "wom-to
     given = dict(args[place + 1].split("=", 1) for place, word in enumerate(args) if word == "--env")
     given["SOURCE_PASSWORD_FILE"] = args[args.index("--volume") + 1].split(":")[0]
     asked = subprocess.run([sys.executable, "-", args[-1]], input=sys.stdin.read(), env={**os.environ, **given}, capture_output=True, text=True)
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
+elif args[:3] == ["run", "--rm", "--init"] and args[args.index("-") + 1] in ("day-targets", "targets-try"):
+    given = dict(args[place + 1].split("=", 1) for place, word in enumerate(args) if word == "--env")
+    if "--env-file" in args:
+        entry["adapter_env"] = open(args[args.index("--env-file") + 1]).read()
+        given = {**dict(line.split("=", 1) for line in entry["adapter_env"].splitlines()), **given}
+    asked = subprocess.run([sys.executable, *args[args.index("-"):]], input=sys.stdin.read(), env={**os.environ, **given}, capture_output=True, text=True, cwd=os.environ["PYTHONPATH"])
     out, status = asked.stdout, asked.returncode
     sys.stderr.write(asked.stderr)
 elif args[:3] == ["run", "--rm", "--init"] and "left-out" in args:
@@ -621,7 +635,8 @@ class Files(unittest.TestCase):
         self.assertNotIn("ports:", text)
         self.assertEqual((SOURCE / "beside.yml").read_text().count("    ports:\n"), 1)
         self.assertIn('  edge:\n    driver_opts:\n      com.docker.network.bridge.enable_ip_masquerade: "false"\n', text)
-        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 3, 5))
+        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 3, 6))
+        self.assertEqual(text.count("networks: [data, source, app]\n"), 1)
         self.assertTrue(text.endswith("  app:\n    external: true\n    name: ${RP_APP_NETWORK:-none}\n"))
 
     def test_the_worker_starts_only_with_its_profile(self):
@@ -630,11 +645,12 @@ class Files(unittest.TestCase):
 
     def test_the_kernel_stops_this_service_before_the_app(self):
         text = (SOURCE / "service.yml").read_text()
-        blocks = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n)+)", text.split("\nservices:\n")[1].split("\nnetworks:\n")[0] + "\n"))
+        blocks = dict(re.findall(r"(?m)^  (\w+):(?: &\w+)?\n((?:    .*\n)+)", text.split("\nservices:\n")[1].split("\nnetworks:\n")[0] + "\n"))
         self.assertEqual({name for name, block in blocks.items() if "    oom_score_adj: 1000\n" in block},
                          {"db", "migrate", "api", "web", "refresh", "worker", "changes", "jobs", "timed", "wom_people"})
         self.assertEqual({name: re.findall(r"    profiles: \[(\w+)\]\n", block) for name, block in blocks.items() if "profiles" in block},
-                         {**{name: [name] for name in ("refresh", "worker", "changes", "jobs", "timed")}, "wom_people": ["people"]})
+                         {**{name: [name] for name in ("refresh", "worker", "changes", "jobs", "timed", "day")}, "wom_people": ["people"]})
+        self.assertIn("    <<: *refresh\n", blocks["day"])
         for limit in ("cpus", "pids_limit"):
             self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker", "changes", "jobs", "timed", "wom_people"})
 
@@ -670,7 +686,8 @@ class Launch(unittest.TestCase):
     def test_a_name_starts_its_module(self):
         for name, module in (("worker", "rp.forecast.worker"), ("guard", "tools.odoo_exit.domain_guard"),
                              ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof"), ("demand-comparison", "rp.forecast.demand_comparison"),
-                             ("changes", "rp.interfaces.change_worker"), ("demand-load", "rp.interfaces.demand_load")):
+                             ("changes", "rp.interfaces.change_worker"), ("demand-load", "rp.interfaces.demand_load"),
+                             ("day", "tools.odoo_exit.day_switch"), ("page-rights", "tools.odoo_exit.page_rights")):
             with self.subTest(name=name):
                 result = self.launch(name, "--last")
                 self.assertEqual((result.returncode, result.stdout), (1, ""))

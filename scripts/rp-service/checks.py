@@ -19,6 +19,9 @@ checks.py gateway-proof URL FILE  (the address of the Gateway and the saved key)
 checks.py adapter-key             (one line with the key of the Oracle adapter on the standard input)
 checks.py adapter-proof URL FILE QUERIES [oracle]
 checks.py queries hq|rppc QUERIES (the approved queries of one kind of demand load)
+checks.py day-targets DAY         (in the refresh image: what RP writes to Oracle from this owner day on)
+checks.py targets-try CONFIG      (in the image of the adapter, without a network: does it take the list)
+checks.py targets-proof URL FILE TARGETS
 checks.py wom-key                 (one line with the key of WOM on the standard input)
 checks.py wom-place               (in the refresh image: the address of WOM in the App)
 checks.py wom-token               (in the refresh image: the key of WOM in the App, for wom-key only)
@@ -56,7 +59,7 @@ ANSWER_LIMIT = 64 * 1024
 VERSION_LIMIT = 4 * 1024 * 1024
 ADAPTER_KEY = re.compile(r"[\x21-\x7e]{32,}")
 READS = "oracle-direct/1"
-UNAPPROVED = 5
+UNAPPROVED, WITH_DIFFERENCE = 5, 4
 CHANNELS = ("norm", "stkmon", "camp")
 DEMAND = {"hq": "rp_pos_demand_", "rppc": "rp_pos_demand_centre_"}
 LOCKED = (
@@ -96,6 +99,10 @@ EMPTY = (
 
 
 class Unapproved(ValueError):
+    pass
+
+
+class Different(ValueError):
     pass
 
 
@@ -349,7 +356,7 @@ def opened(root, sign_in):
     return f" Oracle opens: the database is {found['database']}."
 
 
-def adapter_proof(root, path, wanted, more=None):
+def adapter_version(root, path):
     with open(path, "rb") as file:
         sign_in = "Bearer " + adapter_key(file)
     status, version = asked("adapter", root, "/v1/version", sign_in, VERSION_LIMIT)
@@ -360,12 +367,60 @@ def adapter_proof(root, path, wanted, more=None):
     writes = version.get("writes") or {}
     if writes.get("caller") != CLIENT:
         raise ValueError(f"The adapter at {root} knows this key as the key of another system, not of RP.")
+    return sign_in, version, writes
+
+
+def adapter_proof(root, path, wanted, more=None):
+    sign_in, version, writes = adapter_version(root, path)
     count = named_queries(root, version, wanted)
     said = (
         f"The adapter {version.get('adapter')} knows the key of RP and has the {count} approved queries."
         f" RP may write to: {', '.join(writes.get('targets') or ()) or 'nothing'}."
     )
     return said + (opened(root, sign_in) if more else "")
+
+
+def targets_proof(root, path, wanted):
+    _, version, writes = adapter_version(root, path)
+    names, found = wanted.split(","), writes.get("targets") or []
+    if missing := [name for name in names if name not in found]:
+        raise Different(f"The adapter {version.get('adapter')} at {root} does not let RP write to: {', '.join(missing)}.")
+    more = [name for name in found if name not in names]
+    return f"RP may write to: {', '.join(names)}." + (f" The adapter also has, for a later day: {', '.join(more)}." if more else "")
+
+
+def day_targets(name):
+    from rp.interfaces.oracle import door
+    from tools.odoo_exit import day_checks
+    from tools.odoo_exit.day_plan import DAYS, RP
+
+    days = [day for day in DAYS.values() if day.owner == RP]
+    known = [day.name for day in days]
+    if name not in known:
+        raise ValueError(f"This release has no owner day {name}. Its owner days are: {' '.join(known)}.")
+    codes = dict.fromkeys(code for day in days[: known.index(name) + 1] for code in day_checks.jobs_of(day))
+    return ",".join(door.targets([code for code in codes if code in door.TARGETS]))
+
+
+def targets_try(config):
+    from iss_oracle_adapter.callers import load_rp_caller
+    from iss_oracle_adapter.errors import ConfigError
+    from iss_oracle_adapter.serve import load_serve_config
+    from iss_oracle_adapter.writer import load_write_config
+
+    place = config or None
+    try:
+        caller = load_rp_caller(load_serve_config(place).api_key, place)
+        writes = load_write_config(place)
+    except ConfigError as error:
+        raise ValueError(str(error)) from error
+    if caller is None:
+        raise ValueError("The adapter has no own key for RP.")
+    if not writes.enabled:
+        raise ValueError("The adapter writes nothing at all: its setting ISS_WRITES_ENABLED is off.")
+    if missing := [name for name in caller.targets if name not in writes.targets]:
+        raise ValueError(f"The setting ISS_WRITES_TARGETS of the adapter does not have: {', '.join(missing)}.")
+    return f"The adapter takes the list: {', '.join(caller.targets)}. This proof has no network and no login."
 
 
 def in_app(work, problem):
@@ -603,6 +658,12 @@ def main(arguments):
         return adapter_proof(*arguments[1:])
     if len(arguments) == 3 and arguments[0] == "queries" and arguments[1] in DEMAND:
         return queries(*arguments[1:])
+    if len(arguments) == 2 and arguments[0] == "day-targets":
+        return day_targets(arguments[1])
+    if len(arguments) == 2 and arguments[0] == "targets-try":
+        return targets_try(arguments[1])
+    if len(arguments) == 4 and arguments[0] == "targets-proof":
+        return targets_proof(*arguments[1:])
     if arguments == ["wom-key"]:
         return wom_key(sys.stdin.buffer)
     if arguments == ["wom-place"]:
@@ -632,5 +693,8 @@ if __name__ == "__main__":
     except Unapproved as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(UNAPPROVED)
+    except Different as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(WITH_DIFFERENCE)
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         sys.exit(f"ERROR: {error}")

@@ -14,6 +14,8 @@ NAMED = {
     "changes": "rp.interfaces.change_worker",
     "demand-load": "rp.interfaces.demand_load",
     "demand-comparison": "rp.forecast.demand_comparison",
+    "day": "tools.odoo_exit.day_switch",
+    "page-rights": "tools.odoo_exit.page_rights",
 }
 
 

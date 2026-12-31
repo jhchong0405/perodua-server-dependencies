@@ -39,6 +39,7 @@ BACKGROUND=(worker changes jobs timed wom_people) WOM=https://stgisswom.perodua.
 BACKGROUND_KEYS='RP_CHANGES_MEMORY|RP_JOBS|RP_JOBS_MEMORY|RP_TIMED_MEMORY|RP_PEOPLE_MEMORY|RP_WOM_ENDPOINT|RP_RPPC_MODE'
 LEDGER=forecast-proof.json PROOF_LIMIT=120
 DIFFERENT=2 WITH_DIFFERENCE=4
+DAY_FILES=day-files DAY_REST=60 TARGETS_SETTING=ISS_SERVE_RP_TARGETS
 STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
@@ -77,7 +78,7 @@ PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}
 QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
 NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 AFTER_LOST=0 KEPT='' PERSON='' DATABASE='' OLDER=''
-TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
+TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=() WORDS=()
 
 usage() {
     cat <<HELP
@@ -108,6 +109,10 @@ Usage, on the App server:
        sudo bash rp-service.sh tool gateway [--dry-run]
        sudo bash rp-service.sh tool adapter [oracle] [--dry-run]
        sudo bash rp-service.sh tool demand-source hq|rppc --user N --database NAME [--version N] [--dry-run]
+       sudo bash rp-service.sh tool targets DAY [check] [--dry-run]
+       sudo bash rp-service.sh tool rights FILE
+       sudo bash rp-service.sh tool day-file NAME FILE
+       sudo bash rp-service.sh tool day [--with-roll-lock] -- COMMAND [DAY]... [OPTION]...
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
 Every command also takes --project NAME (default $PROJECT), --dir DIR (default
@@ -254,6 +259,18 @@ tool       guard       Stops or permits the writes of the App on the tables of o
                        Approves the Oracle database NAME and the queries of this release for
                        the demand loads of the HQ (hq) or of the RPPCs (rppc), for the Odoo user
                        N. RP must own the demand history. --version replaces that version.
+           targets     Writes the list of the Oracle tables that RP may write from the owner day
+                       DAY on, with those of the days before it, into a file beside the key
+                       of RP at the adapter. Before that it proves the list in the image and
+                       with the settings of the adapter, without a network. With check it
+                       asks the running adapter if it has the list, and ends with
+                       $WITH_DIFFERENCE when a table is missing. Nothing is written to Oracle.
+           rights      Compares the rights that the script of the page rights read in Odoo (FILE)
+                       with those of RP, and ends with $WITH_DIFFERENCE for a difference.
+           day-file    Gives one FILE to the program of the days, as $DAY_FILES/NAME.
+           day         Runs the program of the page days and the owner days. rp-day.sh uses it,
+                       makes the backups and holds the locks. The exit code is that of the
+                       program: 0 done, 4 a STOP, 5 it waits.
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
@@ -2257,6 +2274,82 @@ tool_gateway() {
         --network "$APP_NETWORK" --volume "${PROJECT}_gateway:$folder:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
         - gateway-proof "$RP_GATEWAY_URL" "$folder/key" < "$CHECKS" || exit 1
 }
+day_folder() { install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$DEPLOY_DIR/reports/$DAY_FILES"; }
+tool_day-file() {
+    local name=${ARGS[1]} file=${ARGS[2]} folder=$DEPLOY_DIR/reports/$DAY_FILES
+    [[ -f $file && -r $file ]] || die "Cannot read $file. Nothing was changed."
+    day_folder
+    [[ $name != */* ]] || install -d -m 0700 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$folder/${name%/*}"
+    install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$file" "$folder/$name"
+    printf '/reports/%s/%s\n' "$DAY_FILES" "$name"
+}
+tool_rights() {
+    local code=0 file=${ARGS[1]}
+    [[ -f $file && -r $file ]] || die "Cannot read $file. Nothing was compared."
+    database_runs || die "The database of the RP service does not run. Run: $(how update)"
+    day_folder
+    LENT=$DEPLOY_DIR/reports/.rights-odoo.json
+    install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$file" "$LENT"
+    run_tool page-rights --odoo "/reports/${LENT##*/}" --report "/reports/$DAY_FILES/rights.json" || code=$?
+    ((code == 0 || code == WITH_DIFFERENCE)) || die "The comparison of the rights failed with exit $code (above)"
+    exit "$code"
+}
+day_writes() { [[ " ${WORDS[*]} " == *' --apply '* ]]; }
+tool_day() {
+    local code=0 started reason stays='The day did not start.' minutes=$RP_REFRESH_LIMIT RECORD=last-day LIMIT=(until_end)
+    worker_on || die "RP_WORKER is off, and a day needs the Gateway of the App. Put RP_WORKER=on into a file and run $(how update) --config FILE. $stays"
+    gateway_key || die "The key of the Gateway is missing. Run: $(make_key). $stays"
+    database_runs || die "The database of the RP service does not run. Run: $(how update). $stays"
+    if day_writes; then
+        [[ -z $RP_REFRESH_WITHOUT ]] || die "RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file and run $(how update) --config FILE. $stays"
+        started=$(now) minutes=$((2 * RP_REFRESH_LIMIT + DAY_REST))
+        hold_loads "$started" "$stays"
+        END=$((SECONDS + minutes * MINUTE))
+        drop_unfinished
+        reason=$(disk_problem "$DEPLOY_DIR")
+        [[ -z $reason ]] || die "$reason. $stays Free some space, or change RP_FREE_DISK"
+    fi
+    END=$((SECONDS + minutes * MINUTE))
+    run_once day "${WORDS[@]}" || code=$?
+    [[ $LEFT != before ]] || die "The container of an earlier run could not be stopped. Correct Docker. $stays"
+    [[ -z $LEFT ]] || warn 'The container of the day could not be stopped. Correct Docker'
+    ((code != TOO_LONG)) || die "The day ran longer than $minutes minutes and was stopped. The same command goes on"
+    exit "$code"
+}
+adapter_setting() { quick docker inspect --type container --format "$2" "$1"; }
+try_targets() {
+    local host=$1 image user words config more=()
+    image=$(adapter_setting "$host" '{{.Config.Image}}') && user=$(adapter_setting "$host" '{{.Config.User}}') && words=$(adapter_setting "$host" '{{range .Args}}{{println .}}{{end}}') || return 1
+    config=$(sed -n '/^--config$/{n;p;}; s/^--config=//p' <<< "$words" | head -n 1)
+    adapter_setting "$host" '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^ISS_' | grep -v "^$TARGETS_SETTING=" > "$TEMP_DIR/adapter.env" || return 1
+    [[ -z $user ]] || more=(--user "$user")
+    quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${more[@]}" \
+        --volumes-from "$host:ro" --env-file "$TEMP_DIR/adapter.env" --env "$TARGETS_SETTING=$2" --entrypoint python "$image" - targets-try "$config" < "$CHECKS"
+}
+tool_targets() {
+    local day=${ARGS[1]} code=0 host=${RP_ADAPTER_URL#http://} wanted file
+    need_adapter
+    wanted=$(quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --entrypoint python "$RP_REFRESH_IMAGE" - day-targets "$day" < "$CHECKS") || die "The release ${RP_COMMIT:0:12} does not say what RP writes from the day $day on (above). Nothing was changed"
+    if [[ ${ARGS[2]:-} == check ]]; then
+        quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --network "$APP_NETWORK" --volume "${PROJECT}_adapter:$KEY_FOLDER:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
+            - targets-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$SAVED_KEY" "$wanted" < "$CHECKS" || code=$?
+        ((code == 0)) || printf 'Write the list with: %s. Then start the adapter with it.\n' "$(how "tool targets $day")" >&2
+        exit "$code"
+    fi
+    host=${host%%:*}
+    file=$(adapter_place) || die "$file. Nothing was changed"
+    file=${file%.key}.targets
+    try_targets "$host" "$wanted" || die 'The adapter does not take this list (above). Nothing was changed.'
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: tool targets would write this line into %s. Nothing was changed.\n%s=%s\n' "$file" "$TARGETS_SETTING" "$wanted"
+        return 0
+    fi
+    printf '%s=%s\n' "$TARGETS_SETTING" "$wanted" > "$TEMP_DIR/targets"
+    install -m 0644 -- "$TEMP_DIR/targets" "$file.new" && mv -f -- "$file.new" "$file" || die "The file $file was not written. Nothing was changed"
+    printf 'The list is in %s. Next: make the container %s again with one option more, --env-file %s, and then run: %s\n' "$file" "$host" "$file" "$(how "tool targets $day check")"
+}
 need_adapter() {
     adapter_on || die "RP_ADAPTER_URL is empty: RP does not use the Oracle adapter. Put RP_ADAPTER_URL=$ADAPTER into a file and run $(how update) --config FILE"
     find_app_network
@@ -2302,6 +2395,10 @@ cmd_tool() {
         adapter)
             open_deployment
             tool_adapter
+            return 0 ;;
+        targets)
+            open_deployment
+            tool_targets
             return 0 ;;
     esac
     lock
@@ -2482,6 +2579,7 @@ cmd_status() {
     printf 'People:   %s\n' "$(worker_text wom_people)"
     printf 'WOM:      %s\n' "${RP_WOM_ENDPOINT:-no address}"
     printf 'WOM key:  %s\n' "$(if wom_key; then echo there; else echo missing; fi)"
+    printf 'Numbers:  POWER %s, batches %s\n' "${RP_POWER_RANGE:-not set}" "${RP_BATCH_RANGE:-not set}"
     if alarms_on || [[ -f $DEPLOY_DIR/reports/alarms.json ]]; then
         printf 'Alarms:   %s\n' "$(python3 "$CHECKS" alarms-text "$DEPLOY_DIR/reports/alarms.json")"
     fi
@@ -2554,7 +2652,7 @@ cmd_uninstall() {
             ! have_image "$image" || neighbour_has "$image" || docker image rm "$image" > /dev/null 2>&1 || warn "The image $image stays"
         done
         rm -rf -- "${DEPLOY_DIR:?}/archives" "${DEPLOY_DIR:?}/reports" "${DEPLOY_DIR:?}/${BACKUPS:?}/.new"
-        for file in subjects last-refresh last-restore images rp-service.env "$CHOICE" "$BACKUP_CHOICE" "$ALARMS_CHOICE"; do
+        for file in subjects last-refresh last-restore last-day images rp-service.env "$CHOICE" "$BACKUP_CHOICE" "$ALARMS_CHOICE"; do
             rm -f -- "${DEPLOY_DIR:?}/${file:?}"
         done
         rmdir -- "$DEPLOY_DIR/$BACKUPS" 2> /dev/null || true
@@ -2602,6 +2700,7 @@ while (($#)); do
         --last) ONLY_LAST=1; GIVEN+=("$1"); shift ;;
         --after-lost) AFTER_LOST=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
+        --) shift; WORDS=("$@"); GIVEN+=(--); break ;;
         -*) usage_error "Unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
     esac
@@ -2637,7 +2736,10 @@ case $COMMAND in
             sql) allowed ;;
             gateway|adapter) allowed --dry-run ;;
             demand-source) allowed --user --database --version --dry-run ;;
-            *) usage_error 'tool needs guard, comparison, proof, sql, gateway, adapter or demand-source' ;;
+            targets) allowed --dry-run ;;
+            rights|day-file) allowed ;;
+            day) allowed --with-roll-lock -- ;;
+            *) usage_error 'tool needs guard, comparison, proof, sql, gateway, adapter, demand-source, targets, rights, day-file or day' ;;
         esac ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
@@ -2671,7 +2773,13 @@ elif [[ $COMMAND == tool ]]; then
         comparison) [[ -z $DOMAIN || $DOMAIN == demand ]] || usage_error 'tool comparison compares the forecasts, and with --domain demand the demand history' ;;
         gateway|adapter|'adapter oracle'|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number'|'sql demand') ;;
         'proof add '?*) ((${#ARGS[@]} == 3)) || usage_error 'tool proof add needs one file' ;;
-        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc' ;;
+        'targets '?*)
+            [[ ${#ARGS[@]} -le 3 && ${ARGS[1]} =~ ^[A-Z][A-Z0-9]{1,3}$ && ${ARGS[2]:-check} == check ]] || usage_error 'tool targets needs one owner day such as B1, and then check or nothing'
+            ((DRY_RUN == 0)) || [[ -z ${ARGS[2]:-} ]] || usage_error 'tool targets DAY check changes nothing: leave out --dry-run' ;;
+        'rights '?*) ((${#ARGS[@]} == 2)) || usage_error 'tool rights needs one file' ;;
+        'day-file '?*) [[ ${#ARGS[@]} -eq 3 && ${ARGS[1]} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)?$ ]] || usage_error 'tool day-file needs a name such as rights.json, and one file' ;;
+        day) [[ ${WORDS[0]:-} =~ ^(days|check|go|back|abort|status|open)$ ]] || usage_error 'tool day needs -- and then days, check, go, back, abort, status or open' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc, targets DAY [check], rights FILE, day-file NAME FILE, day -- COMMAND' ;;
     esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
