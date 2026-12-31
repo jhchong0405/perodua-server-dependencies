@@ -225,9 +225,10 @@ class World:
             "look": lambda: self.look(asked), "owner": lambda: self.change_owner(asked), "number": lambda: self.number_above(asked),
             "guard_off": lambda: {"removed": 4, "guards": 0, "state": self.guard("off")}, "end_sessions": lambda: {"ended": 0},
             "key": lambda: self.take_key(asked),
+            "module": lambda: {"state": "installed", "version": "19.0.1.118.0"},
             "account": lambda: {"login": "rp-forecast", "active": True, "consumer": True, "source": "RP", "kinds": "rp.forecast.rows,rp.forecast.decision"},
         }[action]
-        return Call(f"app {action}", action not in ("look", "account"), 9, lambda: "a line of the entry point\nRP-CUT " + json.dumps(work()))
+        return Call(f"app {action}", action not in ("look", "account", "module"), 9, lambda: "a line of the entry point\nRP-CUT " + json.dumps(work()))
 
     def events(self, apply):
         def work():

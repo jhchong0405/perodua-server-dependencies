@@ -240,6 +240,10 @@ RP stays the owner. A cut that was open before it is open again: go on with it w
 cause is corrected. After that point, the same command goes on. When RP stays away in the
 middle of a way back, use section 7.
 
+For `forecast` and `demand`, `back`, also with `--rp-lost` or `--dry-run`, first reads if this version of Odoo still has
+the code of the domain. When the code is not there any more, or the answer cannot be read, it stops and changes nothing:
+first start the image from before the deletion with its upgrade, then run the same command again.
+
 A difference stops the way back. Read it with `rp-service.sh tool comparison --last` and
 correct it in RP. The next nightly load must show the owner `odoo` and 0 differences.
 

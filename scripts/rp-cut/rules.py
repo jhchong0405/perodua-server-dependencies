@@ -29,6 +29,8 @@ PAGES = {
     "demand": "Demand Loads and Transfer Demand History",
 }
 NAMES = {"forecast": "Forecast", "seasons": "Season Events", "demand": "Demand History"}
+CODE = {"forecast": ("perodua_forecast", (19, 0, 2, 0, 0)), "demand": ("perodua_demand_load", None)}
+NOT_INSTALLED = (None, "uninstalled", "uninstallable")
 ALL_PAGES = {
     "forecast": "All other pages stay open.",
     "seasons": "All other pages stay open.",
@@ -294,6 +296,21 @@ def equal_month(report, at):
         raise Wrong(f"The month of --month was calculated at {shown(made)}. It must be of the last 48 hours before the cut")
     month = str(sides[0].get("month"))[:7]
     return f"the {compared['forecasts']} forecasts of {month} are equal with the demand of Odoo and of RP, {compared['demand']} demand rows on both sides"
+
+
+def has_code(domain, found):
+    module, end = CODE[domain]
+    if not isinstance(found, dict) or not {"state", "version"} <= set(found):
+        raise Wrong(f"The App gave no state of the module {module}")
+    if found["state"] in NOT_INSTALLED:
+        return False
+    if found["state"] != "installed":
+        raise Wrong(f"The module {module} has the state {found['state']}")
+    if end is None:
+        return True
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+){4}", str(found["version"])):
+        raise Wrong(f"The module {module} has the version {found['version']}")
+    return tuple(map(int, found["version"].split("."))) < end
 
 
 def backup(path, database, guard):
