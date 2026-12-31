@@ -32,22 +32,31 @@ NOBODY=999999999999
 DB_NEEDS=4
 API=/uiux/api
 GATEWAY=http://odoo:8069/perodua/api/v1
+ADAPTER=http://perodua-oracle-adapter2:8793
+ADAPTER_KEY=ISS_SERVE_RP_API_KEY_FILE KEY_FOLDER=/run/rp/adapter ADAPTER_FILE=''
+HELD_KEY=.key.held OLD_KEY=.key.old UNAPPROVED=5 PROOF=''
+BACKGROUND=(worker changes jobs)
 LEDGER=forecast-proof.json PROOF_LIMIT=120
 DIFFERENT=2 WITH_DIFFERENCE=4
 STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
-          RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL)
-LATER=(RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL)
+          RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
+          RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
+LATER=(RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
+       RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
-RP_DB_MEMORY=4g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=2g
+RP_DB_MEMORY=4g RP_API_MEMORY=768m RP_WEB_MEMORY=128m RP_MIGRATE_MEMORY=512m RP_REFRESH_MEMORY=3g
 RP_REFRESH_TIME=02:30 RP_REFRESH_LIMIT=60 RP_FREE_DISK=10g
+RP_REFRESH_WITHOUT=
 RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
 RP_WORKER=off RP_WORKER_MEMORY=1g RP_GATEWAY_URL=
-RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE)
-RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE=''
+RP_ADAPTER_URL=
+RP_CHANGES=off RP_CHANGES_MEMORY=384m RP_JOBS=off RP_JOBS_MEMORY=384m
+RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE RP_ORACLE_QUERIES)
+RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE='' RP_ORACLE_QUERIES=''
 SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER='' APP_NETWORK=''
 APP_FILES=(beside.yml beside.conf.template bootstrap.sql)
 GENERATION=("${APP_FILES[@]}" service.yml launch.py checks.py release.env rp-service.sh rp-service.env compose.env)
@@ -57,9 +66,10 @@ RECORD=last-refresh BACKUPS=backups
 BACKUP_FILES=(about database.dump database.sql roles.sql rows)
 SWAP_ATTEMPTS=20
 PIN='^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
+QUERIES='^rp_[a-z0-9_]+:[0-9a-f]{64}(,rp_[a-z0-9_]+:[0-9a-f]{64})*$'
 COMMAND='' CONFIG='' RELEASE_FILE='' CONFIRM='' PURGE=0 DRY_RUN=0 TIMER=0 NON_INTERACTIVE=0 NO_PULL=0
-NO_CALCULATE=0 WITH_ROLL_LOCK=0 DOMAIN='' GUARD_WAIT='' ONLY_LAST=0
-TEMP_DIR='' STAGE='' COPY='' LENT='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
+NO_CALCULATE=0 WITH_ROLL_LOCK=0 ALL_SETS=0 SETS='' SILENT=() USED='' DOMAIN='' GUARD_WAIT='' ONLY_LAST=0 AFTER_LOST=0 KEPT='' PERSON='' DATABASE='' OLDER=''
+TEMP_DIR='' STAGE='' COPY='' LENT='' SAVED_KEY='' ONCE=0 UNDO=0 MADE=0 PAUSED=() NEW_ROLES=() ARGS=() GIVEN=()
 
 usage() {
     cat <<HELP
@@ -67,7 +77,7 @@ Usage, on the App server:
        sudo bash rp-service.sh install [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh update [--config FILE] [--release FILE] [--dry-run]
        sudo bash rp-service.sh status
-       sudo bash rp-service.sh refresh [--timer | --with-roll-lock] [--no-calculate] [--dry-run]
+       sudo bash rp-service.sh refresh [--timer | --with-roll-lock] [--all] [--no-calculate] [--dry-run]
        sudo bash rp-service.sh backup [--timer | --with-roll-lock] [--dry-run]
        sudo bash rp-service.sh restore FILE [--dry-run]
        sudo bash rp-service.sh timer on|off [refresh|backup|alarms] [--dry-run]
@@ -75,15 +85,19 @@ Usage, on the App server:
        sudo bash rp-service.sh allow FILE [--dry-run]
        sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
        sudo bash rp-service.sh gateway-key [--dry-run] < FILE
+       sudo bash rp-service.sh adapter-key [--dry-run]
        sudo bash rp-service.sh alarms [--dry-run]
        sudo bash rp-service.sh api stop|start [--dry-run]
-       sudo bash rp-service.sh owner forecast odoo [--dry-run]
+       sudo bash rp-service.sh owner forecast|demand odoo [--dry-run]
+       sudo bash rp-service.sh owner demand odoo --after-lost [--dry-run]
        sudo bash rp-service.sh tool guard on|off|state --domain DOMAIN [--wait N] [--dry-run]
-       sudo bash rp-service.sh tool comparison [--last]
+       sudo bash rp-service.sh tool comparison [--domain demand] [--last]
        sudo bash rp-service.sh tool proof show
        sudo bash rp-service.sh tool proof add FILE [--dry-run]
-       sudo bash rp-service.sh tool sql runs|waiting|owner|number
+       sudo bash rp-service.sh tool sql runs|waiting|owner|number|demand
        sudo bash rp-service.sh tool gateway [--dry-run]
+       sudo bash rp-service.sh tool adapter [oracle] [--dry-run]
+       sudo bash rp-service.sh tool demand-source hq|rppc --user N --database NAME [--version N] [--dry-run]
        sudo bash rp-service.sh stop [--dry-run]
        sudo bash rp-service.sh uninstall --confirm $PROJECT [--purge] [--dry-run]
 Every command also takes --project NAME (default $PROJECT), --dir DIR (default
@@ -105,6 +119,20 @@ update     The same on an installed service, with new images, settings or files.
            forecast runs of RP and sends the forecasts to the App. It needs the key
            of gateway-key, the address RP_GATEWAY_URL and RP_WORKER_MEMORY of free
            memory. The worker starts last and stops before the database.
+           With RP_ADAPTER_URL the worker also reads Oracle through the adapter of
+           this App. The command takes the own key of RP from the file that the
+           adapter reads, proves it, and compares the queries of the adapter with
+           those that the release approves. It asks Oracle nothing. When the queries
+           are not the same later, update and alarms hold the key back, and RP reads
+           nothing from Oracle until they are the same again. An empty
+           RP_ADAPTER_URL takes the key out of RP again. RP_CHANGES=on runs the
+           reader of the changes of the App, and RP_JOBS=on runs the timed jobs of
+           RP. Both need the worker.
+           RP_REFRESH_WITHOUT names the page sets of the release that a refresh leaves
+           out, such as "stock export". Their pages are then closed in RP, and the
+           refresh is shorter. Empty, the default, loads all sets. The command refuses
+           a name that the release does not have, and a set that a domain of RP needs.
+           It loads nothing: the next refresh follows the setting.
 --project  The service: ${PROJECTS[0]} (the App of /dev) or ${PROJECTS[1]} (the App of
            /uat). Each one has its own folder, containers, networks, volumes, database,
            port, timers, locks, users and settings. Without --config, an install takes
@@ -112,15 +140,17 @@ update     The same on an installed service, with new images, settings or files.
            other, such as the default ones.
 --config   KEY=VALUE lines over the saved settings (see rp-service.env.example).
 --release  Another file than rp-service/release.env.
-status     The release, the address, the keys, the number of users, the worker, its
-           open alarms, the last refresh, the last good backup, the timers, the
-           memory limits and the containers.
+status     The release, the address, the keys, the number of users, the worker, the
+           Oracle adapter, the open alarms, the last refresh, the last good backup,
+           the timers, the memory limits and the containers.
 refresh    Loads a new RP database from the database of the App and puts it into
            service. The running data stays when a step fails. It does not start
            while a roll holds ${ROLL_LOCKS[0]} or ${ROLL_LOCKS[1]}, while
            a refresh, a backup or a restore of the other project runs, or when the
            disk has less free space than RP_FREE_DISK. A refresh that runs longer
-           than RP_REFRESH_LIMIT minutes is stopped and counts as failed.
+           than RP_REFRESH_LIMIT minutes is stopped and counts as failed. The end of a
+           refresh and status warn when it used more than three quarters of them.
+           --all loads all page sets one time, in spite of RP_REFRESH_WITHOUT.
            --dry-run loads and checks the new database and then removes it: the
            pages do not change.
            --timer is for the nightly timer: it waits up to 15 minutes for another
@@ -163,24 +193,48 @@ gateway-key
            App for the forecasts of RP. Only the user of the containers can read the
            file in the volume gateway. No command shows the key, and a new key needs
            no restart. rp-cut.sh key makes this key and gives it to this command.
+adapter-key
+           Takes the present key of RP again from the file that the adapter reads. Run
+           it after the adapter has a new key. RP needs no restart, and no command
+           shows the key.
 alarms     Reads the alarms of the worker and the last comparison one time, writes
            reports/alarms.json and prints one line for each change.
 api        stop takes the pages of RP away, and start brings them back. The worker
            goes on.
 owner      Gives the domain forecast back to odoo in the RP database. It needs api stop,
-           no open run and no row that waits for the App or that the App refused.
+           no open run and no row that waits for the App or that the App refused. It
+           refuses the forecasts while RP owns the demand history. With demand it gives
+           the demand history back: it needs api stop too, no demand load may run, no
+           request of a user may wait, and each change must be in the App. It saves the
+           demand loads of RP in reports/demand-records-TIME.jsonl, because the next
+           refresh removes them. Use rp-cut.sh back, which does all steps in their order.
+           --after-lost is for a database of RP that comes back after rp-cut.sh back
+           --rp-lost: it also saves the changes that the App did not get, and takes them
+           out of the queue. It refuses while the App says that RP is the owner.
 tool       guard       Stops or permits the writes of the App on the tables of one
                        DOMAIN (forecast, seasons or demand), or shows on or off. It
                        waits up to N seconds for the open transactions.
            comparison  Compares each forecast of RP and of the App, and ends with
                        $WITH_DIFFERENCE for a difference. --last shows the last report of the worker.
+                       With --domain demand it compares each row and each proof of the
+                       demand history.
            proof       Shows the proof of the forecasts, or adds the result FILE to it.
            sql         Prints one JSON line: the open runs of RP (runs), the rows that wait
                        for the App (waiting), the owner and the time of each domain (owner)
-                       or the highest forecast number (number). It only reads.
+                       or the highest forecast number (number). It only reads. For the
+                       demand history: its runs, the requests of users that wait, its waiting
+                       and refused rows and its highest number (demand).
            gateway     Asks the Gateway of the App for a batch that does not exist, with the
                        saved key and then with a wrong key, from the network of the App. It
                        ends with 0 only when the App takes the first and refuses the second.
+           adapter     Proves that the Oracle adapter knows the saved key as the key of RP and
+                       has the approved queries. It asks Oracle nothing. With oracle, and only
+                       after a good proof, the adapter opens Oracle one time and the command
+                       shows the name of the database. It never tries a refused login again.
+           demand-source
+                       Approves the Oracle database NAME and the queries of this release for
+                       the demand loads of the HQ (hq) or of the RPPCs (rppc), for the Odoo user
+                       N. RP must own the demand history. --version replaces that version.
 stop       Stops the containers and the timers. update starts them again.
 uninstall  Removes the containers, the networks, the timers and the program files.
            The data, the user list and the settings stay. --purge removes them too,
@@ -290,11 +344,21 @@ hold_loads() {
 }
 has_systemd() { [[ -d /run/systemd/system ]]; }
 
-worker_on() { [[ $RP_WORKER == on ]]; }
+on() {
+    case $1 in
+        worker) [[ $RP_WORKER == on ]] ;;
+        changes) [[ $RP_CHANGES == on ]] ;;
+        jobs) [[ $RP_JOBS == on ]] ;;
+    esac
+}
+worker_on() { on worker; }
+adapter_on() { [[ -n $RP_ADAPTER_URL ]]; }
 compose_in() {
-    local directory=$1 more=()
+    local directory=$1 name more=()
     shift
-    if worker_on && [[ $1 != run && $1 != exec ]]; then more=(--profile worker); fi
+    if [[ $1 != run && $1 != exec ]]; then
+        for name in "${BACKGROUND[@]}"; do ! on "$name" || more+=(--profile "$name"); done
+    fi
     "${LIMIT[@]}" docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
         --file "$directory/beside.yml" --file "$directory/service.yml" "${more[@]}" "$@"
 }
@@ -310,9 +374,16 @@ runs() { quick docker ps --all --quiet --filter label=com.docker.compose.oneoff=
 containers() {
     quick docker ps "${@:2}" --quiet --filter "label=com.docker.compose.service=$1" --filter "label=com.docker.compose.project=$PROJECT"
 }
+background() {
+    local name found
+    for name in "${BACKGROUND[@]}"; do
+        found=$(containers "$name" "$@") || return 1
+        [[ -z $found ]] || printf '%s\n' "$found"
+    done
+}
 stop_worker() {
     local found ids=()
-    found=$(containers worker "$@") || return 1
+    found=$(background "$@") || return 1
     [[ -n $found ]] || return 0
     mapfile -t ids <<< "$found"
     quick docker stop -t 30 "${ids[@]}" > /dev/null || return 1
@@ -320,7 +391,7 @@ stop_worker() {
 }
 pause_worker() {
     local found
-    found=$(containers worker) || return 1
+    found=$(background) || return 1
     [[ -z $found ]] || mapfile -t PAUSED <<< "$found"
     stop_worker
 }
@@ -329,18 +400,26 @@ wake_worker() {
     PAUSED=()
     ((${#ids[@]} == 0)) || quick docker start "${ids[@]}" > /dev/null
 }
-worker_life() {
+life() {
     local id
-    id=$(containers worker --all) || return 1
+    id=$(containers "$1" --all) || return 1
     [[ -n $id && $id != *$'\n'* ]] || return 1
     quick docker inspect --format '{{.State.Status}} {{.State.StartedAt}}' "$id"
 }
+lives() {
+    local name found
+    for name in "${BACKGROUND[@]}"; do
+        on "$name" || continue
+        found=$(life "$name") || return 1
+        [[ $found == 'running '* ]] || return 1
+        printf '%s\n' "$found"
+    done
+}
 worker_steady() {
-    local life
-    life=$(worker_life) || return 1
-    [[ $life == 'running '* ]] || return 1
+    local before
+    before=$(lives) || return 1
     sleep "$STEADY_SECONDS"
-    [[ $(worker_life) == "$life" ]]
+    [[ $(lives) == "$before" ]]
 }
 remove_runs() {
     local found ids=()
@@ -474,7 +553,8 @@ problem() {
     local issuer="^https://($label\\.)+$label(:[0-9]{1,5})?(/[a-z0-9-]+)*$API/oidc\$"
     local base='^http://127\.0\.0\.1:[1-9][0-9]{0,4}(/[a-z0-9-]+)*$'
     local memory='^([1-9][0-9]{0,4})([mg])$' path='^/[A-Za-z0-9._/-]+$'
-    local gateway="^(http://$label:[1-9][0-9]{0,4}/perodua/api/v1)?\$"
+    local sets='^([a-z][a-z0-9_]{0,39}( [a-z][a-z0-9_]{0,39})*)?$'
+    local gateway="^(http://$label:[1-9][0-9]{0,4}/perodua/api/v1)?\$" adapter='^(http://[a-z][a-z0-9_-]{0,62}:([1-9][0-9]{0,4}))?$'
     case $1 in
         RP_HOST) [[ $value =~ $host ]] || echo 'a full host name in lower case' ;;
         RP_PREFIX) [[ $value =~ $prefix ]] || echo 'one path segment, such as /rp' ;;
@@ -497,7 +577,11 @@ problem() {
             fi ;;
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
-        RP_WORKER) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
+        RP_REFRESH_WITHOUT) [[ $value =~ $sets ]] || echo 'the names of page sets with one space between them, such as stock export, or empty' ;;
+        RP_WORKER|RP_CHANGES|RP_JOBS) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
+        RP_ADAPTER_URL)
+            [[ $value =~ $adapter ]] && ((${BASH_REMATCH[2]:-1} <= 65535)) \
+                || echo "the address of the Oracle adapter by the name of its container, such as $ADAPTER" ;;
         RP_GATEWAY_URL) [[ $value =~ $gateway ]] || echo "the address of the Gateway in the network of the App, such as $GATEWAY" ;;
         RP_BACKUP_KEEP) [[ $value =~ $number ]] && ((value <= 365)) || echo 'a number of files, 1-365' ;;
         RP_REFRESH_TIME|RP_BACKUP_TIME) [[ $value =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || echo 'a time such as 02:30' ;;
@@ -515,6 +599,11 @@ name_low_limit() {
     [[ ! -f $DEPLOY_DIR/reports/$LEDGER ]] || ((RP_REFRESH_LIMIT >= PROOF_LIMIT)) \
         || warn "RP_REFRESH_LIMIT=$RP_REFRESH_LIMIT is below $PROOF_LIMIT, and a refresh of this service also makes the proof of the forecasts. Above the limit the refresh is stopped, and the proof of that night is lost. Put RP_REFRESH_LIMIT=$PROOF_LIMIT into a file and run $(how update) --config FILE"
 }
+name_long_refresh() {
+    local limit=$((RP_REFRESH_LIMIT * MINUTE))
+    [[ $2 =~ ^[0-9]+$ ]] && (($2 * 4 > limit * 3)) || return 0
+    warn "$1 used $((($2 + MINUTE - 1) / MINUTE)) of the $RP_REFRESH_LIMIT minutes of RP_REFRESH_LIMIT. A refresh that needs more is stopped, and the pages keep their old data. Put a higher RP_REFRESH_LIMIT (up to 600) into a file and run $(how update) --config FILE"
+}
 name_low_memory() {
     local size=${RP_DB_MEMORY%[mg]}
     [[ $RP_DB_MEMORY == *g ]] || size=$((size / 1024))
@@ -531,6 +620,7 @@ read_release() {
     for key in RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE; do
         [[ ${!key} =~ $PIN ]] || die "$key in $RELEASE_FILE is not an image with its digest. rp-image.sh on the Mac builds the images and prints the lines of this file"
     done
+    [[ -z $RP_ORACLE_QUERIES || $RP_ORACLE_QUERIES =~ $QUERIES ]] || die "RP_ORACLE_QUERIES in $RELEASE_FILE is not a list of queries with their digests"
     (cd -- "$SOURCE_DIR" && sha256sum --quiet --strict --check files.sha256 > /dev/null 2>&1) \
         || die "The files of the application in $SOURCE_DIR do not have the hashes of files.sha256. Get the kit again"
 }
@@ -558,22 +648,34 @@ read_app() {
     [[ $RP_WEB_IMAGE =~ $PIN ]] || die "The web container of the App runs $RP_WEB_IMAGE, which has no digest"
 }
 
-memory_problem() {
-    local free need=${RP_WORKER_MEMORY%[mg]}
-    [[ $RP_WORKER_MEMORY == *m ]] || need=$((need * 1024))
+check_memory() {
+    local name found free need=0 reason='' who names=() sizes=() off=()
+    for name in "${BACKGROUND[@]}"; do
+        on "$name" || continue
+        found=$(containers "$name") || die 'Docker does not answer. Nothing was changed'
+        [[ -z $found ]] || continue
+        names+=("$name") sizes+=("RP_${name^^}_MEMORY") off+=("RP_${name^^}=off")
+        found=${sizes[-1]} found=${!found}
+        if [[ $found == *m ]]; then need=$((need + ${found%m})); else need=$((need + ${found%g} * 1024)); fi
+    done
+    ((need)) || return 0
+    who="the containers ${names[*]} need"
+    [[ ${names[*]} != worker ]] || who='the worker needs'
     free=$(free -k | awk '/^Mem:/ { print $7 }') || free=''
     if [[ ! $free =~ ^[0-9]+$ ]]; then
-        printf 'Cannot read the free memory of the server'
+        reason='Cannot read the free memory of the server'
     elif ((free / 1024 < need)); then
-        printf 'The server has %s MB of free memory, and the worker needs %s MB more (RP_WORKER_MEMORY)' "$((free / 1024))" "$need"
+        reason="The server has $((free / 1024)) MB of free memory, and $who $need MB more (${sizes[*]})"
     fi
+    [[ -z $reason ]] || die "$reason. Nothing was changed. Free some memory, or use ${off[*]}"
 }
-gateway_folder() { quick docker volume inspect --format '{{.Mountpoint}}' "${PROJECT}_gateway" 2> /dev/null; }
-gateway_key() {
+volume_folder() { quick docker volume inspect --format '{{.Mountpoint}}' "${PROJECT}_$1" 2> /dev/null; }
+has_key() {
     local folder
-    folder=$(gateway_folder) || return 1
+    folder=$(volume_folder "$1") || return 1
     [[ -n $folder && -s $folder/key ]]
 }
+gateway_key() { has_key gateway; }
 make_key() { printf 'sudo bash rp-cut.sh key --domain forecast --project %s' "$PROJECT"; }
 app_containers() {
     docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter label=com.docker.compose.oneoff=False \
@@ -593,29 +695,251 @@ find_app_network() {
     [[ -n $found ]] || die "RP_GATEWAY_URL=$RP_GATEWAY_URL is not the App in $RP_APP_DIR: that App does not have the name $host in its own network. Use $GATEWAY. Nothing was changed"
     APP_NETWORK=$found
 }
+switch_of() { if [[ $1 == adapter ]]; then echo 'RP_ADAPTER_URL is set'; else echo "RP_${1^^} is on"; fi; }
+off_of() { if [[ $1 == adapter ]]; then echo 'an empty RP_ADAPTER_URL'; else echo "RP_${1^^}=off"; fi; }
+module_of() {
+    case $1 in
+        worker) echo rp.forecast.worker ;;
+        changes) echo rp.interfaces.change_worker ;;
+        jobs) echo rp.interfaces.runner ;;
+        adapter) echo rp.interfaces.oracle.door ;;
+    esac
+}
+wanted() {
+    local name
+    for name in "${BACKGROUND[@]}"; do ! on "$name" || printf '%s\n' "$name"; done
+    ! adapter_on || echo adapter
+}
+release_has() {
+    if [[ $1 == adapter ]]; then grep -qF 'RP_ADAPTER_URL: ' "$SOURCE_DIR/beside.yml"; else grep -qx "  $1:" "$SOURCE_DIR/beside.yml"; fi
+}
+effect_of() {
+    case $1 in
+        worker) echo 'RP then calculates no run and sends no forecast to the App' ;;
+        changes) echo 'The pages of RP then show the changes of the App after the next refresh' ;;
+        jobs) echo 'RP then starts no timed job' ;;
+    esac
+}
 check_worker() {
-    local running reason
+    local name found lines=()
     if ! worker_on; then
-        running=$(containers worker) || die 'Docker does not answer. Nothing was changed'
-        [[ -z $running ]] \
-            || warn 'RP_WORKER=off: this update stops the worker. RP then calculates no run and sends no forecast to the App'
-        return 0
+        for name in changes jobs; do ! on "$name" || lines+=("RP_${name^^}=off"); done
+        ! adapter_on || lines+=(RP_ADAPTER_URL=)
+        ((${#lines[@]} == 0)) || die "RP_WORKER is off, and these settings need the worker. Use RP_WORKER=on, or put these lines too into the file of --config: ${lines[*]}. Nothing was changed"
     fi
-    grep -qx '  worker:' "$SOURCE_DIR/beside.yml" \
-        || die "The release ${RP_COMMIT:0:12} has no worker, and RP_WORKER is on. Use a later release, or RP_WORKER=off. Nothing was changed"
+    for name in "${BACKGROUND[@]}"; do
+        ! on "$name" || continue
+        found=$(containers "$name") || die 'Docker does not answer. Nothing was changed'
+        [[ -z $found ]] || warn "RP_${name^^}=off: this update stops the $name. $(effect_of "$name")"
+    done
+    worker_on || return 0
+    for name in $(wanted); do
+        release_has "$name" || die "The release ${RP_COMMIT:0:12} has no $name, and $(switch_of "$name"). Use a later release, or $(off_of "$name"). Nothing was changed"
+    done
     [[ -n $RP_GATEWAY_URL ]] \
         || die "RP_WORKER is on, and RP_GATEWAY_URL is empty. Put RP_GATEWAY_URL=$GATEWAY into the file of --config. Nothing was changed"
     gateway_key \
         || die "RP_WORKER is on, and the key of the Gateway is missing. $(installed || printf 'First run %s with RP_WORKER=off. ' "$(how install)")Run: $(make_key). Nothing was changed"
     find_app_network
-    running=$(containers worker) || die 'Docker does not answer. Nothing was changed'
-    [[ -n $running ]] || reason=$(memory_problem)
-    [[ -z ${reason:-} ]] || die "$reason. Nothing was changed. Free some memory, or use RP_WORKER=off"
+    check_memory
 }
 check_worker_image() {
-    worker_on || return 0
-    docker run --rm --pull never --network none --entrypoint python "$RP_REFRESH_IMAGE" -m rp.forecast.worker --help > /dev/null 2> "$TEMP_DIR/worker.log" < /dev/null \
-        || die "The image $RP_REFRESH_IMAGE has no worker, and RP_WORKER is on: $(tail -n 1 "$TEMP_DIR/worker.log"). Use a later release, or RP_WORKER=off. The running service did not change"
+    local name
+    for name in $(wanted); do
+        docker run --rm --pull never --network none --entrypoint python "$RP_REFRESH_IMAGE" -m "$(module_of "$name")" --help > /dev/null 2> "$TEMP_DIR/worker.log" < /dev/null \
+            || die "The image $RP_REFRESH_IMAGE has no $name, and $(switch_of "$name"): $(tail -n 1 "$TEMP_DIR/worker.log"). Use a later release, or $(off_of "$name"). The running service did not change"
+    done
+}
+adapter_place() {
+    local host=${RP_ADAPTER_URL#http://} found place target file=''
+    host=${host%%:*}
+    found=$(quick docker inspect --type container --format '{{.State.Status}}{{range $name, $net := .NetworkSettings.Networks}} {{$name}}{{end}}' "$host" 2> /dev/null) || found=''
+    if [[ ${found%% *} != running ]]; then
+        printf 'RP_ADAPTER_URL=%s names no running container of this server' "$RP_ADAPTER_URL"
+        return 1
+    elif [[ "$found " != *" $APP_NETWORK "* ]]; then
+        printf 'The container %s of RP_ADAPTER_URL is not in the network %s of the App in %s: it is the adapter of another App' "$host" "$APP_NETWORK" "$RP_APP_DIR"
+        return 1
+    fi
+    found=$(quick docker inspect --type container --format '{{range .Config.Env}}{{println .}}{{end}}' "$host" | sed -n "s/^$ADAPTER_KEY=//p") || found=''
+    if [[ $found != /* ]]; then
+        printf 'The adapter %s has no own key for RP: its setting %s is empty. Give the adapter this key first (deploy note B-OXT4)' "$host" "$ADAPTER_KEY"
+        return 1
+    fi
+    while IFS='|' read -r target place; do
+        case $found in
+            "$target") file=$place ;;
+            "$target"/*) file=${file:-$place/${found#"$target"/}} ;;
+        esac
+    done < <(quick docker inspect --type container --format '{{range .Mounts}}{{.Destination}}|{{.Source}}{{"\n"}}{{end}}' "$host")
+    if [[ ! -f $file || -L $file || ! -s $file ]]; then
+        printf 'The adapter %s reads the key of RP at %s, and this path is no file of this server' "$host" "$found"
+        return 1
+    fi
+    printf '%s' "$file"
+}
+adapter_key_name() {
+    local folder name
+    folder=$(volume_folder adapter) && [[ -n $folder ]] || return 1
+    for name in key "$HELD_KEY"; do
+        [[ -s $folder/$name ]] || continue
+        printf '%s' "$name"
+        return 0
+    done
+    return 1
+}
+had_adapter() { grep -qsxF -- "RP_ADAPTER_URL=$RP_ADAPTER_URL" "$DEPLOY_DIR/rp-service.env" && adapter_key_name > /dev/null; }
+check_adapter() {
+    local found
+    if ! adapter_on; then
+        ! adapter_key_name > /dev/null || warn 'RP_ADAPTER_URL is empty: this update takes the key of the Oracle adapter out of RP. RP then reads nothing from Oracle'
+        return 0
+    fi
+    [[ -n $RP_ORACLE_QUERIES ]] \
+        || die "RP_ADAPTER_URL is set, and $RELEASE_FILE has no RP_ORACLE_QUERIES: nobody approved a query for this release. rp-image.sh on the Mac writes this line. Nothing was changed"
+    if found=$(adapter_place); then
+        ADAPTER_FILE=$found
+    elif had_adapter; then
+        warn "$found. This update keeps the saved key, and status shows when the adapter takes it"
+    else
+        die "$found. Nothing was changed"
+    fi
+}
+adapter_proof() {
+    quick docker run --rm --init -i --pull never --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --network "$APP_NETWORK" --volume "${PROJECT}_adapter:$KEY_FOLDER:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
+        - adapter-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$1" "$RP_ORACLE_QUERIES" "${@:2}" < "$CHECKS"
+}
+new_key_good() { adapter_proof .key.new; }
+new_key() {
+    local volume=$1 name=${PROJECT}_$1 folder
+    quick docker volume create --label "com.docker.compose.project=$PROJECT" --label "com.docker.compose.volume=$volume" "$name" > /dev/null < /dev/null \
+        || die "The volume $name was not made. The key was not saved."
+    folder=$(volume_folder "$volume") || folder=''
+    [[ -d $folder ]] || die "The folder of the volume $name is not on this server. The key was not saved."
+    LENT=$folder/.key.new
+    if rm -f -- "$LENT" && python3 "$CHECKS" "$volume-key" > "$LENT" && chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT" && chmod 0400 -- "$LENT" \
+        && "${2:-true}"; then
+        return 0
+    fi
+    rm -f -- "$LENT"
+    LENT=''
+    return 1
+}
+use_new_key() {
+    local folder=${LENT%/*}
+    mv -f -- "$LENT" "$folder/key" || return 1
+    LENT=''
+    rm -f -- "$folder/$HELD_KEY"
+}
+save_key() { new_key "$@" && use_new_key; }
+same_adapter_key() {
+    local folder name
+    folder=$(volume_folder adapter) && name=$(adapter_key_name) || return 1
+    python3 "$CHECKS" adapter-key < "$ADAPTER_FILE" 2> /dev/null | cmp -s -- - "$folder/$name"
+}
+prove_adapter() {
+    local name text
+    PROOF=''
+    name=$(adapter_key_name) || return 0
+    PROOF=0
+    adapter_proof "$name" 2> "$TEMP_DIR/adapter.log" || PROOF=$?
+    ((PROOF)) || return 0
+    text=$(tail -n 1 "$TEMP_DIR/adapter.log")
+    text=${text#ERROR: }
+    warn "RP cannot use the Oracle adapter now, and reads nothing from Oracle until it can: ${text%.}. status shows the reason"
+}
+move_adapter_key() {
+    local name folder
+    name=$(adapter_key_name) && folder=$(volume_folder adapter) || return 0
+    case $1/$name in
+        "$UNAPPROVED/key") mv -f -- "$folder/key" "$folder/$HELD_KEY" ;;
+        "0/$HELD_KEY") mv -f -- "$folder/$HELD_KEY" "$folder/key" ;;
+    esac
+}
+place_adapter_key() {
+    local folder=${LENT%/*} name
+    if [[ -z $LENT ]]; then
+        move_adapter_key "$PROOF"
+        return
+    fi
+    if name=$(adapter_key_name) && [[ ! -e $folder/$OLD_KEY ]]; then ln -- "$folder/$name" "$folder/$OLD_KEY" || return 1; fi
+    use_new_key || return 1
+    printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+}
+take_adapter_back() {
+    local folder
+    if [[ $RP_ADAPTER_URL != "$1" ]]; then
+        if [[ -n $LENT ]]; then
+            rm -f -- "$LENT"
+            LENT=''
+        elif folder=$(volume_folder adapter) && [[ -s $folder/$OLD_KEY ]]; then
+            mv -f -- "$folder/$OLD_KEY" "$folder/key" || return 1
+        fi
+    fi
+    ! adapter_on || [[ -n $LENT ]] || prove_adapter
+}
+give_adapter_key() {
+    adapter_on || return 0
+    if [[ -n $ADAPTER_FILE ]] && ! { had_adapter && same_adapter_key; }; then
+        ! new_key adapter new_key_good < "$ADAPTER_FILE" || return 0
+        had_adapter || die 'The key of the Oracle adapter was not saved (above), and the running service did not change.'
+        warn "The adapter has a new key, and it does not take RP with it (above). The saved key stays, and status shows if the adapter takes that one. Correct the adapter, then run: $(how adapter-key)"
+    fi
+    prove_adapter
+}
+drop_adapter_key() {
+    local folder
+    folder=$(volume_folder adapter) && [[ -n $folder ]] || return 0
+    rm -f -- "$folder/$OLD_KEY"
+    ! adapter_on && adapter_key_name > /dev/null || return 0
+    rm -f -- "$folder/key" "$folder/$HELD_KEY"
+    printf 'The key of the Oracle adapter is not in RP any more.\n'
+}
+owned_by_rp() {
+    local side
+    SILENT=()
+    for side; do
+        if owners_in "$side" > "$TEMP_DIR/owners" 2>> "$TEMP_DIR/silent.log"; then
+            awk '$2 != "odoo" { print $1 ($2 == "rp" ? "" : "+") }' "$TEMP_DIR/owners"
+        else
+            SILENT+=("$side")
+            printf 'forecast?\ndemand?\n'
+        fi
+    done > "$TEMP_DIR/owned"
+}
+check_sets() {
+    local code=0 sides
+    owned_by_rp "$@"
+    sides=${SILENT[*]}
+    sides=${sides/ / and }
+    if [[ $COMMAND == refresh ]] && ((${#SILENT[@]})); then
+        cat "$TEMP_DIR/silent.log" >&2
+        SETS="RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT cannot be used now: there is no answer from $sides who owns each domain, and a domain of RP can need these page sets. Correct the cause (above) and run refresh again, or load all page sets: $(how 'refresh --all')."
+        return 1
+    fi
+    SETS=$(quick docker run --rm --init -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --entrypoint python "$RP_REFRESH_IMAGE" - left-out "$RP_REFRESH_WITHOUT" "$(sort -u "$TEMP_DIR/owned" | tr '\n' ' ')" \
+        < "$CHECKS" 2> "$TEMP_DIR/sets.log") || code=$?
+    ((code)) || return 0
+    SETS=$(tail -n 1 "$TEMP_DIR/sets.log")
+    case $SETS in
+        'ERROR: '*) SETS="RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT cannot be used. ${SETS#ERROR: }" ;;
+        *) SETS="RP_REFRESH_WITHOUT is set, and the image $RP_REFRESH_IMAGE does not say its page sets (${SETS:-no answer})." ;;
+    esac
+    return 1
+}
+check_new_sets() {
+    local sides=()
+    [[ -n $RP_REFRESH_WITHOUT ]] || return 0
+    ! installed || sides=(RP)
+    check_sets "${sides[@]}" || die "$SETS $1"
+}
+left_out() { python3 "$CHECKS" left-out-text "$DEPLOY_DIR/reports" "$RP_REFRESH_WITHOUT" || true; }
+show_left_out() {
+    local text
+    text=$(left_out)
+    [[ -z $text ]] || printf 'Left out: %s\n' "$text"
 }
 have_image() { docker image inspect "$1" > /dev/null 2>&1; }
 pull_image() {
@@ -690,6 +1014,9 @@ compose_values() {
         "RP_HUB_SUBJECTS=$(users)" "RP_HUB_KEYS_DIR=$DEPLOY_DIR/keys" "RP_SOURCE_HOST=$SOURCE_HOST" "RP_SOURCE_PORT=$SOURCE_PORT" \
         "RP_SOURCE_USER=$SOURCE_USER" "RP_SOURCE_PASSWORD_FILE=$RP_APP_DIR/secrets/db_password"
     ! worker_on || printf '%s\n' "RP_WORKER_MEMORY=$RP_WORKER_MEMORY" "RP_GATEWAY_URL=$RP_GATEWAY_URL" "RP_APP_NETWORK=$APP_NETWORK"
+    ! adapter_on || pairs RP_ADAPTER_URL
+    ! on changes || pairs RP_CHANGES_MEMORY
+    ! on jobs || pairs RP_JOBS RP_JOBS_MEMORY
 }
 new_stage() {
     STAGE=$DEPLOY_DIR/.stage
@@ -727,6 +1054,7 @@ wait_for_answer() {
 start() {
     local end LIMIT=(timeout -k 30 "$UP_SECONDS")
     stop_worker --all || return 1
+    place_adapter_key || return 1
     compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
     wait_for_answer || return 1
     worker_on || return 0
@@ -745,7 +1073,7 @@ save_good() {
     mv -- "$good.new" "$good"
 }
 switch_back() {
-    local file good=$DEPLOY_DIR/$LAST_GOOD changed=0
+    local file good=$DEPLOY_DIR/$LAST_GOOD changed=0 failed=$RP_ADAPTER_URL
     compose logs --no-color --tail 40 >&2 < /dev/null || true
     [[ -d $good ]] || die 'The RP service does not start (log above). Correct the cause, then run update.'
     for file in "${GENERATION[@]}"; do cmp -s -- "$good/$file" "$DEPLOY_DIR/$file" || changed=1; done
@@ -756,8 +1084,12 @@ switch_back() {
     printf '%s\n' "$UNSAVED" > "$TEMP_DIR/defaults.env"
     read_pairs "$TEMP_DIR/defaults.env" "${SETTINGS[@]}"
     read_pairs "$DEPLOY_DIR/rp-service.env" "${SETTINGS[@]}"
+    RP_ORACLE_QUERIES=''
+    read_pairs "$DEPLOY_DIR/release.env" "${RELEASE[@]}"
     read_keys
+    take_adapter_back "$failed" || warn "The earlier key of the Oracle adapter did not come back. Run: $(how adapter-key)"
     start || die 'The new release does not start, and the last good one does not start again (logs above). See docs/rp-service.md, Way back.'
+    drop_adapter_key
     install_units
     die 'The new release does not start (log above). The last good release runs again.'
 }
@@ -867,11 +1199,15 @@ plan() {
     done
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
     ! worker_on || printf '  start the worker with %s of memory, in the network %s of the App, for %s\n' "$RP_WORKER_MEMORY" "$APP_NETWORK" "$RP_GATEWAY_URL"
+    ! on changes || printf '  start changes, the reader of the changes of the App, with %s of memory\n' "$RP_CHANGES_MEMORY"
+    ! on jobs || printf '  start jobs, the timed jobs of RP, with %s of memory\n' "$RP_JOBS_MEMORY"
+    [[ -z $ADAPTER_FILE ]] || printf '  take the key of RP from %s, prove it at %s, and save it in the volume %s_adapter\n' "$ADAPTER_FILE" "$RP_ADAPTER_URL" "$PROJECT"
     printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
         "$RP_REFRESH_TIME" "$(again_time "$RP_REFRESH_TIME")"
     ! refresh_off || printf '  keep the timer %s off, by choice\n' "${TIMERS[0]}"
     ! backup_on || printf '  back up at %s KL, and at %s KL when the backup is still missing\n' "$RP_BACKUP_TIME" "$(again_time "$RP_BACKUP_TIME")"
     ! alarms_on || printf '  read the alarms of the worker each 5 minutes\n'
+    [[ -z $RP_REFRESH_WITHOUT ]] || printf '  leave out of each refresh: %s\n' "${SETS:-$RP_REFRESH_WITHOUT (these names are checked after the pull)}"
     printf 'Nothing was changed.\n'
 }
 
@@ -894,11 +1230,13 @@ cmd_deploy() {
     read_app
     check_place
     check_worker
+    check_adapter
     check_disk_for_pulls
     name_low_memory
     name_low_limit
     name_other_list
     if ((DRY_RUN)); then
+        ! have_image "$RP_REFRESH_IMAGE" || check_new_sets 'Nothing was changed'
         plan
         return 0
     fi
@@ -911,17 +1249,21 @@ cmd_deploy() {
     check_revision "$RP_SERVICE_IMAGE"
     check_revision "$RP_REFRESH_IMAGE"
     check_worker_image
+    check_new_sets 'The running service did not change'
+    give_adapter_key
     stage
     publish
     read_keys
     start || switch_back
     save_good
+    drop_adapter_key
     install_units
     printf 'The RP service of commit %s runs on http://127.0.0.1:%s%s/ (this server only).\n' "${RP_COMMIT:0:12}" "$RP_PORT" "$RP_PREFIX"
     [[ -f $DEPLOY_DIR/last-refresh ]] || printf 'Next: %s (the pages have no data yet)\n' "$(how refresh)"
     (($(user_count))) || printf 'Next: %s (nobody can sign in yet)\n' "$(how 'allow FILE')"
     route_listed || printf 'Next: add this line to %s, then run: sudo bash https.sh apply\n  %s\n' "$ROUTES_FILE" "$(route_line)"
     ! worker_on || alarms_on || printf 'Next: %s (nobody reads the alarms of the worker yet)\n' "$(how 'timer on alarms')"
+    show_left_out
 }
 
 last() { [[ ! -f $DEPLOY_DIR/$RECORD ]] || sed -n "s/^$1=//p" "$DEPLOY_DIR/$RECORD"; }
@@ -932,6 +1274,7 @@ record() {
     [[ $1 != "done" ]] || good=$ended
     printf 'RESULT=%s\nSTARTED=%s\nENDED=%s\nEXIT=%s\nGOOD=%s\n' "$1" "$2" "$ended" "$3" "$good" > "$file.$$"
     [[ -z ${4:-} ]] || printf 'FILE=%s\n' "$4" >> "$file.$$"
+    [[ -z $USED ]] || printf 'USED=%s\n' "$USED" >> "$file.$$"
     mv -f -- "$file.$$" "$file"
 }
 fresh() {
@@ -956,7 +1299,7 @@ data_text() {
     fi
 }
 cmd_refresh() {
-    local code=0 started reason report=last.json extra=() LIMIT=(until_end) state='' cause
+    local code=0 started reason report=last.json extra=() LIMIT=(until_end) state='' cause name USED='' names=()
     take_lock 'The refresh did not start, and the running data stays.'
     started=$(now)
     open_deployment
@@ -969,6 +1312,12 @@ cmd_refresh() {
     name_low_limit
     hold_loads "$started" 'The refresh did not start, and the running data stays.'
     need_database "$started" refresh
+    if ((ALL_SETS == 0)) && [[ -n $RP_REFRESH_WITHOUT ]]; then
+        check_sets Odoo RP || give_up failed "$started" 1 "$SETS The refresh did not start, and the running data stays."
+        printf 'This refresh leaves out: %s\n' "$SETS"
+        read -ra names <<< "$RP_REFRESH_WITHOUT"
+        for name in "${names[@]}"; do extra+=(--without "$name"); done
+    fi
     ((DRY_RUN)) || record running "$started" ''
     END=$((SECONDS + RP_REFRESH_LIMIT * MINUTE))
     drop_unfinished
@@ -980,6 +1329,7 @@ cmd_refresh() {
     ((DRY_RUN)) || put_report_away
     run_once refresh --source odoo --scope "$RP_SOURCE_DATABASE" --company "$RP_COMPANY" \
         --report "/reports/$report" "${extra[@]}" || code=$?
+    USED=$((SECONDS - END + RP_REFRESH_LIMIT * MINUTE))
     if ((code == WITHOUT_REPORT)); then
         warn "The refresh came to its end, and it could not write $DEPLOY_DIR/reports/$report (above)"
         code=0
@@ -1000,6 +1350,7 @@ cmd_refresh() {
         [[ -z $LEFT ]] || cause+=', and its container could not be stopped. Correct Docker'
         die "$cause. $(data_text "$code" "$state")${LAST_STEP:+ Its last line was: $LAST_STEP}"
     fi
+    name_long_refresh 'This refresh' "$USED"
     if ((DRY_RUN)); then
         [[ -z $LEFT ]] || die 'The new database is correct, and the container of the check could not be stopped. The running data stays. Correct Docker.'
         printf 'DRY-RUN: the new database is correct, and it is removed again. The running data did not change.\n'
@@ -1262,8 +1613,9 @@ way_to_odoo() {
     elif [[ -n $silent ]]; then
         printf 'Correct the error above, or start only the database of RP: %s. Then run the restore again' "$(start_database_alone)"
     else
-        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s, then %s. See docs/rp-cut.md, section 7' \
-            "$(how stop)" "$(start_database_alone)" "$(how refresh)" "$(how update)"
+        printf 'Only RP still says rp. Its pages take changes, and a refresh removes them. So open the pages last: %s, then %s, then %s%s, then %s. See docs/rp-cut.md, section 7' \
+            "$(how stop)" "$(start_database_alone)" "$(! grep -qxF 'demand rp' "$TEMP_DIR/owners" || printf '%s, then ' "$(how 'owner demand odoo --after-lost')")" \
+            "$(how refresh)" "$(how update)"
     fi
 }
 need_owner_odoo() {
@@ -1446,7 +1798,6 @@ cmd_hub_entry() {
 }
 
 cmd_gateway_key() {
-    local folder
     [[ ! -t 0 ]] || usage_error 'gateway-key needs one line login:password on the standard input'
     lock
     open_deployment
@@ -1455,18 +1806,23 @@ cmd_gateway_key() {
         printf 'DRY-RUN: gateway-key would save the key in the volume %s_gateway. Nothing was changed.\n' "$PROJECT"
         return 0
     fi
-    quick docker volume create --label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=gateway "${PROJECT}_gateway" > /dev/null \
-        || die "The volume ${PROJECT}_gateway was not made. The key was not saved."
-    folder=$(gateway_folder) || folder=''
-    [[ -d $folder ]] || die "The folder of the volume ${PROJECT}_gateway is not on this server. The key was not saved."
-    LENT=$folder/.key.new
-    rm -f -- "$LENT"
-    python3 "$CHECKS" gateway-key > "$LENT" || die 'The key was not saved. A present key stays.'
-    chown "$IMAGE_UID:$IMAGE_UID" -- "$LENT"
-    chmod 0400 -- "$LENT"
-    mv -f -- "$LENT" "$folder/key"
-    LENT=''
+    save_key gateway || die 'The key was not saved. A present key stays.'
     printf 'The key of the Gateway is saved. Only the user %s of the containers can read it.\n' "$IMAGE_UID"
+}
+
+cmd_adapter_key() {
+    local found
+    lock
+    open_deployment
+    adapter_on || die "RP_ADAPTER_URL is empty: RP does not use the Oracle adapter. Put RP_ADAPTER_URL=$ADAPTER into a file and run $(how update) --config FILE. Nothing was changed"
+    find_app_network
+    found=$(adapter_place) || die "$found. Nothing was changed"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: adapter-key would take the key of RP from %s, prove it at %s, and save it in the volume %s_adapter. Nothing was changed.\n' "$found" "$RP_ADAPTER_URL" "$PROJECT"
+        return 0
+    fi
+    save_key adapter new_key_good < "$found" || die 'The key was not saved (above). A present key stays.'
+    printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it. RP uses it from its next question.\n' "$IMAGE_UID"
 }
 
 cmd_api() {
@@ -1517,6 +1873,22 @@ SELECT jsonb_build_object('kind', c.kind, 'started_at', to_char(c.started_at AT 
 FROM rp.forecast_comparison c JOIN rp.domain_owner o ON (o.workspace_id, o.domain, o.owner) = (c.workspace_id, 'forecast', 'rp')
 WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1;
 SQL
+        demand) cat <<'SQL' ;;
+SELECT jsonb_build_object('runs', (SELECT count(*) FROM rp.demand_run WHERE state = 'running'),
+    'requests', (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question'),
+    'waiting', (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) - r.refused, 'refused', r.refused,
+    'codes', (SELECT coalesce(jsonb_object_agg(c.code, c.count), '{}')
+        FROM (SELECT coalesce(code, 'none') AS code, count(*) FROM rp.demand_outbox WHERE state = 'refused' GROUP BY 1) c),
+    'number', greatest((SELECT max(point_no) FROM rp.demand_reading), (SELECT max(source_id) FROM rp.demand_reading),
+        (SELECT last_value - (NOT is_called)::int FROM rp.demand_reading_point_no_seq)))
+FROM (SELECT count(*) AS refused FROM rp.demand_outbox WHERE state = 'refused') r;
+SQL
+        demand-comparison) cat <<'SQL' ;;
+SELECT $$SELECT jsonb_build_object('started_at', to_char(c.started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'different', c.different, 'alarms', coalesce(c.report->'alarms', '{}'))
+FROM rp.demand_comparison c JOIN rp.domain_owner o ON (o.workspace_id, o.domain, o.owner) = (c.workspace_id, 'demand', 'rp')
+WHERE c.started_at >= o.since ORDER BY c.id DESC LIMIT 1$$ WHERE to_regclass('rp.demand_comparison') IS NOT NULL \gexec
+SQL
     esac
 }
 ask() {
@@ -1536,22 +1908,141 @@ WITH open AS (
         (SELECT count(*) FROM rp.forecast_outbox WHERE state = 'refused') AS refused
 ), changed AS (
     UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
-    WHERE domain = 'forecast' AND owner = 'rp' AND (SELECT runs + waiting + refused FROM open) = 0 RETURNING owner
+    WHERE domain = 'forecast' AND owner = 'rp' AND (SELECT runs + waiting + refused FROM open) = 0
+        AND NOT EXISTS (SELECT FROM rp.domain_owner WHERE domain = 'demand' AND owner = 'rp') RETURNING owner
 )
-SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'forecast'), 'nobody'), runs, waiting, refused FROM open;
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'forecast'), 'nobody'), runs, waiting, refused,
+    coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody') FROM open;
 SQL
     if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
 }
+demand_back_text() {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '30s';
+LOCK TABLE rp.domain_owner IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE rp.demand_request, rp.demand_run, rp.demand_outbox IN SHARE ROW EXCLUSIVE MODE;
+WITH open AS (
+    SELECT (SELECT count(*) FROM rp.demand_run WHERE state = 'running') AS runs,
+        (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question') AS requests,
+        (SELECT coalesce(sum(rp.demand_outstanding(id)), 0) FROM rp.workspace) AS waiting,
+        (SELECT count(*) FROM rp.demand_outbox WHERE state = 'refused') AS refused,
+        (SELECT count(*) FROM rp.demand_run WHERE state = 'draft') AS drafts
+), changed AS (
+    UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp()
+    WHERE domain = 'demand' AND owner = 'rp' AND (SELECT runs + requests + waiting FROM open) = 0 RETURNING owner
+)
+SELECT (SELECT count(*) FROM changed), coalesce((SELECT max(owner) FROM rp.domain_owner WHERE domain = 'demand'), 'nobody'),
+    runs, requests, waiting - refused, refused, drafts FROM open;
+SQL
+    if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
+}
+demand_lost_text() {
+    cat <<'SQL'
+BEGIN;
+SET LOCAL lock_timeout = '30s';
+LOCK TABLE rp.domain_owner IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE rp.demand_request, rp.demand_run, rp.demand_outbox, rp.demand_feed_batch, rp.demand_feed IN SHARE ROW EXCLUSIVE MODE;
+CREATE TEMP TABLE left_open ON COMMIT DROP AS
+SELECT (SELECT count(*) FROM rp.demand_run WHERE state IN ('draft', 'running')) AS runs,
+    (SELECT count(*) FROM rp.demand_request WHERE state = 'waiting' AND kind <> 'question') AS requests,
+    (SELECT count(*) FROM rp.demand_outbox WHERE state IN ('waiting', 'sent', 'refused')) AS changes;
+UPDATE rp.demand_outbox SET state = 'replaced', ended_at = clock_timestamp(), code = NULL, detail = NULL,
+    body = CASE WHEN move IS NOT NULL THEN body END WHERE state IN ('waiting', 'sent', 'refused');
+UPDATE rp.demand_feed_batch SET state = 'refused', ended_at = clock_timestamp(), body = NULL, code = 'RP.LOST',
+    detail = 'The App took the demand history back without RP.' WHERE state = 'open';
+UPDATE rp.demand_feed SET missing = '{}' WHERE cardinality(missing) > 0;
+WITH changed AS (
+    UPDATE rp.domain_owner SET owner = 'odoo', since = clock_timestamp() WHERE domain = 'demand' AND owner = 'rp' RETURNING owner
+)
+SELECT (SELECT count(*) FROM changed), runs, requests, changes FROM left_open;
+SQL
+    if ((DRY_RUN)); then echo 'ROLLBACK;'; else echo 'COMMIT;'; fi
+}
+demand_records_text() {
+    cat <<'SQL'
+SET default_transaction_read_only = on;
+SET statement_timeout = '60s';
+SELECT json_build_object('table', 'demand_load', 'row', row_to_json(r)) FROM rp.demand_load r ORDER BY r.number;
+SELECT json_build_object('table', 'demand_run', 'row', row_to_json(r)) FROM rp.demand_run r ORDER BY r.number;
+SELECT json_build_object('table', 'demand_source', 'row', row_to_json(r)) FROM rp.demand_source r ORDER BY r.demand_of;
+SELECT json_build_object('table', 'demand_request', 'row', row_to_json(r)) FROM rp.demand_request r WHERE r.state = 'waiting' ORDER BY r.asked_at;
+SELECT json_build_object('table', 'demand_outbox', 'row', row_to_json(r), 'product', p.source_id, 'warehouse', w.source_id)
+FROM rp.demand_outbox r LEFT JOIN rp.part p ON (p.workspace_id, p.id) = (r.workspace_id, (r.body->>'part_id')::uuid)
+    LEFT JOIN rp.source_map w ON (w.workspace_id, w.entity, w.target_id) = (r.workspace_id, 'warehouse', (r.body->>'warehouse_id')::uuid)
+WHERE r.state IN ('waiting', 'sent', 'refused') ORDER BY r.id;
+SQL
+}
+keep_demand_records() {
+    ((DRY_RUN == 0)) || return 0
+    KEPT=$DEPLOY_DIR/reports/demand-records-$(date '+%Y%m%d-%H%M%S').jsonl
+    if ! demand_records_text | rp_sql rp > "$TEMP_DIR/records" || ! install -m 0600 -- "$TEMP_DIR/records" "$KEPT"; then
+        demand_stays 'The demand loads of RP could not be saved (above). RP keeps the demand history, and nothing was changed.'
+    fi
+}
+demand_stays() {
+    [[ -z $KEPT ]] || rm -f -- "${KEPT:?}"
+    die "$1"
+}
+give_demand_back() {
+    local found changed owner runs requests waiting refused drafts
+    no_pages 'the demand history'
+    keep_demand_records
+    found=$(demand_back_text | rp_sql rp) || die "The RP database did not take the change, or did not answer (above). See the owner: $(how 'tool sql owner')"
+    read -r changed owner runs requests waiting refused drafts <<< "$found"
+    [[ $owner == rp ]] || demand_stays "The owner of the demand history in the RP database is $owner, not rp. Nothing was changed"
+    [[ $changed == 1 ]] \
+        || demand_stays "RP has $runs demand loads that run, $requests requests of users that wait, $waiting changes that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the demand history, and nothing was changed. See: $(how 'tool sql demand')"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: owner would give the demand history back to odoo in the RP database. %s drafts of demand loads would not go to the App. Nothing was changed.\n' "$drafts"
+        return 0
+    fi
+    printf 'The owner of the demand history in the RP database is odoo now. RP takes no change of the demand history. '
+    printf 'Its demand loads are saved in %s. %s of them are drafts, which do not go to the App: make them again there.\n' "$KEPT" "$drafts"
+}
+leave_lost_demand() {
+    local found changed runs requests changes
+    no_pages 'the demand history'
+    found=$(background) || die 'Docker does not answer. Nothing was changed.'
+    [[ -z $found ]] || die "The worker of RP runs, and it sends the old changes. First run $(how stop), then $(start_database_alone). Nothing was changed"
+    owners_in Odoo > "$TEMP_DIR/owners" || die 'The App does not say who owns the demand history (above). Nothing was changed.'
+    ! grep -qxF 'demand rp' "$TEMP_DIR/owners" \
+        || die "The App says that RP owns the demand history. First run: sudo bash rp-cut.sh back --domain demand --project $PROJECT --rp-lost. Nothing was changed"
+    owners_in RP > "$TEMP_DIR/owners" || die 'The RP database does not say who owns the demand history (above). Nothing was changed.'
+    if ! grep -qxF 'demand rp' "$TEMP_DIR/owners"; then
+        printf 'RP does not own the demand history. There is nothing to save. Next: %s\n' "$(how refresh)"
+        return 0
+    fi
+    keep_demand_records
+    found=$(demand_lost_text | rp_sql rp) || die "The RP database did not take the change, or did not answer (above). See the owner: $(how 'tool sql owner')${KEPT:+. The changes are saved in $KEPT}"
+    read -r changed runs requests changes <<< "$found"
+    [[ $changed == 1 ]] || demand_stays 'The RP database did not change the owner of the demand history. Nothing was changed'
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: owner would save and give up %s changes, %s open demand loads and %s requests of users that the App did not get. Nothing was changed.\n' "$changes" "$runs" "$requests"
+        return 0
+    fi
+    printf 'The App did not get %s changes, %s open demand loads and %s requests of users. They are saved in %s: ask the users for them. ' "$changes" "$runs" "$requests" "$KEPT"
+    printf 'The owner of the demand history in the RP database is odoo now. Next: %s, then %s\n' "$(how refresh)" "$(how update)"
+}
+no_pages() {
+    local pages
+    pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
+    [[ -z $pages ]] || die "The pages of RP are open, and a user can still change $1. Run: $(how 'api stop'). Nothing was changed"
+}
 cmd_owner() {
-    local pages found changed owner runs waiting refused LIMIT=(timeout -k 10 "$CALL_SECONDS")
+    local found changed owner runs waiting refused demand LIMIT=(timeout -k 10 "$CALL_SECONDS")
     lock
     open_deployment
     database_runs || die "The database of the RP service does not run. Nothing was changed. Run: $(how update)"
-    pages=$(containers api) || die 'Docker does not answer. Nothing was changed.'
-    [[ -z $pages ]] || die "The pages of RP are open, and a user can still change a forecast. Run: $(how 'api stop'). Nothing was changed"
+    if [[ ${ARGS[0]} == demand ]]; then
+        if ((AFTER_LOST)); then leave_lost_demand; else give_demand_back; fi
+        return 0
+    fi
+    no_pages 'a forecast'
     found=$(give_back_text | rp_sql rp) || die 'The RP database did not take the change (above). RP keeps the forecasts.'
-    read -r changed owner runs waiting refused <<< "$found"
+    read -r changed owner runs waiting refused demand <<< "$found"
     [[ $owner == rp ]] || die "The owner of the forecasts in the RP database is $owner, not rp. Nothing was changed"
+    [[ $demand != rp ]] || die "RP owns the demand history too, and it can own it only together with the forecasts. First run: sudo bash rp-cut.sh back --domain demand --project $PROJECT. Nothing was changed"
     [[ $changed == 1 ]] \
         || die "RP has $runs open runs, $waiting rows that wait for the App and $refused rows that the App refused. Each number must be 0. RP keeps the forecasts, and nothing was changed. See: $(how 'tool sql waiting')"
     if ((DRY_RUN)); then
@@ -1580,10 +2071,11 @@ tool_guard() {
         || printf 'DRY-RUN: tool guard would switch the guard of the domain %s %s. The line above is its state. Nothing was changed.\n' "$DOMAIN" "${ARGS[1]}"
 }
 tool_comparison() {
-    local code=0 more=()
+    local code=0 more=() tool=comparison
+    [[ $DOMAIN != demand ]] || tool='demand-comparison'
     ((ONLY_LAST == 0)) || more=(--last)
     database_runs || die "The database of the RP service does not run. Run: $(how update)"
-    run_tool comparison "${more[@]}" || code=$?
+    run_tool "$tool" "${more[@]}" || code=$?
     if ((code == DIFFERENT)); then
         warn 'RP and the App are not equal, or the App refuses a change (above)'
         exit "$WITH_DIFFERENCE"
@@ -1622,6 +2114,38 @@ tool_gateway() {
         --network "$APP_NETWORK" --volume "${PROJECT}_gateway:$folder:ro" --entrypoint python "$RP_REFRESH_IMAGE" \
         - gateway-proof "$RP_GATEWAY_URL" "$folder/key" < "$CHECKS" || exit 1
 }
+need_adapter() {
+    adapter_on || die "RP_ADAPTER_URL is empty: RP does not use the Oracle adapter. Put RP_ADAPTER_URL=$ADAPTER into a file and run $(how update) --config FILE"
+    find_app_network
+    have_image "$RP_REFRESH_IMAGE" || die "The image $RP_REFRESH_IMAGE is not on this server. Run: $(how update)"
+    SAVED_KEY=$(adapter_key_name) || die "The key of the Oracle adapter is missing. Run: $(how adapter-key)"
+}
+tool_adapter() {
+    need_adapter
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: tool adapter would ask %s in the network %s with the saved key%s. Nothing was changed.\n' "$RP_ADAPTER_URL" "$APP_NETWORK" \
+            "$([[ -z ${ARGS[1]:-} ]] || printf ', and then open Oracle one time')"
+        return 0
+    fi
+    adapter_proof "$SAVED_KEY" "${ARGS[@]:1}" || exit 1
+}
+tool_demand-source() {
+    local code=0 of=${ARGS[1]} folder=$DEPLOY_DIR/reports more=()
+    need_adapter
+    database_runs || die "The database of the RP service does not run. Run: $(how update)"
+    python3 "$CHECKS" queries "$of" "$RP_ORACLE_QUERIES" > "$TEMP_DIR/queries.json" || die 'The release does not approve these queries (above). Nothing was changed.'
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: tool demand-source would approve the database %s and these queries for the demand loads of %s: %s. Nothing was changed.\n' \
+            "$DATABASE" "$of" "$(< "$TEMP_DIR/queries.json")"
+        return 0
+    fi
+    adapter_proof "$SAVED_KEY" || die 'The adapter does not have the approved queries (above). Nothing was changed.'
+    LENT=$folder/.demand-queries.json
+    install -m 0400 -o "$IMAGE_UID" -g "$IMAGE_UID" -- "$TEMP_DIR/queries.json" "$LENT"
+    [[ -z $OLDER ]] || more=(--version "$OLDER")
+    run_tool demand-load --user "$PERSON" source --demand-of "$of" --database "$DATABASE" --queries "/reports/${LENT##*/}" "${more[@]}" || code=$?
+    ((code == 0)) || die "RP did not take the approval: exit $code (above)"
+}
 cmd_tool() {
     case ${ARGS[0]} in
         sql)
@@ -1632,30 +2156,89 @@ cmd_tool() {
             open_deployment
             tool_gateway
             return 0 ;;
+        adapter)
+            open_deployment
+            tool_adapter
+            return 0 ;;
     esac
     lock
     open_deployment
     "tool_${ARGS[0]}"
 }
 
+adapter_answer() {
+    local id text name code=0
+    if ! name=$(adapter_key_name); then
+        printf 'The key is missing. Run: %s' "$(how adapter-key)"
+        return 1
+    fi
+    id=$(containers worker) || id=''
+    if [[ -z $id || $id == *$'\n'* ]]; then
+        printf 'The worker does not run'
+        return 1
+    fi
+    text=$(quick docker exec -i "$id" python - adapter-proof "$RP_ADAPTER_URL" "$KEY_FOLDER/$name" "$RP_ORACLE_QUERIES" 2>&1 < "$CHECKS") || code=$?
+    ((code == 0)) || text=${text##*$'\n'}
+    printf '%s' "${text#ERROR: }"
+    return "$code"
+}
+follow_adapter() {
+    local move
+    move=$1/$(adapter_key_name) || return 0
+    [[ $move == "$UNAPPROVED/key" || $move == "0/$HELD_KEY" ]] && open_lock || return 0
+    if had_adapter && grep -qxF -- "RP_ORACLE_QUERIES=$RP_ORACLE_QUERIES" "$DEPLOY_DIR/release.env"; then
+        move_adapter_key "$1" || warn 'The key of the Oracle adapter did not move. The next run of alarms tries again'
+    fi
+    exec 9>&-
+}
+container_state() {
+    local id state=missing
+    id=$(containers "$1" --all) || return 1
+    id=${id%%$'\n'*}
+    [[ -z $id ]] || state=$(quick docker inspect --format '{{.State.Status}}' "$id") || return 1
+    [[ $state == running ]] || flock -n "$(lock_file "$PROJECT")" true || state=busy
+    printf '%s %s' "$state" "$id"
+}
 cmd_alarms() {
-    local file=$DEPLOY_DIR/reports/alarms.json state=off id='' since more=()
+    local file=$DEPLOY_DIR/reports/alarms.json name found state=off since text code=0 more=()
     open_deployment
     exec 8> "$(lock_file "$PROJECT-alarms")"
     flock -w 60 8 || busy 'Another command reads the alarms.'
     : > "$TEMP_DIR/worker.log"
-    printf 'null\n' > "$TEMP_DIR/comparison"
+    : > "$TEMP_DIR/kit"
+    printf 'null\n' | tee "$TEMP_DIR/comparison" > "$TEMP_DIR/demand"
     if worker_on; then
-        id=$(containers worker --all) || die 'Docker does not answer. The alarms were not read.'
-        id=${id%%$'\n'*} state=missing
-        [[ -z $id ]] || state=$(quick docker inspect --format '{{.State.Status}}' "$id") || die 'Docker does not answer. The alarms were not read.'
-        [[ $state == running ]] || flock -n "$(lock_file "$PROJECT")" true || state=busy
         since=$(python3 "$CHECKS" alarms-since "$file")
         [[ -z $since ]] || more=(--since "$since")
-        [[ -z $id ]] || quick docker logs --timestamps "${more[@]}" "$id" > "$TEMP_DIR/worker.log" 2>&1 || die 'The log of the worker cannot be read. The alarms were not read.'
+        if on changes || on jobs; then more+=(--until "$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')"); fi
+        for name in "${BACKGROUND[@]}"; do
+            if ! on "$name"; then
+                printf '%s \n' "${name^^}" >> "$TEMP_DIR/kit"
+                continue
+            fi
+            found=$(container_state "$name") || die 'Docker does not answer. The alarms were not read.'
+            [[ -z ${found#* } ]] || quick docker logs --timestamps "${more[@]}" "${found#* }" >> "$TEMP_DIR/worker.log" 2>&1 \
+                || die "The log of the $name cannot be read. The alarms were not read."
+            found=${found%% *}
+            case $name/$found in
+                worker/*) state=$found ;;
+                */busy) ;;
+                */running) printf '%s \n' "${name^^}" >> "$TEMP_DIR/kit" ;;
+                *) printf '%s The container %s does not run (%s).\n' "${name^^}" "$name" "$found" >> "$TEMP_DIR/kit" ;;
+            esac
+        done
+        if ! adapter_on; then
+            printf 'ADAPTER \n' >> "$TEMP_DIR/kit"
+        elif [[ $state == running ]]; then
+            text=$(adapter_answer) || code=$?
+            ((DRY_RUN)) || follow_adapter "$code"
+            ((code)) || text=''
+            printf 'ADAPTER %s\n' "${text//$'\n'/ }" >> "$TEMP_DIR/kit"
+        fi
         ask comparison > "$TEMP_DIR/comparison" || printf 'null\n' > "$TEMP_DIR/comparison"
+        ask demand-comparison > "$TEMP_DIR/demand" || printf 'null\n' > "$TEMP_DIR/demand"
     fi
-    python3 "$CHECKS" alarms "$file" "$TEMP_DIR/alarms.json" "$state" "$TEMP_DIR/worker.log" "$TEMP_DIR/comparison"
+    python3 "$CHECKS" alarms "$file" "$TEMP_DIR/alarms.json" "$state" "$TEMP_DIR/worker.log" "$TEMP_DIR/comparison" "$TEMP_DIR/kit" "$TEMP_DIR/demand"
     if ((DRY_RUN)); then
         printf 'DRY-RUN: alarms would write the result to %s. Nothing was changed.\n' "$file"
         return 0
@@ -1698,14 +2281,25 @@ timer_text() {
         "$(systemctl show -p NextElapseUSecRealtime --value "$1" 2> /dev/null || true)"
 }
 worker_text() {
-    local life=''
-    worker_on || { printf 'off'; return 0; }
-    life=$(worker_life) || life=''
-    case $life in
-        'running '*) printf 'on, running since %s' "${life#* }" ;;
+    local found=''
+    on "$1" || { printf 'off'; return 0; }
+    found=$(life "$1") || found=''
+    case $found in
+        'running '*) printf 'on, running since %s' "${found#* }" ;;
         '') printf 'on, and its container is missing. Run: %s' "$(how update)" ;;
-        *) printf 'on, and its container does not run (%s)' "${life%% *}" ;;
+        *) printf 'on, and its container does not run (%s)' "${found%% *}" ;;
     esac
+}
+adapter_text() {
+    local text
+    adapter_on || { printf 'off'; return 0; }
+    if ! text=$(adapter_answer); then
+        printf 'set, and RP cannot use it. %s' "$text"
+    elif [[ $(adapter_key_name) == "$HELD_KEY" ]]; then
+        printf 'set, answers again, and RP does not use it yet. %s The timer of the alarms gives RP its key back, or run: %s' "$text" "$(how adapter-key)"
+    else
+        printf 'set, answers. %s' "$text"
+    fi
 }
 cmd_status() {
     local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason pages
@@ -1729,21 +2323,27 @@ cmd_status() {
     fi
     printf 'Users:    %s may sign in\n' "$(user_count)"
     name_other_list
-    printf 'Worker:   %s\n' "$(worker_text)"
+    printf 'Worker:   %s\n' "$(worker_text worker)"
     printf 'Gateway key: %s\n' "$(if gateway_key; then echo there; else echo missing; fi)"
+    printf 'Adapter:  %s\n' "$(adapter_text)"
+    printf 'Changes:  %s\n' "$(worker_text changes)"
+    printf 'Jobs:     %s\n' "$(worker_text jobs)"
     if alarms_on || [[ -f $DEPLOY_DIR/reports/alarms.json ]]; then
         printf 'Alarms:   %s\n' "$(python3 "$CHECKS" alarms-text "$DEPLOY_DIR/reports/alarms.json")"
     fi
     printf 'Source:   database %s of the App in %s, company %s\n' "$RP_SOURCE_DATABASE" "$RP_APP_DIR" "$RP_COMPANY"
     printf 'Refresh:  %s\n' "$(record_text)"
+    show_left_out
     printf 'Backup:   %s\n' "$(backup_text)"
     [[ ! -f $DEPLOY_DIR/last-restore ]] || printf 'Restore:  %s\n' "$(restore_text)"
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
     backup_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-backup.timer"
     alarms_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-alarms.timer"
-    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s%s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
-        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(! worker_on || printf ', worker %s' "$RP_WORKER_MEMORY")"
+    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s%s%s%s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
+        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(! worker_on || printf ', worker %s' "$RP_WORKER_MEMORY")" \
+        "$(! on changes || printf ', changes %s' "$RP_CHANGES_MEMORY")" "$(! on jobs || printf ', jobs %s' "$RP_JOBS_MEMORY")"
     name_low_limit
+    name_long_refresh 'The last refresh' "$(last USED)"
     reason=$(disk_problem "$DEPLOY_DIR")
     printf 'Disk:     %s\n' "${reason:-more than $RP_FREE_DISK free}"
     compose ps --all < /dev/null
@@ -1823,7 +2423,7 @@ shift
 case $COMMAND in -h|--help|help) usage; exit 0 ;; esac
 while (($#)); do
     case $1 in
-        --config|--release|--confirm|--project|--dir|--unit-dir|--domain|--wait)
+        --config|--release|--confirm|--project|--dir|--unit-dir|--domain|--wait|--user|--database|--version)
             (($# >= 2)) || usage_error "Missing value for $1"
             case $1 in
                 --config) CONFIG=$2 ;;
@@ -1834,6 +2434,9 @@ while (($#)); do
                 --unit-dir) UNIT_DIR=$2 ;;
                 --domain) DOMAIN=$2 ;;
                 --wait) GUARD_WAIT=$2 ;;
+                --user) PERSON=$2 ;;
+                --database) DATABASE=$2 ;;
+                --version) OLDER=$2 ;;
             esac
             GIVEN+=("$1")
             shift 2 ;;
@@ -1842,7 +2445,9 @@ while (($#)); do
         --timer) TIMER=1; GIVEN+=("$1"); shift ;;
         --no-calculate) NO_CALCULATE=1; GIVEN+=("$1"); shift ;;
         --with-roll-lock) WITH_ROLL_LOCK=1; GIVEN+=("$1"); shift ;;
+        --all) ALL_SETS=1; GIVEN+=("$1"); shift ;;
         --last) ONLY_LAST=1; GIVEN+=("$1"); shift ;;
+        --after-lost) AFTER_LOST=1; GIVEN+=("$1"); shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;
         *) ARGS+=("$1"); shift ;;
@@ -1867,17 +2472,19 @@ allowed() {
 }
 case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
-    refresh) allowed --dry-run --timer --with-roll-lock --no-calculate ;;
+    refresh) allowed --dry-run --timer --with-roll-lock --no-calculate --all ;;
     backup) allowed --dry-run --timer --with-roll-lock ;;
-    keys|stop|allow|timer|restore|gateway-key|alarms|api|owner) allowed --dry-run ;;
+    keys|stop|allow|timer|restore|gateway-key|adapter-key|alarms|api) allowed --dry-run ;;
+    owner) allowed --dry-run --after-lost ;;
     tool)
         case ${ARGS[0]:-} in
             guard) allowed --domain --wait --dry-run ;;
-            comparison) allowed --last ;;
+            comparison) allowed --domain --last ;;
             proof) allowed --dry-run ;;
             sql) allowed ;;
-            gateway) allowed --dry-run ;;
-            *) usage_error 'tool needs guard, comparison, proof, sql or gateway' ;;
+            gateway|adapter) allowed --dry-run ;;
+            demand-source) allowed --user --database --version --dry-run ;;
+            *) usage_error 'tool needs guard, comparison, proof, sql, gateway, adapter or demand-source' ;;
         esac ;;
     status) allowed ;;
     hub-entry) allowed --config ;;
@@ -1894,16 +2501,22 @@ elif [[ $COMMAND == timer ]]; then
 elif [[ $COMMAND == api ]]; then
     [[ ${ARGS[*]} =~ ^(stop|start)$ ]] || usage_error 'api needs stop or start'
 elif [[ $COMMAND == owner ]]; then
-    [[ ${ARGS[*]} == 'forecast odoo' ]] \
-        || usage_error 'owner only gives the domain forecast back: owner forecast odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
+    [[ ${ARGS[*]} == 'forecast odoo' || ${ARGS[*]} == 'demand odoo' ]] \
+        || usage_error 'owner only gives the domain forecast or demand back: owner forecast odoo, or owner demand odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
+    ((AFTER_LOST == 0)) || [[ ${ARGS[0]} == demand ]] || usage_error '--after-lost belongs to owner demand odoo'
 elif [[ $COMMAND == tool ]]; then
     case ${ARGS[*]} in
         'guard on'|'guard off'|'guard state')
             [[ $DOMAIN =~ ^(forecast|seasons|demand)$ ]] || usage_error 'tool guard needs --domain forecast, seasons or demand'
             [[ -z $GUARD_WAIT || $GUARD_WAIT =~ ^[1-9][0-9]{0,2}$ ]] || usage_error '--wait must be a number of seconds, 1-999' ;;
-        comparison|gateway|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number') ;;
+        'demand-source hq'|'demand-source rppc')
+            [[ $PERSON =~ ^[1-9][0-9]{0,11}$ ]] || usage_error 'tool demand-source needs --user with the number of an Odoo user'
+            [[ $DATABASE =~ ^[A-Za-z][A-Za-z0-9_.$#-]{0,63}$ ]] || usage_error 'tool demand-source needs --database with the name that tool adapter oracle shows'
+            [[ -z $OLDER || $OLDER =~ ^[1-9][0-9]{0,8}$ ]] || usage_error '--version must be a number' ;;
+        comparison) [[ -z $DOMAIN || $DOMAIN == demand ]] || usage_error 'tool comparison compares the forecasts, and with --domain demand the demand history' ;;
+        gateway|adapter|'adapter oracle'|'proof show'|'sql runs'|'sql waiting'|'sql owner'|'sql number'|'sql demand') ;;
         'proof add '?*) ((${#ARGS[@]} == 3)) || usage_error 'tool proof add needs one file' ;;
-        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number, gateway' ;;
+        *) usage_error 'tool needs one of these: guard on|off|state, comparison, proof show, proof add FILE, sql runs|waiting|owner|number|demand, gateway, adapter [oracle], demand-source hq|rppc' ;;
     esac
 else
     ((${#ARGS[@]} == 0)) || usage_error "Unknown argument: ${ARGS[0]}"
@@ -1947,6 +2560,7 @@ case $COMMAND in
     keys) cmd_keys ;;
     allow) cmd_allow ;;
     gateway-key) cmd_gateway_key ;;
+    adapter-key) cmd_adapter_key ;;
     alarms) cmd_alarms ;;
     api) cmd_api ;;
     owner) cmd_owner ;;

@@ -1661,6 +1661,14 @@ model of the databases in the fake Docker. A stand-in of `psycopg` gives the own
 domains in Odoo, which `restore` reads first. `test_rp_image.py` runs `rp-image.sh` with a
 small git repository and a fake Docker (the Mac).
 
+`test_rp_service_adapter.py` (root on Linux) runs `rp-service.sh` with the Oracle adapter, `changes`
+and `jobs`. A small HTTP server in the test is the adapter: it knows two keys, gives the digests
+of its queries and counts each question that would open Oracle. The class `Tools` shows that
+only `tool adapter oracle` asks this question, one time, and never after a query that is not
+approved. The class `RunningService` shows which key RP has after an update that does not start, and
+that RP has no key while the queries of the adapter are not those of the release.
+No test has a real adapter or a real Oracle, and `check-rp-service.sh` has no part for it.
+
 `test_rp_cut.py` and `test_rp_cut_faults.py` run `rp-cut.sh` with stand-ins for Docker, Odoo and `rp-service.sh`.
 `test_rp_cut_join.py` runs the calls of `rp-cut.sh` against the real `rp-service.sh`, with the fake Docker of `test_rp_service.py`.
 The classes `Key` and `KeyFaults` look for each key that `rp-cut.sh key` made in all outputs, arguments, environments and files.

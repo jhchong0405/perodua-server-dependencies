@@ -58,6 +58,8 @@ MAKE_KEY = "Run: sudo bash rp-cut.sh key --domain forecast --project "
 NO_BATCH = (404, '{"code": "GATEWAY.BATCH_NOT_FOUND", "detail": "No batch 0."}')
 NO_SIGN_IN = (401, '{"detail": "Incorrect username or password"}')
 STOP_WORKER = ["stop", "-t", "30", "worker1"]
+PAGE_SETS = ["lookups", "partners", "parts", "calendars", "campaigns", "sales", "purchase", "planning", "generation", "jobs", "prices", "pallets",
+             "receiving", "export", "stock", "import", "special", "supersessions", "claims", "finance", "sends", "iss", "ledger", "users", "portals", "audit"]
 UAT_ISSUER = ISSUER.replace("/dev/", "/uat/")
 JWK = {"kty": "RSA", "kid": "one", "use": "sig", "alg": "RS256", "n": "u" * 342, "e": "AQAB"}
 ARCHIVE = "ab" * 32
@@ -149,7 +151,8 @@ with open(os.environ["FAKE_LOADS"], "a") as lock:
         entry["loads"] = "held"
 MARK = '{"schema": "rp.refresh-database/1", "live": "rp", "kind": "viewer", "run": "%s"}'
 CREATE = "CREATE DATABASE rp_restore TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8';\n"
-TOOLS = ("guard", "comparison", "proof")
+TOOLS = ("guard", "comparison", "proof", "demand-load", "demand-comparison")
+PROFILES = ("worker", "changes", "jobs")
 KEYS = {"perodua-rp": "running", "perodua-rp-uat": "running of the second"}
 IDS = {"perodua-rp": ["db1", "api1", "web1"], "perodua-rp-uat": ["db2", "api2", "web2"]}
 
@@ -174,9 +177,9 @@ def swap(found):
 
 
 def told(text):
-    if "IN SHARE ROW EXCLUSIVE MODE" in text:
+    if "UPDATE rp.domain_owner" in text:
         return state["owner_row"]
-    for name, mark in (("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
+    for name, mark in (("demand-records", "rp.demand_load"), ("demand-comparison", "rp.demand_comparison"), ("demand", "rp.demand_outstanding"), ("comparison", "rp.forecast_comparison"), ("waiting", "rp.forecast_decision"), ("runs", "rp.forecast_job"),
                        ("number", "rp.projection_forecast_no_seq"), ("owner", "rp.domain_owner")):
         if mark in text:
             return state["answers"].get(name, "")
@@ -188,7 +191,7 @@ def query(name, text):
         return "", state["psql"]
     if "to_regclass('rp.domain_owner')" in text:
         return state["rp_owners"] or "", 0 if state["rp_owners"] is not None else 2
-    if "default_transaction_read_only" in text or "IN SHARE ROW EXCLUSIVE MODE" in text:
+    if "default_transaction_read_only" in text or "UPDATE rp.domain_owner" in text:
         return told(text), 0
     out = ""
     if "LC_COLLATE %L" in text:
@@ -252,7 +255,9 @@ def save_report():
         final = state["report_state"] or {"0": "swapped", "4": "running", "137": "running"}.get(str(state["result"]), "failed")
         value = "running" if state["result"] in ("runs", "stopped") else final
         with open(state["reports"] + "/last.json", "w") as file:
-            json.dump({"state": value, "steps": [{"state": "done"}], "run": state["runs"]}, file, indent=1)
+            without = [state["asked"][place + 1] for place, word in enumerate(state["asked"]) if word == "--without"]
+            domains = {name: {"state": "off" if name in without else "loaded"} for name in state["page_sets"]}
+            json.dump({"state": value, "steps": [{"state": "done"}], "run": state["runs"], "documents": {"domains": domains}}, file, indent=1)
 
 
 if (args[0] in ("inspect", "stop", "ps", "rm", "info") or args[:2] == ["logs", "--tail"]) and (
@@ -266,8 +271,11 @@ elif args == ["info", "--format", "{{.DockerRootDir}}"]:
     out = "/var/lib/docker\n"
 elif args[:1] == ["compose"]:
     action = args[11:]
-    entry["worker"] = action[:2] == ["--profile", "worker"]
-    action = action[2:] if entry["worker"] else action
+    entry["profiles"] = []
+    while action[0] == "--profile" and action[1] in PROFILES:
+        entry["profiles"].append(action[1])
+        action = action[2:]
+    entry["worker"] = "worker" in entry["profiles"]
     entry["action"] = action
     entry["values"] = open(args[6]).read()
     if action == ["--profile", "refresh", "config", "--quiet"]:
@@ -278,13 +286,13 @@ elif args[:1] == ["compose"]:
             json.dump(state, open(path, "w"))
             time.sleep(50)
         if status == 0:
-            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + ["worker" + IDS[args[2]][0][-1]] * entry["worker"]
+            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + [name + IDS[args[2]][0][-1] for name in entry["profiles"]]
             state["halted"][args[2]] = []
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and action[4] == "refresh" and action[5] in TOOLS:
         out, state["once"], state["tool"], state["result"] = "run1\n", ["run1"], action[5:], state["tool_code"]
-        given = args[4] + "/reports/.proof-result.json"
-        if os.path.exists(given):
-            entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
+        for given in (args[4] + "/reports/.proof-result.json", args[4] + "/reports/.demand-queries.json"):
+            if os.path.exists(given):
+                entry["given"] = [open(given).read(), oct(os.stat(given).st_mode & 0o777), os.stat(given).st_uid]
     elif action[:8] == ["run", "--detach", "--no-deps", "-T", "--entrypoint", "python", "refresh", "-c"]:
         values = dict(line.split("=", 1) for line in entry["values"].splitlines())
         source = {f"SOURCE_{name}": values[f"RP_SOURCE_{name}"] for name in ("HOST", "PORT", "USER", "DATABASE", "PASSWORD_FILE")}
@@ -327,9 +335,24 @@ elif args[:1] == ["ps"] and args[-1].startswith(PROJECT):
     found = state[KEYS[project]] + (state["halted"].get(project, []) if "--all" in args else [])
     wanted = tuple(a.rsplit("=", 1)[1] for a in args if a.startswith("label=com.docker.compose.service="))
     out = "".join(name + "\n" for name in found if not wanted or name.startswith(wanted))
-elif args[:2] == ["inspect", "--format"] and args[-1].startswith("worker"):
+elif args[:4] == ["inspect", "--type", "container", "--format"]:
+    one = state["adapters"].get(args[-1])
+    status = 0 if one else 1
+    if one and "State.Status" in args[4]:
+        out = " ".join([one["status"], *one["networks"]]) + "\n"
+    elif one:
+        out = "".join(line + "\n" for line in one["env" if ".Config.Env" in args[4] else "mounts"]) + "\n"
+elif args[:2] == ["exec", "-i"]:
+    place = f"{os.environ['FAKE_VOLUMES']}/{list(KEYS)[int(args[2][-1]) - 1]}_adapter/_data"
+    words = [word.replace("/run/rp/adapter", place) for word in args[args.index("-"):]]
+    words[2] = state["adapter_address"] or words[2]
+    asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
+elif args[:2] == ["inspect", "--format"] and args[-1].startswith(PROFILES):
     status = 0
-    life = "exited" if any(args[-1] in names for names in state["halted"].values()) else state["worker_status"]
+    now = state["worker_status"] if args[-1].startswith("worker") else state["other_status"].get(args[-1][:-1], "running")
+    life = "exited" if any(args[-1] in names for names in state["halted"].values()) else now
     out = life + (" 2026-12-27T05:00:00Z" if "StartedAt" in args[2] else "") + "\n"
 elif args[:2] == ["inspect", "--format"] and args[-1].startswith("odoo"):
     one, = (app for app in state["odoo"].values() if app["id"] == args[-1])
@@ -343,19 +366,24 @@ elif args[:2] == ["volume", "inspect"]:
     status = 0 if os.path.isdir(out.strip()) else 1
     out = "" if status else out
 elif args[:7] == ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint"]:
-    if state["no_module"]:
-        sys.stderr.write("/usr/bin/python: No module named rp.forecast.worker\n")
+    if state["no_module"] in (True, args[args.index("-m") + 1]):
+        sys.stderr.write("/usr/bin/python: No module named " + args[args.index("-m") + 1] + "\n")
         status = 1
+elif args[:3] == ["run", "--rm", "--init"] and "left-out" in args:
+    words = args[args.index("-"):]
+    asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True, cwd=os.environ["PYTHONPATH"])
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
 elif args[:3] == ["run", "--rm", "--init"]:
     volume, folder, _ = args[args.index("--volume") + 1].split(":")
     place = f"{os.environ['FAKE_VOLUMES']}/{volume}/_data"
     words = [word.replace(folder, place) for word in args[args.index("-"):]]
-    words[2] = state["gateway"] or words[2]
+    words[2] = state["gateway" if words[1] == "gateway-proof" else "adapter_address"] or words[2]
     asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
     out, status = asked.stdout, asked.returncode
     sys.stderr.write(asked.stderr)
 elif args[:2] == ["logs", "--timestamps"]:
-    out = "".join(line + "\n" for line in state["worker_log"])
+    out = "".join(line + "\n" for line in state["worker_log" if args[-1].startswith("worker") else "other_log"])
 elif args[:1] == ["start"]:
     for key, names in state["halted"].items():
         state[KEYS[key]] += [name for name in names if name in args]
@@ -373,6 +401,7 @@ elif args[:1] == ["pull"]:
     else:
         state["images"].append(args[-1])
 elif args == ["logs", "--follow", "run1"]:
+    time.sleep(0 if state["tool"] else state["slow_load"])
     out = state["tool_out"] if state["tool"] else "copy done tables=48\n"
     if state["result"] == "stopped":
         parent = os.getppid()
@@ -458,6 +487,23 @@ def connect(**given):
     if state["odoo_owners"] is None:
         raise Error(f"connection to {given['host']} port {given['port']} refused: {given['dbname']} for {given['user']}")
     return Connection(state["odoo_owners"])
+'''
+FAKE_CARRY = r'''from collections import namedtuple
+
+Domain = namedtuple("Domain", "name needs")
+NEEDS = {
+    "lookups": "", "partners": "lookups", "parts": "lookups partners", "calendars": "lookups partners", "campaigns": "lookups partners parts",
+    "sales": "lookups parts partners", "purchase": "parts partners", "planning": "parts partners", "generation": "parts partners",
+    "jobs": "sales purchase", "prices": "lookups partners parts sales", "pallets": "jobs", "receiving": "partners parts", "export": "sales",
+    "stock": "parts jobs", "import": "purchase jobs", "special": "sales planning import", "supersessions": "parts", "claims": "jobs",
+    "finance": "sales purchase jobs", "sends": "lookups partners parts", "iss": "sales jobs", "ledger": "", "system": None, "users": "partners",
+    "portals": "", "audit": "",
+}
+ORDER = tuple(NEEDS)
+
+
+def find():
+    return tuple(Domain(name, tuple(needs.split())) for name, needs in NEEDS.items() if needs is not None)
 '''
 FAKE_CURL = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -561,12 +607,12 @@ class Files(unittest.TestCase):
         for name, digest in listed.items():
             self.assertEqual(hashlib.sha256((SOURCE / name).read_bytes()).hexdigest(), digest)
 
-    def test_only_the_web_container_has_a_port_and_only_refresh_and_the_worker_have_a_way_out(self):
+    def test_only_the_web_container_has_a_port_and_only_the_loads_and_the_background_have_a_way_out(self):
         text = (SOURCE / "service.yml").read_text()
         self.assertNotIn("ports:", text)
-        self.assertEqual((SOURCE / "beside.yml").read_text().count("ports:"), 1)
+        self.assertEqual((SOURCE / "beside.yml").read_text().count("    ports:\n"), 1)
         self.assertIn('  edge:\n    driver_opts:\n      com.docker.network.bridge.enable_ip_masquerade: "false"\n', text)
-        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (1, 1, 2))
+        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 2, 4))
         self.assertTrue(text.endswith("  app:\n    external: true\n    name: ${RP_APP_NETWORK:-none}\n"))
 
     def test_the_worker_starts_only_with_its_profile(self):
@@ -575,11 +621,13 @@ class Files(unittest.TestCase):
 
     def test_the_kernel_stops_this_service_before_the_app(self):
         text = (SOURCE / "service.yml").read_text()
-        blocks = dict(re.findall(r"(?m)^  (db|migrate|api|web|refresh|worker):\n((?:    .*\n)+)", text.split("\nnetworks:\n")[0]))
+        blocks = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n)+)", text.split("\nservices:\n")[1].split("\nnetworks:\n")[0] + "\n"))
         self.assertEqual({name for name, block in blocks.items() if "    oom_score_adj: 1000\n" in block},
-                         {"db", "migrate", "api", "web", "refresh", "worker"})
+                         {"db", "migrate", "api", "web", "refresh", "worker", "changes", "jobs"})
+        self.assertEqual({name: re.findall(r"    profiles: \[(\w+)\]\n", block) for name, block in blocks.items() if "profiles" in block},
+                         {name: [name] for name in ("refresh", "worker", "changes", "jobs")})
         for limit in ("cpus", "pids_limit"):
-            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker"})
+            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker", "changes", "jobs"})
 
 
 class Launch(unittest.TestCase):
@@ -612,7 +660,8 @@ class Launch(unittest.TestCase):
 
     def test_a_name_starts_its_module(self):
         for name, module in (("worker", "rp.forecast.worker"), ("guard", "tools.odoo_exit.domain_guard"),
-                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof")):
+                             ("comparison", "rp.forecast.comparison"), ("proof", "rp.forecast.proof"), ("demand-comparison", "rp.forecast.demand_comparison"),
+                             ("changes", "rp.interfaces.change_worker"), ("demand-load", "rp.interfaces.demand_load")):
             with self.subTest(name=name):
                 result = self.launch(name, "--last")
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
@@ -793,6 +842,13 @@ class Alarms(unittest.TestCase):
         self.assertEqual(self.read(75, self.line(71, "CLEAR forecast-feed SILENT")), ["CLEAR forecast-feed SILENT"])
         self.assertEqual(self.codes(), [])
 
+    def test_an_alarm_with_a_name_of_two_words_is_told_and_ends(self):
+        text = "ALARM change-feed NOT COMPARED: RP could not compare its records with Odoo for one hour (no answer)."
+        self.assertEqual(self.read(5, self.line(1, text)), [text])
+        self.assertEqual(self.codes(), ["NOT COMPARED"])
+        self.assertEqual(self.read(10, self.line(6, "CLEAR change-feed NOT COMPARED")), ["CLEAR change-feed NOT COMPARED"])
+        self.assertEqual(self.codes(), [])
+
     def test_an_alarm_between_two_reads_is_told_too(self):
         late = "ALARM forecast-decision LATE: A decision waits since 2026-12-27T05:01:00Z."
         self.assertEqual(self.read(5, self.line(1, late), self.line(2, "CLEAR forecast-decision LATE")), [late, "CLEAR forecast-decision LATE"])
@@ -879,6 +935,7 @@ class ServiceCase(unittest.TestCase):
             "databases": {}, "source": {"rp.empty": 0, "rp.part": 3}, "archive": "", "roles": ["rp_owner", "rp_app"],
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
+            "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [], "page_sets": PAGE_SETS, "slow_load": 0,
             "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
@@ -891,6 +948,8 @@ class ServiceCase(unittest.TestCase):
             (fakes / name).chmod(0o755)
         (self.tmp / "modules").mkdir()
         (self.tmp / "modules" / "psycopg.py").write_text(FAKE_PSYCOPG)
+        (self.tmp / "modules" / "tools" / "odoo_exit").mkdir(parents=True)
+        (self.tmp / "modules" / "tools" / "odoo_exit" / "carry.py").write_text(FAKE_CARRY)
         self.lock = lock_path(PROJECT)
         for name in (PROJECT, f"{PROJECT}-keys", SECOND, f"{SECOND}-keys", LOADS):
             self.addCleanup(lock_path(name).unlink, missing_ok=True)
@@ -2076,6 +2135,13 @@ class WorkerCase(ServiceCase):
         self.assertTrue(found, (wanted, self.docker()))
         return found[0]
 
+    def tool(self, *args, code=0, out="", **options):
+        self.set_state(tool_code=code, tool_out=out)
+        return self.run_script("tool", *args, **options)
+
+    def started(self):
+        return [call["action"][5:] for call in self.actions("run")]
+
 
 class Worker(WorkerCase):
     def test_off_is_the_service_of_today_with_a_release_that_has_a_worker(self):
@@ -2089,7 +2155,8 @@ class Worker(WorkerCase):
         self.assertNotIn(["stop", "-t"], [args[:2] for args in self.docker()])
         status = self.ok("status")
         self.assertIn("Worker:   off\nGateway key: missing\n", status)
-        self.assertIn("refresh 2g\n", status)
+        self.assertIn("refresh 3g\n", status)
+        self.assertIn("Adapter:  off\nChanges:  off\nJobs:     off\n", status)
         self.assertNotIn("Alarms:", status)
 
     def test_an_update_starts_the_worker(self):
@@ -2105,7 +2172,7 @@ class Worker(WorkerCase):
         self.assertLess(self.place(["run", "--rm", "--pull", "never", "--network", "none"]), self.place(["up"]))
         status = self.ok("status")
         self.assertIn("Worker:   on, running since 2026-12-27T05:00:00Z\nGateway key: there\n", status)
-        self.assertIn("refresh 2g, worker 1g\n", status)
+        self.assertIn("refresh 3g, worker 1g\n", status)
         self.assertIn("Timer:    perodua-rp-alarms.timer: off, the default\n", status)
         self.ok("update", "--release", self.release)
         self.assertTrue(self.actions("up")[0]["worker"])
@@ -2361,13 +2428,6 @@ class Worker(WorkerCase):
 
 
 class Cut(WorkerCase):
-    def tool(self, *args, code=0, out="", **options):
-        self.set_state(tool_code=code, tool_out=out)
-        return self.run_script("tool", *args, **options)
-
-    def started(self):
-        return [call["action"][5:] for call in self.actions("run")]
-
     def test_a_refresh_without_the_calculation(self):
         self.deploy()
         self.ok("refresh", "--no-calculate")
@@ -2420,7 +2480,9 @@ class Cut(WorkerCase):
         for row, message in (("0 rp 2 0 0", "RP has 2 open runs, 0 rows that wait for the App and 0 rows that the App refused"),
                              ("0 rp 0 5 1", "RP has 0 open runs, 5 rows that wait for the App and 1 rows that the App refused"),
                              ("0 odoo 0 0 0", "The owner of the forecasts in the RP database is odoo, not rp"),
-                             ("0 nobody 0 0 0", "The owner of the forecasts in the RP database is nobody, not rp")):
+                             ("0 nobody 0 0 0", "The owner of the forecasts in the RP database is nobody, not rp"),
+                             ("0 rp 0 0 0 rp", "RP owns the demand history too, and it can own it only together with the forecasts. First run: "
+                                               "sudo bash rp-cut.sh back --domain demand --project perodua-rp")):
             for more in ((), ("--dry-run",)):
                 with self.subTest(row=row, more=more):
                     self.set_state(owner_row=row + "\n")
@@ -2516,7 +2578,7 @@ class Cut(WorkerCase):
                 self.assert_no_change()
 
     def test_usage_of_the_commands_of_a_cut(self):
-        for args in (("api",), ("api", "restart"), ("api", "stop", "now"), ("owner",), ("owner", "forecast"), ("owner", "forecast", "rp"), ("owner", "seasons", "odoo"),
+        for args in (("api",), ("api", "restart"), ("api", "stop", "now"), ("owner",), ("owner", "forecast"), ("owner", "forecast", "rp"), ("owner", "seasons", "odoo"), ("owner", "forecast", "odoo", "--after-lost"),
                      ("tool",), ("tool", "guard"), ("tool", "guard", "on"), ("tool", "guard", "on", "--domain", "orders"), ("tool", "guard", "on", "off", "--domain", "forecast"),
                      ("tool", "guard", "on", "--domain", "forecast", "--wait", "soon"), ("tool", "comparison", "now"), ("tool", "comparison", "--domain", "forecast"),
                      ("tool", "proof"), ("tool", "proof", "add"), ("tool", "proof", "add", "one", "two"), ("tool", "proof", "forget"), ("tool", "sql"),
@@ -2772,19 +2834,23 @@ class Backups(ServiceCase):
     def test_the_way_after_the_loss_of_rp_opens_the_pages_after_the_refresh(self):
         self.loaded()
         name = self.backup()
-        self.set_state(odoo_owners=[["forecast", "odoo"]], rp_owners="forecast rp\n")
-        way = self.refused(1, "restore", name).partition("open the pages last: ")[2].partition(". See docs/")[0].split(", then ")
+        self.set_state(owner_row="1 0 0 4\n")
         part = (SOURCE.parents[1] / "docs/rp-cut.md").read_text().partition("RP still has its old owner record")[2].partition("## 8.")[0]
-        block = part.partition("```bash\n")[2].partition("```")[0].replace("\\\n", " ").replace("/opt/P", str(self.dir)).replace(" --project P", "")
-        self.assertEqual(way[1:], [" ".join(line.split()).replace("name P ", f"name {PROJECT} ") for line in block.splitlines()])
-        seen = []
-        for command in way:
-            self.follow(command)
-            if "refresh" in command:
-                self.set_state(rp_owners="forecast odoo\n")
-            seen.append(self.runs())
-        self.assertEqual(seen, [[], ["db1"], ["db1"], ["db1", "api1", "web1"]])
-        self.ok("restore", name)
+        blocks = [text.partition("```")[0] for text in part.split("```bash\n")[1:]]
+        for domain, block, wanted in zip(("forecast", "demand"), blocks, ([], [["db1"]]), strict=True):
+            with self.subTest(domain=domain):
+                self.set_state(odoo_owners=[[domain, "odoo"]], rp_owners=f"{domain} rp\n")
+                way = self.refused(1, "restore", name).partition("open the pages last: ")[2].partition(". See docs/")[0].split(", then ")
+                block = block.replace("\\\n", " ").replace("/opt/P", str(self.dir)).replace(" --project P", "")
+                self.assertEqual(way[1:], [" ".join(line.split()).replace("name P ", f"name {PROJECT} ") for line in block.splitlines()])
+                seen = []
+                for command in way:
+                    self.follow(command)
+                    if "refresh" in command or "--after-lost" in command:
+                        self.set_state(rp_owners=f"{domain} odoo\n")
+                    seen.append(self.runs())
+                self.assertEqual(seen, [[], *wanted, ["db1"], ["db1"], ["db1", "api1", "web1"]])
+                self.ok("restore", name)
 
     def test_a_restore_goes_on_when_only_the_database_of_rp_starts(self):
         self.loaded()
@@ -2821,6 +2887,8 @@ class Backups(ServiceCase):
              back.format("forecast") + back.format("seasons") + refresh),
             (odoo, rp, "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: forecast rp, seasons odoo. ", last),
             ("no table", rp, "Owner in Odoo: odoo. Owner in RP: forecast rp, seasons odoo. ", last),
+            (odoo, "demand rp\n", "Owner in Odoo: forecast odoo, seasons odoo. Owner in RP: demand rp. ",
+             last.replace("then sudo bash rp-service.sh refresh", "then sudo bash rp-service.sh owner demand odoo --after-lost, then sudo bash rp-service.sh refresh")),
             (None, "", "Owner in Odoo: no answer. Owner in RP: odoo. ", silent),
             (None, rp, "Owner in Odoo: no answer. Owner in RP: forecast rp, seasons odoo. ", silent),
             (None, None, "Owner in Odoo: no answer. Owner in RP: no answer. ", silent),

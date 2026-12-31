@@ -6,12 +6,13 @@ import psycopg2
 from psycopg2 import errors, sql
 
 FIRST = "product_template"
-SEQUENCE = "public.perodua_forecast_id_seq"
+SEQUENCES = {"forecast": "public.perodua_forecast_id_seq", "demand": "public.perodua_demand_point_id_seq"}
 TABLES = {
     "seasons": ("perodua_domain_owner", "perodua_season_event"),
     "forecast": ("perodua_domain_owner", "perodua_forecast", "perodua_rp_feed", "perodua_rp_decision"),
+    "demand": ("perodua_domain_owner", "perodua_demand_point", "perodua_rp_feed"),
 }
-ROWS = {"seasons": "perodua_season_event", "forecast": "perodua_forecast"}
+ROWS = {"seasons": "perodua_season_event", "forecast": "perodua_forecast", "demand": "perodua_demand_point"}
 RUNS = "perodua_forecast_generation_run"
 DEMAND = "perodua_demand_load"
 SIGNALS = "orm_signaling_stable"
@@ -29,6 +30,8 @@ ACCOUNT = """SELECT u.login, u.active, p.perodua_gateway_consumer, p.perodua_gat
     FROM public.ir_model_data d JOIN public.res_users u ON u.id = d.res_id JOIN public.res_partner p ON p.id = u.partner_id
     WHERE d.model = 'res.users' AND d.module = %s AND d.name = %s"""
 ACCOUNT_NAMES = ("login", "active", "consumer", "source", "kinds")
+OWNERS = """SELECT coalesce(jsonb_object_agg(domain, jsonb_build_object('owner', owner,
+        'since', to_char(since, 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'))), '{}') FROM public.perodua_domain_owner"""
 READS = ("look", "account")
 FEED_NAMES = ("epoch", "last_number", "reported_at", "waiting", "refused", "oldest_waiting", "missing")
 TURN, PAUSE = 2, 0.5
@@ -51,7 +54,7 @@ def guards(cursor, domain):
 def look(cursor, asked):
     domain = asked["domain"]
     found = {"missing_tables": [name for name in TABLES[domain] if not has(cursor, name)]}
-    found.update(owner=None, address=None, since=None, runs=0, demand_loads=0, feed=None, signals=None)
+    found.update(owner=None, address=None, since=None, owners={}, runs=0, demand_loads=0, feed=None, signals=None)
     if has(cursor, "perodua_domain_owner"):
         row = one(
             cursor,
@@ -60,15 +63,17 @@ def look(cursor, asked):
             (domain,),
         )
         found.update(zip(("owner", "address", "since"), row or (None, None, None)))
+        found["owners"] = one(cursor, OWNERS)[0]
     found["guards"] = len(guards(cursor, domain))
     if has(cursor, ROWS[domain]):
         table = sql.Identifier("public", ROWS[domain])
         found["rows"], found["highest"] = one(cursor, sql.SQL("SELECT count(*), coalesce(max(id), 0) FROM {}").format(table))
     if has(cursor, SIGNALS):
         found["signals"] = one(cursor, "SELECT coalesce(max(id), 0) FROM public.orm_signaling_stable")[0]
-    if domain == "forecast":
-        found["number"] = one(cursor, f"SELECT last_value FROM {SEQUENCE}")[0]
-        if has(cursor, RUNS):
+    if domain in SEQUENCES:
+        if has(cursor, ROWS[domain]):
+            found["number"] = one(cursor, f"SELECT last_value FROM {SEQUENCES[domain]}")[0]
+        if domain == "forecast" and has(cursor, RUNS):
             found["runs"] = one(cursor, f"SELECT count(*) FROM public.{RUNS} WHERE state IN ('queued', 'running')")[0]
         if has(cursor, DEMAND):
             query = f"SELECT count(*) FROM public.{DEMAND} WHERE state IS NULL OR state NOT IN ('done', 'failed')"
@@ -83,10 +88,11 @@ def account(cursor, asked):
 
 
 def number(cursor, asked):
-    before = one(cursor, f"SELECT last_value FROM {SEQUENCE}")[0]
-    highest = one(cursor, "SELECT coalesce(max(id), 1) FROM public.perodua_forecast")[0]
+    domain = asked["domain"]
+    before = one(cursor, f"SELECT last_value FROM {SEQUENCES[domain]}")[0]
+    highest = one(cursor, f"SELECT coalesce(max(id), 1) FROM public.{ROWS[domain]}")[0]
     wanted = max(asked["floor"], highest) + asked["gap"]
-    after = one(cursor, "SELECT setval(%s, %s)", (SEQUENCE, max(before, wanted)))[0]
+    after = one(cursor, "SELECT setval(%s, %s)", (SEQUENCES[domain], max(before, wanted)))[0]
     return {"before": before, "highest": highest, "number": after}
 
 

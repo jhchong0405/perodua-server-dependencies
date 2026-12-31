@@ -28,7 +28,7 @@ CHECK_TIME = f"{DAY}T17:00:00+08:00"
 CUT_TIME = f"{DAY}T18:00:05+08:00"
 CHANGES = {
     "timer off refresh", "timer on refresh", "timer on alarms", "tool guard on", "tool guard off", "app owner", "app number",
-    "app guard_off", "app key", "gateway-key", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "stop", "docker stop", "events --apply",
+    "app guard_off", "app key", "gateway-key", "refresh", "backup", "api stop", "api start", "owner forecast odoo", "owner demand odoo", "stop", "docker stop", "events --apply",
 }
 CUT = ["timer off refresh", "tool guard on", "app owner", "refresh", "timer on refresh", "backup", "timer on alarms"]
 UNDO = ["tool guard off", "app owner", "timer on refresh"]
@@ -47,7 +47,7 @@ TURN = ("2026-12-30", "2026-12-31", "2027-01-04")
 WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
              "signals": 1, "feed": None, "missing": []},
-    "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "waiting": [], "refused": 0, "up": True, "pages": True,
+    "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "requests": [], "waiting": [], "refused": 0, "up": True, "pages": True,
            "worker": "runs", "key": "there", "different": 0},
     "events": {"same": 3, "changed": [], "added": 0, "removed": []}, "account": ACCOUNT, "keys": {"odoo": "old", "rp": "old"}, "refuses": False,
     "roll": "grey-oracle.lock",
@@ -66,6 +66,7 @@ NOW = datetime.fromisoformat(os.environ["TEST_NOW"])
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 with open(PLACE / "called", "a") as called:
     called.write(json.dumps({"name": name, "args": args, "env": dict(os.environ)}) + "\n")
+ADAPTER = "The adapter 0.141.0 knows the key of RP and has the 6 approved queries. RP may write to: nothing."
 WORKER = {"runs": "running since 2026-12-13T09:00:00Z", "restarts": "and its container does not run (restarting)", "missing": "and its container is missing"}
 
 
@@ -186,9 +187,17 @@ def guard(found, action):
     print("on" if found["odoo"]["guard"] else "off")
 
 
+def domain_of():
+    return PLACE.joinpath("domain").read_text()
+
+
 def give_back(found):
     if found["rp"]["pages"]:
         wrong("RP gives the domain back with open pages")
+    if found["rp"].get("unseen"):
+        wrong("a user could change the domain after its last comparison")
+    if domain_of() == "demand":
+        print("Its demand loads are saved in FILE. 1 of them are drafts.")
     found["rp"].update(owner="odoo", since="2026-12-15T11:00:00Z")
 
 
@@ -201,7 +210,9 @@ def ask(found, question):
     print(json.dumps({
         "runs": lambda: {"open": turn(rp["runs"]), "names": []},
         "waiting": lambda: {"waiting": turn(rp["waiting"]), "rows": 0, "decisions": 0, "refused": rp["refused"], "codes": {}},
-        "owner": lambda: {PLACE.joinpath("domain").read_text(): {"owner": rp["owner"], "since": rp["since"]}},
+        "owner": lambda: {**rp.get("others", {}), domain_of(): {"owner": rp["owner"], "since": rp["since"]}},
+        "demand": lambda: {"runs": turn(rp["runs"]), "requests": turn(rp["requests"]), "waiting": turn(rp["waiting"]), "refused": rp["refused"],
+                           "codes": {}, "number": rp["number"]},
         "number": lambda: {"forecast": rp["number"]},
     }[question]()))
 
@@ -248,6 +259,7 @@ def compare(found):
         return 1
     different = found["rp"]["different"]
     rows = found["odoo"]["rows"]
+    found["rp"]["unseen"] = found["rp"]["pages"]
     print("a line of the container")
     print(json.dumps({"different": different, "rows": {"rp": rows, "odoo": rows}, "on_the_way": 0, "refused_by_odoo": 0,
                       "alarms": {"DIFFERENT": "Forecast 7 is not the same."} if different else {}}, indent=2))
@@ -262,6 +274,8 @@ def kit():
         if word in ("--project", "--dir", "--domain", "--wait"):
             value = rest.pop(0)
             place = value if word == "--dir" else place
+            if word == "--domain" and value != domain_of():
+                wrong(f"the command has the domain {value}")
         elif word == "--dry-run" or not word.startswith("--"):
             words.append(word)
     key = " ".join(words)
@@ -279,7 +293,11 @@ def kit():
     elif words[:2] == ["tool", "proof"]:
         step(key, lambda found: print(json.dumps(found["proof"])))
     elif words[:2] == ["tool", "comparison"]:
+        if ("--domain" in args) != (domain_of() == "demand"):
+            wrong("the comparison is of another domain")
         sys.exit(step(key, compare))
+    elif words[:2] == ["tool", "adapter"]:
+        step(key, lambda found: print("DRY-RUN: tool adapter would ask" if "--dry-run" in args else ADAPTER))
     elif words[:2] == ["tool", "gateway"]:
         sys.exit(step(key, prove))
     elif words[0] == "gateway-key":
@@ -307,6 +325,10 @@ def change_owner(found, asked):
     odoo = found["odoo"]
     if asked["owner"] == "odoo" and odoo["guard"]:
         wrong("the owner is odoo while the guard is on")
+    if asked.get("drop") and (found["rp"]["up"] or asked["domain"] != "demand"):
+        wrong("Odoo drops the changes of a running RP")
+    if asked["owner"] == "odoo" and asked["domain"] == "demand" and not asked.get("drop") and (odoo["feed"] or {}).get("waiting"):
+        sys.exit("Odoo does not have all demand changes of RP. Send them first.")
     odoo.update(owner=asked["owner"], address=asked["address"], since=seconds(datetime.now(timezone.utc)) + "+00:00",
                 signals=odoo["signals"] + 1)
     return {"owner": odoo["owner"], "address": odoo["address"], "since": odoo["since"]}
@@ -327,7 +349,12 @@ def take_guard_off(found, asked):
 def look(found, asked):
     odoo = found["odoo"]
     names = ("owner", "address", "since", "runs", "demand_loads", "rows", "highest", "number", "signals", "feed")
-    return {**{name: odoo[name] for name in names}, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
+    owners = {**odoo.get("others", {}), **({asked["domain"]: {"owner": odoo["owner"], "since": odoo["since"]}} if odoo["owner"] else {})}
+    if odoo["feed"] and asked["domain"] == "demand":
+        odoo["feed"]["reported_at"] = f"{NOW.astimezone(timezone.utc) + timedelta(minutes=5):%Y-%m-%d %H:%M:%S}"
+        if odoo.get("late"):
+            odoo["feed"].update(odoo["late"].pop(0))
+    return {**{name: odoo[name] for name in names}, "owners": owners, "missing_tables": odoo["missing"], "guards": 4 if odoo["guard"] else 0}
 
 
 def app():
@@ -1724,7 +1751,7 @@ class Usage(unittest.TestCase):
 
     def test_wrong_calls(self):
         good = ["--domain", "forecast", "--project", PROJECT]
-        cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "demand"], "Give --domain"),
+        cases = [([], "Usage"), (["go", *good], "Unknown command: go"), (["cut"], "Give --domain"), (["cut", "--domain", "orders"], "Give --domain"),
                  (["cut", "--domain", "forecast"], "Give --project"), (["cut", *good, "--rp-lost"], "--rp-lost does not belong to cut"),
                  (["check", *good, "--backup", "x"], "--backup does not belong to check"), (["key", *good, "--rights", "x"], "--rights does not belong to key"), (["status", *good, "--dry-run"], "--dry-run does not belong to status"),
                  (["back", *good, "--at"], "Missing value for --at"), (["back", *good, "now"], "Unknown argument: now"),
@@ -1868,6 +1895,7 @@ class Tables(unittest.TestCase):
         found = self.ask("look")
         self.assertEqual((found["owner"], found["since"], found["guards"], found["runs"]), ("rp", "2026-12-15T10:00:05+00:00", 3, 1))
         self.assertEqual(found["demand_loads"], 2)
+        self.assertEqual(found["owners"], {"forecast": {"owner": "rp", "since": "2026-12-15T10:00:05+00:00"}})
         self.assertEqual((found["rows"], found["highest"], found["number"], found["signals"], found["missing_tables"]), (6, 50, 5, 1, []))
         self.assertEqual({key: found["feed"][key] for key in ("epoch", "last_number", "waiting", "missing")},
                          {"epoch": "2026-12-15T10:00:05Z", "last_number": 7, "waiting": 2, "missing": 0})

@@ -205,6 +205,9 @@ printf 'RP_APP_DIR=/opt/app\nRP_SOURCE_DATABASE=demo\nRP_DB_MEMORY=512m\nRP_REFR
 printf 'RP_APP_DIR=/opt/app-uat\nRP_DB_MEMORY=512m\nRP_REFRESH_MEMORY=256m\nRP_FREE_DISK=10g\n' > "$LAB/server/settings-uat"
 printf 'RP_WORKER=on\nRP_GATEWAY_URL=http://odoo:8069/perodua/api/v1\nRP_WORKER_MEMORY=512m\n' > "$LAB/server/worker-on"
 printf 'RP_WORKER=off\n' > "$LAB/server/worker-off"
+printf 'RP_REFRESH_WITHOUT=stock\n' > "$LAB/server/without-stock"
+printf 'RP_REFRESH_WITHOUT=stock other\n' > "$LAB/server/without-other"
+printf 'RP_REFRESH_WITHOUT=\n' > "$LAB/server/without-none"
 for name in dev uat; do printf '%s-feed@example.com:made-up-%s\n' "$name" "$(openssl rand -hex 16)" > "$LAB/server/$name-key"; done
 printf 'one\ntwo\n' > "$LAB/server/wrong-key"
 printf 'dev-feed@example.com:other-%s\n' "$(openssl rand -hex 16)" > "$LAB/server/other-key"
@@ -280,6 +283,22 @@ if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
     check 'a second refresh takes the new row' equal "$(rows)" 1,2,3,4
     check 'a refresh removes the database that a stopped one left' equal "$(maintain "$NOT_VALID")" ''
 fi
+
+printf '\n== page sets\n'
+BEFORE=$(rows)
+service update --config /lab/without-other --release /lab/a.env
+check 'a page set that the release does not have is refused' eval '[[ $CODE == 1 ]] && has "This release has no page set other. Its page sets are: lookups"'
+service update --config /lab/without-stock --release /lab/a.env
+check 'an update with a page set to leave out loads nothing' eval '[[ $CODE == 0 ]] && has "Left out: stock" && equal "$(rows)" "$BEFORE"'
+if [[ -z ${RP_CHECK_REFRESH:-} ]]; then
+    service refresh
+    check 'the page set reaches the refresh' eval '[[ $CODE == 0 ]] && has "This refresh leaves out: stock, and so also claims" && server grep -q -e --without /opt/perodua-rp/reports/last.json'
+    service refresh --all
+    check '--all loads all page sets' eval '[[ $CODE == 0 ]] && ! server grep -q -e --without /opt/perodua-rp/reports/last.json'
+fi
+service update --config /lab/without-none --release /lab/a.env
+service status
+check 'an empty setting leaves out nothing' lacks "$OUT" 'Left out:'
 KEPT=$(rp_compose run -d --no-deps -T refresh --source odoo --scope demo --company 1 --report /reports/check.json --dry-run 2> /dev/null | tail -n 1)
 server docker wait "$KEPT" > /dev/null
 REFRESH_LOG=$(server docker logs "$KEPT" 2>&1)

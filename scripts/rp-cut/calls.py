@@ -209,22 +209,26 @@ class Service:
     def owner(self, domain):
         return {"owner": None, "since": None, **self.question("owner").get(domain, {})}
 
-    def open_runs(self):
+    def open_runs(self, domain="forecast"):
+        if domain == "demand":
+            found = self.question("demand")
+            return found["runs"] + found["requests"]
         return self.question("runs")["open"]
 
-    def waiting(self):
-        found = self.question("waiting")
+    def waiting(self, domain="forecast"):
+        found = self.question("demand" if domain == "demand" else "waiting")
         return found["waiting"], found["refused"]
 
-    def highest(self):
-        return self.question("number")["forecast"]
+    def highest(self, domain="forecast"):
+        return self.question("demand")["number"] if domain == "demand" else self.question("number")["forecast"]
 
     def proof(self):
         return object_in(self.good("proof", "tool", "proof", "show").out)
 
-    def comparison(self, seconds):
-        answer = self.good("comparison", "tool", "comparison", seconds=seconds, fine=(0, DIFFERENT))
-        return rules.judged(answer.code, object_in(answer.out))
+    def comparison(self, seconds, domain="forecast"):
+        more = [] if domain == "forecast" else ["--domain", domain]
+        answer = self.good("comparison", "tool", "comparison", *more, seconds=seconds, fine=(0, DIFFERENT))
+        return rules.judged(answer.code, object_in(answer.out), needs_rows=domain == "demand")
 
     def refresh(self, seconds):
         return self.call("load", "refresh", "--no-calculate", "--with-roll-lock", seconds=seconds)
@@ -249,6 +253,9 @@ class Service:
         if answer.code:
             raise Wrong(f"The RP service in {self.folder} is of an older kit. First run rp-service.sh update from this kit")
         return answer.out.strip().rpartition("\n")[2]
+
+    def prove_adapter(self, *words):
+        return self.good("adapter", "tool", "adapter", *words, seconds=2 * QUICK).out.strip().rpartition("\n")[2]
 
     def timer(self, action, name):
         return self.good("timer", "timer", action, name, seconds=300)
@@ -364,8 +371,8 @@ class App:
     def account(self, domain, name):
         return self.tables("account", domain, account=name)
 
-    def number_above(self, floor, gap):
-        return self.tables("number", "forecast", floor=floor, gap=gap)
+    def number_above(self, domain, floor, gap):
+        return self.tables("number", domain, floor=floor, gap=gap)
 
     def guard_off(self, domain, wait):
         return self.tables("guard_off", domain, wait + QUICK, wait=wait)
@@ -373,9 +380,9 @@ class App:
     def end_sessions(self, domain):
         return self.tables("end_sessions", domain)["ended"]
 
-    def give(self, domain, owner, address):
-        command = ("bash", "-c", SHELL)
-        return self.ask("odoo_owner.py", command, 300, action="owner", domain=domain, owner=owner, address=address)
+    def give(self, domain, owner, address, drop=False):
+        command, more = ("bash", "-c", SHELL), {"drop": True} if drop else {}
+        return self.ask("odoo_owner.py", command, 300, action="owner", domain=domain, owner=owner, address=address, **more)
 
     def take_key(self, name, login, secret):
         return self.ask("odoo_key.py", ("bash", "-c", SHELL), 300, secret, action="key", account=name, login=login)

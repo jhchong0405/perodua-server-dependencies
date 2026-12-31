@@ -23,9 +23,63 @@ location = ${PUBLIC_ROOT}/perodua/rp/mvp-plans.xlsx {
     }
     proxy_pass http://odoo_http/perodua/rp/mvp-plans.xlsx;
 }
-location ~ "^${PUBLIC_ROOT}/uiux/api/(?:page/(?:spd-forecast|spd-forecast-adjustment)/bulk(?:-preview)?|page/wiz-generate-forecast/(?:new/fill|record(?:/[0-9]+(?:/(?:action|fill))?)?)|page/(?:spd-forecast|spd-forecast-generation-runs)/record/[0-9]+(?:/action)?|page/spd-season-events/record(?:/[0-9]+(?:/delete)?)?|forecast-parts/sku-boost)$" {
+location ~ "^${PUBLIC_ROOT}/uiux/api/(?:page/(?:spd-forecast|spd-forecast-adjustment)/bulk(?:-preview)?|page/wiz-generate-forecast/(?:new/fill|record(?:/[0-9]+(?:/(?:action|fill))?)?)|page/(?:spd-forecast|spd-forecast-generation-runs)/record/[0-9]+(?:/action)?|page/spd-season-events/record(?:/[0-9]+(?:/delete)?)?|page/drift-supplier-execution-pallets/(?:bulk(?:-preview)?|new/fill|record(?:/[0-9]+(?:/(?:action|confirm|delete|fill))?)?)|page/drift-supplier-execution-import-(?:cases|documentation)/record(?:/[0-9]+(?:/action)?)?|page/drift-supplier-execution-import-documentation/(?:new|record/[0-9]+)/fill|page/drift-supplier-execution-(?:documents|import-(?:shipment-documents|commercial-invoices))/record/[0-9]+(?:/action)?|page/sp-import-schedules/(?:(?:new|record/[0-9]+)/fill|record(?:/[0-9]+(?:/action)?)?)|page/spd-iddi-maintenance/record/[0-9]+/(?:action|confirm)|page/(?:drift-supplier-execution-pallet-lines|cs-inbound-receipts)/record/[0-9]+/action|page/operation-job-order-inbound/record/[0-9]+(?:/(?:action|confirm))?|page/wiz-receive-against-iddi/record(?:/[0-9]+(?:/action)?)?|page/op-manual-pos/(?:new/(?:fill|lines/order_line/preview)|record(?:/[0-9]+(?:/(?:action|fill|lines/order_line/preview))?)?)|page/sp-supplier-ncr/(?:new|record/[0-9]+)/fill|page/(?:cp-customer-ncr|sp-supplier-ncr)/(?:new/lines/line_ids/fill|record(?:/[0-9]+(?:/(?:action|delete|lines/line_ids/fill))?)?)|page/master-damage-types/record(?:/[0-9]+(?:/delete)?)?|page/supplier-pallet-material-zones/record(?:/[0-9]+)?|page/drift-operation-ihc-engineering-orders/record/[0-9]+(?:/(?:action|confirm))?|page/drift-supplier-execution-special-orders/record(?:/[0-9]+(?:/action)?)?|page/spd-job-orders/record/[0-9]+(?:/(?:action|confirm))?|ihp/[0-9]+/(?:configure|document/[0-9]+/(?:review|delete))|ihp/page/cx-ihc-eng-orders/[0-9]+/document/[0-9]+/delete|page/spd-demand-transfer/record/[0-9]+/(?:action|confirm)|page/spd-demand-loads/record(?:/[0-9]+(?:/(?:action|confirm))?)?|mvp-generation/generate|mvp-opening-balance/save|forecast-parts/sku-boost|users/(?:create|[0-9]+/(?:update|resend|reset|extend|deactivate|activate|unlock)))$" {
     default_type application/json;
     client_max_body_size 4m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/(?:page/master-warehouses/record(?:/[0-9]+(?:/(?:action|confirm))?)?|page/drift-master-part-status-by-branch/record/[0-9]+|warehouse-parts/[0-9]+/add|page/spd-customers/record/[0-9]+(?:/(?:action|confirm))?|page/cp-customers/record/[0-9]+|page/(?:cp-customer-delivery-locations|sync-customer-ranks|master-customer-bulk-delivery-setups|drift-master-customer-locations)/record(?:/[0-9]+)?|page/spd-suppliers/record/[0-9]+(?:/(?:action|confirm))?|page/sp-suppliers/record/[0-9]+|page/sp-agents/record(?:/[0-9]+)?|page/sp-material-documents/(?:new/fill|record/[0-9]+/(?:action|fill))|page/sp-service-parts-notices/record(?:/[0-9]+(?:/(?:action|confirm))?)?|page/(?:sx-material-documents|sx-service-parts-notices)/record/[0-9]+/action|page/(?:wiz-material-supplier-reject|sx-spn-supplier-review)/record/[0-9]+(?:/action)?|page/sx-new-material-document/record(?:/[0-9]+(?:/action)?)?|page/spd-bom-list/record(?:/[0-9]+(?:/action)?)?|page/spd-customer-packaging/record(?:/[0-9]+)?|page/spd-products/(?:(?:new|record/[0-9]+)/fill|record(?:/[0-9]+(?:/(?:action|confirm|dated-values/(?:preview|[0-9]+/delete)|line/[a-z0-9_]+/[0-9]+/action))?)?)|page/wiz-part-ebs-supplier/record/[0-9]+(?:/action)?|page/(?:drift-master-box-sizes|drift-master-part-materials|drift-master-purchase-order-types|drift-master-unit-measures|drift-master-vehicle-models|master-customer-classifications|master-customer-types|master-delivery-methods|master-export-ports|master-geo-zones|master-holiday-types|master-order-cycles|master-order-types|master-payment-methods|master-supplier-types|sync-supplier-classifications)/record(?:/[0-9]+)?|page/drift-master-part-routings/(?:record(?:/[0-9]+)?|run/[a-z0-9-]+)|page/drift-master-product-sub-categories/record(?:/[0-9]+(?:/action)?)?|page/(?:master-parts-categories|master-parts-types)/record(?:/[0-9]+(?:/(?:action|confirm))?)?|page/master-public-holidays/record(?:/[0-9]+(?:/delete)?)?|page/op-export-inco-terms/record/[0-9]+|page/(?:spd-customer-calendars|spd-supplier-calendars|spd-warehouse-calendars)/record(?:/[0-9]+(?:/line/[a-z0-9_]+/[0-9]+/action)?)?)$" {
+    default_type application/json;
+    client_max_body_size 4m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/(?:page/spd-retail-price-lists/record(?:/[0-9]+(?:/action)?)?|page/master-discounts/record(?:/[0-9]+)?|page/[a-z0-9-]+/record/[0-9]+/message|alerts/read(?:-all)?|page/spd-part-supersessions/record(?:/[0-9]+(?:/action)?)?)$" {
+    default_type application/json;
+    client_max_body_size 4m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/(?:page/backorder-po-generation/bulk(?:-preview)?|page/cp-customer-sales-orders/(?:new/(?:fill|lines/order_line/preview)|record(?:/[0-9]+(?:/(?:action|confirm|fill|lines/order_line/preview))?)?)|page/iss-order-runs/(?:run/[a-z0-9-]+|record/[0-9]+/(?:action|confirm))|page/iss-order-keys/record(?:/[0-9]+(?:/action)?)?|page/cp-credit-releases/record/[0-9]+(?:/action)?|page/export-payment-list/(?:new/fill|record/[0-9]+/(?:action|delete))|page/op-proforma-payment-slips/record/[0-9]+/action|page/spd-campaigns/(?:(?:new|record/[0-9]+)/lines/line_ids/(?:fill|preview)|record(?:/[0-9]+(?:/(?:action|line/[0-9a-z_]+/[0-9]+/action))?)?)|page/drift-master-campaign-assignment/(?:bulk(?:-preview)?|record(?:/[0-9]+(?:/action)?)?)|page/sales-target/record(?:/[0-9]+(?:/delete)?)?|page/wiz-campaign-reject/record/[0-9]+(?:/action)?|campaign-assignment/[0-9]+/assign)$" {
+    default_type application/json;
+    client_max_body_size 4m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/(?:ihp/(?:page/cx-ihc-eng-orders/)?[0-9]+/upload|page/(?:(?:wiz-iddi-line-import|wiz-manual-po-line-import|wiz-spn-line-import|wiz-bom-child-import|wiz-campaign-import)/record/[0-9]+(?:/action)?|(?:wiz-mvp-opening-balance-import|wiz-part-import|sp-label-printing|wiz-customer-rank-import|wiz-pricelist-import|wiz-sales-target-import)/record(?:/[0-9]+(?:/action)?)?))$" {
+    default_type application/json;
+    client_max_body_size 7m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/page/(?:drift-supplier-execution-import-document-checklist/record/[0-9]+|sp-material-documents/record(?:/[0-9]+)?|(?:sx-material-documents|sp-spn-eci-documents|sx-spn-supplier-review-file)/record/[0-9]+|(?:sx-import-document-upload|ax-k1-customs-upload)/record(?:/[0-9]+(?:/action)?)?|export-payment-list/record(?:/[0-9]+)?|op-proforma-payment-slips/record/[0-9]+)$" {
+    default_type application/json;
+    client_max_body_size 12m;
+    if ($request_method !~ ^(GET|HEAD|POST)$) {
+        return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
+    }
+    rewrite "^${PUBLIC_ROOT}(/uiux/api/.*)$" $1 break;
+    proxy_pass http://odoo_http;
+}
+location ~ "^${PUBLIC_ROOT}/uiux/api/page/(?:sx-material-documents|sx-service-parts-notices)/record/[0-9]+/files(?:/[0-9]+/share)?$" {
+    default_type application/json;
+    client_max_body_size 91m;
     if ($request_method !~ ^(GET|HEAD|POST)$) {
         return 405 '{"code":"read_only","message":"RP is read-only.","data":null}';
     }

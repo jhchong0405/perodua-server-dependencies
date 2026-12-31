@@ -10,13 +10,13 @@ REPOSITORY=perodua-deploy.novutal.com/rp-service
 DATABASE=postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
 PLATFORM=linux/amd64
 APP_FILES="beside.yml beside.conf.template bootstrap.sql"
-COMMAND='' COMMIT='' SHA='' DRY_RUN=0 WORK=''
+COMMAND='' COMMIT='' SHA='' BRANCH='' DRY_RUN=0 WORK=''
 
 usage() {
     cat <<HELP
 Usage, on the Mac:
-       bash rp-image.sh build COMMIT [--repo DIR] [--dry-run]
-       bash rp-image.sh files COMMIT [--repo DIR] [--dry-run]
+       bash rp-image.sh build COMMIT [--branch NAME] [--repo DIR] [--dry-run]
+       bash rp-image.sh files COMMIT [--branch NAME] [--repo DIR] [--dry-run]
 
 build      Builds the images of the RP service for $PLATFORM from a commit of the
            application that is on origin/master: the stages application and refresh
@@ -27,8 +27,14 @@ build      Builds the images of the RP service for $PLATFORM from a commit of th
            application in rp-service/ are not those of the commit.
 files      Copies rp/beside.yml, rp/beside.conf.template and rp/bootstrap.sql of
            the commit into rp-service/, writes their hashes to files.sha256 and
-           the commit without images to release.env. Commit the result, then run
+           the commit without images to release.env. RP_ORACLE_QUERIES in that file
+           has the digest of each demand query in the Oracle adapter of the commit:
+           RP reads Oracle only with these queries. Commit the result, then run
            build.
+--branch   Takes a commit of the pushed branch NAME that is not on origin/master
+           yet, for a tested release that does not wait for its merge. The commit
+           must hold origin/master and have the same files in rp/migrations: a
+           migration that changes later would stop each following release.
 --repo     The clone of the application (default ~/Desktop/perodua). Only git
            objects are read from it, never its working files.
 --dry-run  Makes all checks and prints what the command would do. It builds,
@@ -53,10 +59,28 @@ take_lock() {
         || die 'Another run of rp-image.sh works on this Mac. Nothing was changed'
 }
 
+migrations() {
+    mkdir "$2"
+    app archive --format=tar "$1" rp/migrations | tar -x -C "$2" || die "The commit $1 has no rp/migrations"
+}
+
 check_commit() {
-    app fetch --quiet origin master < /dev/null || die "Cannot read origin/master of $REPO"
+    local master=refs/rp-image/master tip=refs/rp-image/master
+    set -- "+refs/heads/master:$master"
+    if [ -n "$BRANCH" ]; then
+        [ -z "$(app rev-parse --show-prefix)" ] || die "--repo must be the root of the clone: $REPO"
+        tip=refs/rp-image/branch
+        set -- "$@" "+refs/heads/$BRANCH:$tip"
+    fi
+    app fetch --quiet --no-write-fetch-head origin "$@" < /dev/null || die "Cannot read origin/${BRANCH:-master} of $REPO"
     SHA=$(app rev-parse --verify --quiet "$COMMIT^{commit}") || die "$COMMIT is not a commit of $REPO"
-    app merge-base --is-ancestor "$SHA" origin/master || die "The commit $SHA is not on origin/master"
+    app merge-base --is-ancestor "$SHA" "$tip" || die "The commit $SHA is not on origin/${BRANCH:-master}"
+    if [ -n "$BRANCH" ]; then
+        app merge-base --is-ancestor "$master" "$SHA" || die "The commit $SHA does not hold origin/master"
+        migrations "$master" "$WORK/migrations-master"
+        migrations "$SHA" "$WORK/migrations-commit"
+        diff -r "$WORK/migrations-master" "$WORK/migrations-commit" > /dev/null || die "The commit $SHA has other migrations than origin/master: merge it first"
+    fi
     local file stage
     for file in $APP_FILES Dockerfile Dockerfile.dockerignore; do
         app cat-file -e "$SHA:rp/$file" 2> /dev/null || die "The commit $SHA has no rp/$file"
@@ -64,6 +88,27 @@ check_commit() {
     for stage in application refresh; do
         app show "$SHA:rp/Dockerfile" | grep -E "^FROM .* AS $stage\$" > /dev/null || die "rp/Dockerfile of $SHA has no stage $stage"
     done
+}
+
+queries() {
+    local folder=integrations/iss_oracle_adapter/iss_oracle_adapter found
+    mkdir -p "$WORK/adapter"
+    app archive --format=tar "$SHA" "$folder" 2> /dev/null | tar -x -C "$WORK/adapter" 2> /dev/null || die "The commit $SHA has no Oracle adapter"
+    found=$(python3 -I -B - "$WORK/adapter/$folder" 2> "$WORK/queries.log" <<'READ'
+import sys
+from importlib import import_module
+from types import ModuleType
+
+package = ModuleType("adapter")
+package.__path__ = [sys.argv[1]]
+sys.modules["adapter"] = package
+link = import_module("adapter.db_config").DEFAULT_DB_LINK_EBS
+catalog = import_module("adapter.rp_datasets").RpCatalog(link)
+names = [f"rp_pos_demand_{kind}{channel}" for kind in ("", "centre_") for channel in ("norm", "stkmon", "camp")]
+print(",".join(f"{name}:{catalog.sha256(name)}" for name in names))
+READ
+) || die "The demand queries of $SHA cannot be read: $(tail -n 1 "$WORK/queries.log")"
+    printf 'RP_ORACLE_QUERIES=%s\n' "$found"
 }
 
 different_files() {
@@ -84,6 +129,7 @@ cmd_files() {
     for file in $APP_FILES; do app show "$SHA:rp/$file" > "$WORK/$file"; done
     (cd -- "$WORK" && for file in $APP_FILES; do printf '%s  %s\n' "$(hash_of < "$file")" "$file"; done > files.sha256)
     printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=\nRP_REFRESH_IMAGE=\nRP_DB_IMAGE=\n' "$SHA" > "$WORK/release.env"
+    queries >> "$WORK/release.env"
     for file in $APP_FILES files.sha256 release.env; do cp -- "$WORK/$file" "$KIT_DIR/$file"; done
     printf 'The files of %s are in %s. Changed: %s\n' "$SHA" "$KIT_DIR" "${changed:-none}"
 }
@@ -122,6 +168,7 @@ cmd_build() {
         printf 'Nothing was built or pushed.\n'
         return 0
     fi
+    queries > "$WORK/queries"
     docker info > /dev/null 2>&1 < /dev/null || die 'Docker does not answer on this Mac'
     mkdir "$WORK/source" "$WORK/database"
     app archive --format=tar "$SHA" | tar -x -C "$WORK/source"
@@ -136,6 +183,7 @@ cmd_build() {
     database=$(push "$tag-db")
     printf 'Put these lines into %s:\n' "$KIT_DIR/release.env" >&2
     printf 'RP_COMMIT=%s\nRP_SERVICE_IMAGE=%s\nRP_REFRESH_IMAGE=%s\nRP_DB_IMAGE=%s\n' "$SHA" "$service" "$refresh" "$database"
+    cat -- "$WORK/queries"
 }
 
 COMMAND=${1:-}
@@ -148,6 +196,9 @@ case $COMMAND in
 esac
 while [ $# -gt 0 ]; do
     case $1 in
+        --branch) [ $# -ge 2 ] || usage_error 'Missing value for --branch'
+                  [[ $2 =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $2 != *..* ]] || usage_error 'Give the name of a branch'
+                  BRANCH=$2; shift 2 ;;
         --repo) [ $# -ge 2 ] || usage_error 'Missing value for --repo'; REPO=$2; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -*) usage_error "Unknown option: $1" ;;

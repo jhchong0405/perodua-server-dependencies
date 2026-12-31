@@ -6,7 +6,7 @@ umask 077
 
 SCRIPT_PATH=$(realpath -- "${BASH_SOURCE[0]}")
 PROGRAM=${SCRIPT_PATH%/*}/rp-cut/cut.py
-DOMAINS='forecast seasons' PROJECTS='perodua-rp perodua-rp-uat'
+DOMAINS='forecast seasons demand' PROJECTS='perodua-rp perodua-rp-uat'
 COMMAND='' DOMAIN='' PROJECT='' NON_INTERACTIVE=0 GIVEN=() PASSED=()
 
 usage() {
@@ -14,6 +14,7 @@ usage() {
 Usage, on the App server:
        sudo bash rp-cut.sh key    --domain D --project P [--dry-run]
        sudo bash rp-cut.sh check  --domain D --project P --rights FILE [--at HH:MM]
+                                  [--history FILE --month FILE]
                                   [--owner-decision "TEXT"] [--dry-run]
        sudo bash rp-cut.sh cut    --domain D --project P --backup FILE
                                   [--owner-decision "TEXT"] [--dry-run]
@@ -23,7 +24,9 @@ Usage, on the App server:
 
 Gives one domain of Odoo to the RP service, or brings it back.
 
---domain   forecast, or seasons (Season Events).
+--domain   forecast, seasons (Season Events) or demand (Demand History: the demand loads
+           and Transfer Demand History). RP can own demand only while it owns forecast, so
+           demand goes to RP after forecast and comes back before it.
 --project  The RP service, as in rp-service.sh: perodua-rp (the App of /dev) or
            perodua-rp-uat (the App of /uat).
 
@@ -36,7 +39,13 @@ check      Reads each point that must be right before a cut, and prints one line
            each point: GO or STOP, and the reason. It changes nothing. When all other
            points are GO, it makes a dry run of the load if there is none of this day.
            It prints the closed time and the text for the users.
-           --rights FILE  The report of tools.odoo_exit.cut_rights.
+           --rights FILE  The report of tools.odoo_exit.cut_rights. For demand: the report
+                          of tools.odoo_exit.page_rights.
+           --history FILE, --month FILE  Only for demand, on a copy with the real rows: the
+                          report of tools.odoo_exit.demand_history, and the report of
+                          tools.odoo_exit.demand_month compare. Both must say EQUAL and
+                          name the rows that they compared. No decision passes a
+                          difference.
            --at HH:MM     The planned start (default: in one hour).
            --owner-decision "TEXT"  The owner permits a cut at the turn of a month and
                           with a proof that is not complete. TEXT has 10 characters or
@@ -54,7 +63,8 @@ cut        Needs a check with GO of the last 12 hours, and waits for its start t
 abort      Ends a cut that is not complete: Odoo is the owner again. It refuses when RP
            is the owner already.
 back       Brings the domain back to Odoo, on the same day or after weeks. RP first
-           sends its last changes, and both sides must be equal.
+           sends its last changes, and both sides must be equal. For forecast and
+           demand the pages of RP are away during the last comparison.
            --rp-lost  RP does not run any more. Odoo goes on with the last rows that
                       RP sent. It refuses while RP answers.
 status     Shows the last command with its steps, the owners, the guard and the check.
@@ -80,7 +90,7 @@ shift
 case $COMMAND in -h|--help|help) usage; exit 0 ;; esac
 while (($#)); do
     case $1 in
-        --domain|--project|--dir|--rp-dir|--config|--backup|--rights|--at|--owner-decision)
+        --domain|--project|--dir|--rp-dir|--config|--backup|--rights|--history|--month|--at|--owner-decision)
             (($# >= 2)) || usage_error "Missing value for $1"
             [[ -n $2 ]] || usage_error "Empty value for $1"
             case $1 in
@@ -108,7 +118,7 @@ allowed() {
 }
 case $COMMAND in
     key) allowed --dry-run ;;
-    check) allowed --rights --at --owner-decision --dry-run ;;
+    check) allowed --rights --history --month --at --owner-decision --dry-run ;;
     cut) allowed --backup --owner-decision --dry-run ;;
     abort) allowed --dry-run ;;
     back) allowed --rp-lost --dry-run ;;

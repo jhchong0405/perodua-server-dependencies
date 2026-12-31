@@ -26,8 +26,21 @@ DIFFERENCES = ("missing", "changed", "extra")
 PAGES = {
     "forecast": "Forecast (Summary), Forecast Adjustment, Generate Forecast and Forecast Generation Runs",
     "seasons": "Season Events",
+    "demand": "Demand Loads and Transfer Demand History",
 }
-NAMES = {"forecast": "Forecast", "seasons": "Season Events"}
+NAMES = {"forecast": "Forecast", "seasons": "Season Events", "demand": "Demand History"}
+ALL_PAGES = {
+    "forecast": "All other pages stay open.",
+    "seasons": "All other pages stay open.",
+    "demand": "In this time Forecast in RP takes no change, and Approve and Generate IDDI wait. All other pages stay open.",
+}
+CLOSING = {
+    "demand": "\nIn this time all pages of RP are away, Forecast too. A draft or a Dry-run of a demand load does not go to Odoo: make it again there.",
+}
+HISTORY = "rp.demand-history/2"
+MONTH = "rp.demand-month/2"
+MONTH_ROWS = ("demand", "fact", "line", "forecasts")
+REPORT_AGE = timedelta(hours=48)
 
 
 class Wrong(Exception):
@@ -220,7 +233,9 @@ def complete(proof, needs_days=True, decided=None):
 def rights(report, database, domain, at):
     if report.get("database") != database:
         raise Wrong(f"The report is of the database {report.get('database')}, not of {database}")
-    if domain not in (report.get("domains") or ()):
+    if domain == "demand" and not report.get("pages"):
+        raise Wrong("The report compared no page. For the demand history, give the report of tools.odoo_exit.page_rights")
+    if domain != "demand" and domain not in (report.get("domains") or ()):
         raise Wrong(f"The report has no page of {NAMES[domain]}")
     taken = moment(report.get("taken"), timezone.utc)
     if not timedelta(0) <= at - taken <= RIGHTS_AGE:
@@ -231,6 +246,54 @@ def rights(report, database, domain, at):
         users = {found.get("user") for found in report["differences"]}
         raise Wrong(f"{len(report['differences'])} differences between RP and Odoo for {len(users)} users")
     return f"0 differences for {report['users']} users, {len(report.get('known') or ())} known ones, {shown(taken)}"
+
+
+def equal_report(report, schema, name):
+    if report.get("schema") != schema:
+        raise Wrong(f"The file of --{name} is not a report of the demand: its schema is {report.get('schema')}, not {schema}")
+    if report.get("equal") is not True:
+        different = report.get("not_explained") if schema == HISTORY else report.get("different")
+        raise Wrong(f"The report of --{name} says NOT EQUAL: {different}. No decision passes a difference")
+    return report
+
+
+def is_count(value):
+    return type(value) is int and value > 0
+
+
+def is_zero(value):
+    return type(value) is int and value == 0
+
+
+def equal_history(report):
+    equal_report(report, HISTORY, "history")
+    open_ones = {name: report.get(name) for name in ("not_explained", "two_times") if not is_zero(report.get(name))}
+    if open_ones:
+        raise Wrong(f"The report of --history says NOT EQUAL: {open_ones}. No decision passes a difference")
+    loads, transfers = report.get("loads") or (), report.get("transfers") or ()
+    applied = [load["apply"] for load in loads if load.get("apply")]
+    rows = [sum(load.get(name) or 0 for load in applied) for name in ("rows_of_rp", "rows_of_odoo")]
+    if not all(map(is_count, rows)):
+        raise Wrong("The report of --history made no applied demand load of Odoo again and compared no row of one")
+    count = f"{len(loads)} loads, {len(applied)} of them applied, and {len(transfers)} transfers of Odoo made again"
+    return f"{count}, {rows[0]} rows in RP and {rows[1]} in Odoo, 0 differences without a reason"
+
+
+def equal_month(report, at):
+    equal_report(report, MONTH, "month")
+    sides = [report.get(name) or {} for name in ("before", "after")]
+    if not report.get("taken_over") or not report.get("whole") or [side.get("owner") for side in sides] != ["odoo", "rp"]:
+        raise Wrong("The report of --month does not compare the whole month with the demand of Odoo and with that of RP")
+    different, compared, after = (report.get(name) or {} for name in ("different", "compared", "compared_after"))
+    if not different or not all(map(is_zero, different.values())):
+        raise Wrong(f"The report of --month says NOT EQUAL: {different or 'no number'}. No decision passes a difference")
+    if compared != after or not all(is_count(compared.get(name)) for name in MONTH_ROWS):
+        raise Wrong(f"The report of --month does not have the same rows on both sides, or none: {compared} before, {after} after")
+    made = moment(sides[1].get("made_at"), timezone.utc)
+    if not timedelta(0) <= at - made <= REPORT_AGE:
+        raise Wrong(f"The month of --month was calculated at {shown(made)}. It must be of the last 48 hours before the cut")
+    month = str(sides[0].get("month"))[:7]
+    return f"the {compared['forecasts']} forecasts of {month} are equal with the demand of Odoo and of RP, {compared['demand']} demand rows on both sides"
 
 
 def backup(path, database, guard):
@@ -251,10 +314,11 @@ def backup(path, database, guard):
     return {"name": pairs["NAME"], "size": int(pairs["SIZE"]), "time": shown(taken)}
 
 
-def judged(code, report):
+def judged(code, report, needs_rows=False):
     rows = report.get("rows") or {}
     different = report.get("different")
-    if code or different or rows.get("rp") != rows.get("odoo"):
+    is_empty = needs_rows and not (is_zero(different) and is_count(rows.get("rp")))
+    if code or different or is_empty or rows.get("rp") != rows.get("odoo"):
         alarms = " ".join((report.get("alarms") or {}).values())
         refused = report.get("refused_by_odoo")
         raise Wrong(
@@ -276,7 +340,7 @@ def before_text(domain, at, minutes):
     return (
         f"{name} is read only from {start} for about {minutes} minutes. Save your work before {start}.\n"
         f"After that, the menu opens {name} in RP. The pages are: {PAGES[domain]}.\n"
-        "All other pages stay open."
+        f"{ALL_PAGES[domain]}"
     )
 
 
@@ -288,7 +352,7 @@ def after_text(domain, address):
 
 
 def closing_text(domain):
-    return f"{NAMES[domain]} goes back to Odoo. It is closed for about 15 minutes. Save your work now."
+    return f"{NAMES[domain]} goes back to Odoo. It is closed for about 15 minutes. Save your work now.{CLOSING.get(domain, '')}"
 
 
 def back_text(domain):
