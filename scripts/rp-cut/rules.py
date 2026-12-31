@@ -23,6 +23,7 @@ RESERVE = 1.2
 ROUND_MINUTES = 5
 MEGABYTE = 1024 * 1024
 DIFFERENCES = ("missing", "changed", "extra")
+NEWER_RULE = "newer_rule"
 PAGES = {
     "forecast": "Forecast (Summary), Forecast Adjustment, Generate Forecast and Forecast Generation Runs",
     "seasons": "Season Events",
@@ -166,6 +167,20 @@ def planned(text, base):
     return found if found >= base - timedelta(minutes=1) else found + timedelta(days=1)
 
 
+def named_by_release(report):
+    documents, rules = report.get("documents") or {}, report.get("rules") or {}
+    named = {page for page, found in (documents.get("pages") or {}).items() if found.get("door") == NEWER_RULE}
+    for part in (rules, rules.get("record_rules") or {}):
+        named.update(page for found in (part.get("changed") or {}).values() for page in found.get("pages") or ())
+    return named
+
+
+def closed_by_rule(report):
+    documents, named = report.get("documents") or {}, named_by_release(report)
+    reasons = {row.get("page"): row.get("reason") for row in documents.get("closed") or ()}
+    return [page for page in documents.get("closed_since_last_run") or () if page in named and reasons.get(page) == NEWER_RULE]
+
+
 def good_load(report, at):
     if report.get("state") != "swapped":
         raise Wrong(f"The last load has the state {report.get('state')}")
@@ -176,10 +191,12 @@ def good_load(report, at):
     different = [page["page"] for page in pages if any(page.get(name) for name in DIFFERENCES)]
     if different:
         raise Wrong(f"The last load has differences on {len(different)} pages: {', '.join(different[:5])}")
-    lost = (report.get("documents") or {}).get("closed_since_last_run")
+    known = closed_by_rule(report)
+    lost = [page for page in (report.get("documents") or {}).get("closed_since_last_run") or () if page not in known]
     if lost:
         raise Wrong(f"The last load closed pages that were open before: {', '.join(lost[:5])}")
-    return f"swapped, {len(pages)} pages equal, read at {shown(taken)}"
+    more = f". The release closes {len(known)} pages itself, because Odoo has a newer rule: {', '.join(known[:5])}" if known else ""
+    return f"swapped, {len(pages)} pages equal, read at {shown(taken)}{more}"
 
 
 def measured(report, day, newest):

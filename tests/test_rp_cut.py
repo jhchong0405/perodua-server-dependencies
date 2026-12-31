@@ -554,6 +554,33 @@ class Rules(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn(text, self.wrong(self.rules.good_load, {**report, **change}, self.at))
 
+    def test_a_page_that_the_release_closes_by_its_own_list_is_no_stop(self):
+        def judge(reason="newer_rule", lost=("spd-mvp",), **more):
+            closed = [{"page": page, "reason": reason} for page in lost]
+            report = {"state": "swapped", "taken": f"{DAY}T00:00:00+00:00", "pages": [{"page": "forecasts", "missing": 0, "changed": 0, "extra": 0}],
+                      "documents": {"closed_since_last_run": list(lost), "closed": closed, "pages": {}}, "rules": {"changed": {}}}
+            for name, values in more.items():
+                report[name].update(values)
+            return report, self.at
+
+        by_rule = {"rules": {"changed": {"mvp": {"pages": ["spd-mvp"]}}}}
+        by_page = {"documents": {"pages": {"spd-mvp": {"door": "newer_rule", "expected": 3}}}}
+        by_record_rule = {"rules": {"record_rules": {"closes": True, "changed": {"mvp_rule": {"state": "changed", "pages": ["spd-mvp"]}}}}}
+        for more in (by_rule, by_page, by_record_rule):
+            with self.subTest(more=more):
+                text = self.rules.good_load(*judge(**more))
+                self.assertIn("1 pages equal", text)
+                self.assertIn("The release closes 1 pages itself, because Odoo has a newer rule: spd-mvp", text)
+        cases = [
+            (dict(), "spd-mvp"), (dict(reason="differs", **by_rule), "spd-mvp"), (dict(reason="unread", **by_rule), "spd-mvp"),
+            (dict(documents={"pages": {"spd-mvp": {"door": "unread"}}}), "spd-mvp"),
+            (dict(lost=("spd-mvp", "sp-suppliers"), **by_rule), "sp-suppliers"),
+            (dict(documents={"closed": []}, rules=by_rule["rules"]), "spd-mvp"),
+        ]
+        for change, page in cases:
+            with self.subTest(change=change):
+                self.assertTrue(self.wrong(self.rules.good_load, *judge(**change)).endswith(f"closed pages that were open before: {page}"))
+
     def test_the_measured_load(self):
         steps = [{"step": "copy", "time": f"{DAY}T02:00:40+00:00", "seconds": 40.0}, {"step": "keep", "time": f"{DAY}T02:12:15+00:00", "seconds": None}]
         report, newest = {"state": "checked", "steps": steps}, self.time(f"{DAY}T09:00:00+08:00")
