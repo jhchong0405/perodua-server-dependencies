@@ -371,6 +371,9 @@ class App:
     def account(self, domain, name):
         return self.tables("account", domain, account=name)
 
+    def module(self, domain, name):
+        return self.tables("module", domain, module=name)
+
     def number_above(self, domain, floor, gap):
         return self.tables("number", domain, floor=floor, gap=gap)
 

@@ -32,7 +32,8 @@ ACCOUNT = """SELECT u.login, u.active, p.perodua_gateway_consumer, p.perodua_gat
 ACCOUNT_NAMES = ("login", "active", "consumer", "source", "kinds")
 OWNERS = """SELECT coalesce(jsonb_object_agg(domain, jsonb_build_object('owner', owner,
         'since', to_char(since, 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"'))), '{}') FROM public.perodua_domain_owner"""
-READS = ("look", "account")
+MODULE = "SELECT state, latest_version FROM public.ir_module_module WHERE name = %s"
+READS = ("look", "account", "module")
 FEED_NAMES = ("epoch", "last_number", "reported_at", "waiting", "refused", "oldest_waiting", "missing")
 TURN, PAUSE = 2, 0.5
 
@@ -87,6 +88,10 @@ def account(cursor, asked):
     return dict(zip(ACCOUNT_NAMES, one(cursor, ACCOUNT, asked["account"].split(".", 1)) or ()))
 
 
+def module(cursor, asked):
+    return dict(zip(("state", "version"), one(cursor, MODULE, (asked["module"],)) or (None, None)))
+
+
 def number(cursor, asked):
     domain = asked["domain"]
     before = one(cursor, f"SELECT last_value FROM {SEQUENCES[domain]}")[0]
@@ -133,7 +138,7 @@ def guard_off(conn, asked):
         return {"removed": removed, "guards": len(guards(cursor, asked["domain"]))}
 
 
-ACTIONS = {"look": look, "account": account, "number": number, "end_sessions": end_sessions}
+ACTIONS = {"look": look, "account": account, "module": module, "number": number, "end_sessions": end_sessions}
 
 
 def main():

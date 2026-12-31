@@ -1249,6 +1249,8 @@ def back(job):
     if not job.options.dry_run:
         job.run.limit(120)
         job.hold(OWN_LOCK[job.project])
+        job.run.limit(QUESTION)
+    need_code(job)
     if not goes_on:
         found = begin_lost(job) if lost else begin_back(job)
         before = job.state.data if job.state.is_open() else None
@@ -1284,6 +1286,22 @@ def back(job):
     if job.domain == "demand":
         job.say("Make a new Dry-run in Odoo before the next Apply: a Dry-run from before the cut does not know the rows of RP")
     return 0
+
+
+def need_code(job):
+    if job.domain not in rules.CODE:
+        return
+    name, again = rules.NAMES[job.domain], job.how("back", " --rp-lost" if job.options.rp_lost else "")
+    old_image = "start the image from before the deletion with its upgrade"
+    try:
+        is_there = rules.has_code(job.domain, job.app.module(job.domain, rules.CODE[job.domain][0]))
+    except (Wrong, ValueError) as error:
+        raise Wrong(
+            f"It is not known if this version of Odoo still has the code of {name}: {sentence(error)}. {UNCHANGED}."
+            f" Correct the cause, then run {again}. When the code is not there any more, first {old_image}"
+        ) from error
+    if not is_there:
+        raise Wrong(f"This version of Odoo does not have the code of {name} any more. {UNCHANGED}. First {old_image}, then run {again}")
 
 
 def owned_by_rp(job):

@@ -46,7 +46,8 @@ KEY_AGAIN = f"Run sudo bash rp-cut.sh key --domain forecast --project {PROJECT} 
 TURN = ("2026-12-30", "2026-12-31", "2027-01-04")
 WORLD = {
     "odoo": {"owner": None, "address": None, "since": None, "guard": False, "runs": 0, "demand_loads": 0, "rows": 5, "highest": 40, "number": 40,
-             "signals": 1, "feed": None, "missing": []},
+             "signals": 1, "feed": None, "missing": [],
+             "modules": {"perodua_forecast": ["installed", "19.0.1.118.0"], "perodua_demand_load": ["installed", "19.0.1.5.0"]}},
     "rp": {"owner": "odoo", "since": None, "number": 40, "runs": [], "requests": [], "waiting": [], "refused": 0, "up": True, "pages": True,
            "worker": "runs", "key": "there", "different": 0},
     "events": {"same": 3, "changed": [], "added": 0, "removed": []}, "account": ACCOUNT, "keys": {"odoo": "old", "rp": "old"}, "refuses": False,
@@ -369,6 +370,7 @@ def app():
     if asked["action"] in ("key", "account") and asked["account"] != "perodua_gateway.user_rp_forecast":
         wrong(f"the App got the account {asked['account']}")
     actions = {"look": look, "owner": change_owner, "number": number_above, "guard_off": take_guard_off, "key": take_key,
+               "module": lambda found, asked: dict(zip(("state", "version"), found["odoo"]["modules"].get(asked["module"], (None, None)))),
                "account": lambda found, asked: found["account"], "end_sessions": lambda found, asked: {"ended": 0}}
     found = step(f"app {asked['action']}", lambda found: actions[asked["action"]](found, asked))
     print(" Container demo Created", file=sys.stderr)
@@ -1824,6 +1826,8 @@ class Tables(unittest.TestCase):
             refused_count int, oldest_waiting timestamp);
         CREATE TABLE orm_signaling_stable(id serial PRIMARY KEY);
         CREATE TABLE ir_model_data(module text, name text, model text, res_id int);
+        CREATE TABLE ir_module_module(name text, state text, latest_version text);
+        INSERT INTO ir_module_module VALUES ('perodua_forecast', 'installed', '19.0.1.118.0'), ('perodua_demand_load', 'uninstalled', NULL);
         CREATE TABLE res_partner(id int, perodua_gateway_consumer bool, perodua_gateway_source text, perodua_gateway_kinds text);
         CREATE TABLE res_users(id int, login text, active bool, partner_id int);
         INSERT INTO ir_model_data VALUES ('perodua_gateway', 'user_rp_forecast', 'res.users', 7), ('perodua_gateway', 'user_rp_forecast', 'res.partner', 8);
@@ -1909,6 +1913,11 @@ class Tables(unittest.TestCase):
     def test_the_account_of_rp(self):
         self.assertEqual(self.ask("account", account="perodua_gateway.user_rp_forecast"), ACCOUNT)
         self.assertEqual(self.ask("account", account="perodua_gateway.user_rp_orders"), {})
+
+    def test_the_state_of_a_module(self):
+        for name, state, version in (("perodua_forecast", "installed", "19.0.1.118.0"), ("perodua_demand_load", "uninstalled", None), ("other", None, None)):
+            with self.subTest(name=name):
+                self.assertEqual(self.ask("module", module=name), {"state": state, "version": version})
 
     def test_the_next_forecast_is_above_each_number(self):
         for floor, gap, wanted in ((0, 0, 50), (90, 0, 90), (10, 0, 90), (90, 1000, 1090), (90, 1000, 1090)):
