@@ -205,7 +205,7 @@ class Days(DayCase):
                 self.assertEqual(self.run_script(*args).returncode, 2, self.outputs[-1])
 
 
-class Targets(DayCase):
+class TargetCase(DayCase):
     def setUp(self):
         super().setUp()
         self.with_adapter()
@@ -217,6 +217,8 @@ class Targets(DayCase):
         found["env"] = [*found["env"], f"ISS_WRITES_TARGETS={names}", "ISS_SERVE_RP_TARGETS=an_older_one", "PATH=/usr/bin"]
         self.set_state(adapters={adapter.HOST: found})
 
+
+class Targets(TargetCase):
     def test_the_list_of_a_day_is_proved_and_written(self):
         text = self.ok("tool", "targets", "B1", "--dry-run")
         self.assertIn(f"The adapter takes the list: {TARGETS.replace(',', ', ')}. This proof has no network and no login.", text)

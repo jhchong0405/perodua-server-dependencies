@@ -1,6 +1,7 @@
 import argparse
 import ast
 import json
+import os
 import re
 import shutil
 import sys
@@ -210,7 +211,7 @@ def point_services(job):
 def point_targets(job):
     answer = job.service.targets(job.names[0])
     if answer.code:
-        raise Wrong(f"{answer.last()} First run {job.kit(f'tool targets {job.names[0]}')}")
+        raise Wrong(" ".join(line for line in (answer.out + answer.err).splitlines() if line.strip()))
     return answer.last()
 
 
@@ -356,7 +357,7 @@ def services_on(job):
 
 def people_on(job):
     if not is_on(job, PEOPLE):
-        job.state.note(started=[*{*job.state.facts.get("started", ()), PEOPLE}])
+        job.state.note(started=[*dict.fromkeys([*job.state.facts.get("started", ()), PEOPLE])])
         job.service.background("on", PEOPLE)
     return "RP sends the users to WOM"
 
@@ -397,7 +398,8 @@ def services_after_back(job):
     found = f"stopped: {', '.join(stop) or 'none'}"
     if not stay:
         return found
-    return f"{found}. {', '.join(stay)} stay on: {text}. To stop them later: {job.kit(f'background off {chr(32).join(stay)}')}"
+    later = job.kit("background off " + " ".join(stay))
+    return f"{found}. {', '.join(stay)} stay on: {text}. To stop them later: {later}"
 
 
 def night_on(job):
@@ -829,6 +831,7 @@ def parsed(arguments):
 
 
 def main(arguments=None):
+    os.umask(0o077)
     options = parsed(sys.argv[1:] if arguments is None else arguments)
     return cut.serve(options, Day, COMMANDS, next_command, "rp-day.sh or rp-cut.sh")
 
