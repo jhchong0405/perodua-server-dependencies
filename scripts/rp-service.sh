@@ -35,16 +35,19 @@ GATEWAY=http://odoo:8069/perodua/api/v1
 ADAPTER=http://perodua-oracle-adapter2:8793
 ADAPTER_KEY=ISS_SERVE_RP_API_KEY_FILE KEY_FOLDER=/run/rp/adapter ADAPTER_FILE=''
 HELD_KEY=.key.held OLD_KEY=.key.old UNAPPROVED=5 PROOF=''
-BACKGROUND=(worker changes jobs)
+BACKGROUND=(worker changes jobs timed wom_people) WOM=https://stgisswom.perodua.com.my/api
+BACKGROUND_KEYS='RP_CHANGES_MEMORY|RP_JOBS|RP_JOBS_MEMORY|RP_TIMED_MEMORY|RP_PEOPLE_MEMORY|RP_WOM_ENDPOINT|RP_RPPC_MODE'
 LEDGER=forecast-proof.json PROOF_LIMIT=120
 DIFFERENT=2 WITH_DIFFERENCE=4
 STEADY_SECONDS=${PERODUA_RP_STEADY:-10}
 SETTINGS=(RP_HOST RP_PREFIX RP_PORT RP_ISSUER RP_HUB_BASE RP_APP_DIR RP_SOURCE_DATABASE RP_COMPANY
           RP_DB_MEMORY RP_API_MEMORY RP_WEB_MEMORY RP_MIGRATE_MEMORY RP_REFRESH_MEMORY RP_REFRESH_TIME RP_REFRESH_LIMIT
           RP_FREE_DISK RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
-          RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
+          RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT RP_TIMED RP_TIMED_MEMORY
+          RP_WOM_PEOPLE RP_PEOPLE_MEMORY RP_WOM_ENDPOINT RP_RPPC_MODE RP_POWER_RANGE RP_BATCH_RANGE)
 LATER=(RP_BACKUP_TIME RP_BACKUP_KEEP RP_WORKER RP_WORKER_MEMORY RP_GATEWAY_URL RP_ADAPTER_URL
-       RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT)
+       RP_CHANGES RP_CHANGES_MEMORY RP_JOBS RP_JOBS_MEMORY RP_REFRESH_WITHOUT RP_TIMED RP_TIMED_MEMORY
+       RP_WOM_PEOPLE RP_PEOPLE_MEMORY RP_WOM_ENDPOINT RP_RPPC_MODE RP_POWER_RANGE RP_BATCH_RANGE)
 RP_HOST=stgiss.perodua.com.my RP_PREFIX=/rp RP_PORT=18762
 RP_ISSUER=https://stgiss.perodua.com.my/dev/uiux/api/oidc RP_HUB_BASE=http://127.0.0.1:8110/dev
 RP_APP_DIR=/opt/perodua-app-demo RP_SOURCE_DATABASE=perodua_oracle2 RP_COMPANY=1
@@ -55,6 +58,11 @@ RP_BACKUP_TIME=01:00 RP_BACKUP_KEEP=7 UNSAVED=''
 RP_WORKER=off RP_WORKER_MEMORY=1g RP_GATEWAY_URL=
 RP_ADAPTER_URL=
 RP_CHANGES=off RP_CHANGES_MEMORY=384m RP_JOBS=off RP_JOBS_MEMORY=384m
+RP_TIMED=off RP_TIMED_MEMORY=384m RP_WOM_PEOPLE=off RP_PEOPLE_MEMORY=256m
+RP_WOM_ENDPOINT=
+RP_RPPC_MODE=
+RP_POWER_RANGE=
+RP_BATCH_RANGE=
 RELEASE=(RP_COMMIT RP_SERVICE_IMAGE RP_REFRESH_IMAGE RP_DB_IMAGE RP_ORACLE_QUERIES)
 RP_COMMIT='' RP_SERVICE_IMAGE='' RP_REFRESH_IMAGE='' RP_DB_IMAGE='' RP_WEB_IMAGE='' RP_ORACLE_QUERIES=''
 SOURCE_HOST='' SOURCE_PORT='' SOURCE_USER='' APP_NETWORK=''
@@ -86,6 +94,8 @@ Usage, on the App server:
        sudo bash rp-service.sh hub-entry [--config FILE] < PRESENT_VALUE
        sudo bash rp-service.sh gateway-key [--dry-run] < FILE
        sudo bash rp-service.sh adapter-key [--dry-run]
+       sudo bash rp-service.sh wom-key [--dry-run]
+       sudo bash rp-service.sh background on|off NAME... [--dry-run]
        sudo bash rp-service.sh alarms [--dry-run]
        sudo bash rp-service.sh api stop|start [--dry-run]
        sudo bash rp-service.sh owner forecast|demand odoo [--dry-run]
@@ -126,8 +136,11 @@ update     The same on an installed service, with new images, settings or files.
            are not the same later, update and alarms hold the key back, and RP reads
            nothing from Oracle until they are the same again. An empty
            RP_ADAPTER_URL takes the key out of RP again. RP_CHANGES=on runs the
-           reader of the changes of the App, and RP_JOBS=on runs the timed jobs of
-           RP. Both need the worker.
+           reader of the changes of the App, and RP_JOBS=on runs the interface jobs of
+           RP. RP_TIMED=on runs the timed worker, and RP_WOM_PEOPLE=on sends the users
+           to WOM. All need the worker. RP_WOM_ENDPOINT is the address of WOM, the same
+           as in the App, and wom-key gives RP the key of WOM. RP_POWER_RANGE and
+           RP_BATCH_RANGE are the own numbers of RP (FROM-TO) for rp-day.sh.
            RP_REFRESH_WITHOUT names the page sets of the release that a refresh leaves
            out, such as "stock export". Their pages are then closed in RP, and the
            refresh is shorter. Empty, the default, loads all sets. The command refuses
@@ -197,6 +210,12 @@ adapter-key
            Takes the present key of RP again from the file that the adapter reads. Run
            it after the adapter has a new key. RP needs no restart, and no command
            shows the key.
+wom-key    Takes the key of WOM from the App into the volume wom of RP. It refuses when
+           RP_WOM_ENDPOINT is not the WOM of the App. No command shows the key, and a
+           new key needs no restart.
+background on starts the background containers NAME (changes, jobs, timed or
+           wom_people), and off stops them. The other containers and the pages do not
+           stop. The choice stays after an update. rp-day.sh uses it.
 alarms     Reads the alarms of the worker and the last comparison one time, writes
            reports/alarms.json and prints one line for each change.
 api        stop takes the pages of RP away, and start brings them back. The worker
@@ -349,15 +368,19 @@ on() {
         worker) [[ $RP_WORKER == on ]] ;;
         changes) [[ $RP_CHANGES == on ]] ;;
         jobs) [[ $RP_JOBS == on ]] ;;
+        timed) [[ $RP_TIMED == on ]] ;;
+        wom_people) [[ $RP_WOM_PEOPLE == on ]] ;;
     esac
 }
+profile_of() { if [[ $1 == wom_people ]]; then echo people; else echo "$1"; fi; }
+memory_of() { if [[ $1 == wom_people ]]; then echo RP_PEOPLE_MEMORY; else echo "RP_${1^^}_MEMORY"; fi; }
 worker_on() { on worker; }
 adapter_on() { [[ -n $RP_ADAPTER_URL ]]; }
 compose_in() {
     local directory=$1 name more=()
     shift
     if [[ $1 != run && $1 != exec ]]; then
-        for name in "${BACKGROUND[@]}"; do ! on "$name" || more+=(--profile "$name"); done
+        for name in "${BACKGROUND[@]}"; do ! on "$name" || more+=(--profile "$(profile_of "$name")"); done
     fi
     "${LIMIT[@]}" docker compose --project-name "$PROJECT" --project-directory "$directory" --env-file "$directory/compose.env" \
         --file "$directory/beside.yml" --file "$directory/service.yml" "${more[@]}" "$@"
@@ -554,6 +577,7 @@ problem() {
     local base='^http://127\.0\.0\.1:[1-9][0-9]{0,4}(/[a-z0-9-]+)*$'
     local memory='^([1-9][0-9]{0,4})([mg])$' path='^/[A-Za-z0-9._/-]+$'
     local sets='^([a-z][a-z0-9_]{0,39}( [a-z][a-z0-9_]{0,39})*)?$'
+    local wom="^(https://($label\\.)+$label(:[1-9][0-9]{0,4})?/api)?\$" range='^([1-9][0-9]{0,17})-([1-9][0-9]{0,17})$'
     local gateway="^(http://$label:[1-9][0-9]{0,4}/perodua/api/v1)?\$" adapter='^(http://[a-z][a-z0-9_-]{0,62}:([1-9][0-9]{0,4}))?$'
     case $1 in
         RP_HOST) [[ $value =~ $host ]] || echo 'a full host name in lower case' ;;
@@ -578,7 +602,11 @@ problem() {
         RP_FREE_DISK) [[ $value =~ $memory ]] || echo 'a size, such as 10g' ;;
         RP_REFRESH_LIMIT) [[ $value =~ $number ]] && ((value >= 5 && value <= 600)) || echo 'a number of whole minutes, 5-600' ;;
         RP_REFRESH_WITHOUT) [[ $value =~ $sets ]] || echo 'the names of page sets with one space between them, such as stock export, or empty' ;;
-        RP_WORKER|RP_CHANGES|RP_JOBS) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
+        RP_WORKER|RP_CHANGES|RP_JOBS|RP_TIMED|RP_WOM_PEOPLE) [[ $value =~ ^(on|off)$ ]] || echo 'on or off' ;;
+        RP_WOM_ENDPOINT) [[ $value =~ $wom ]] || echo "the https address of WOM as in the App, such as $WOM, or empty" ;;
+        RP_RPPC_MODE) [[ $value =~ ^(off|mock)?$ ]] || echo 'off, mock or empty' ;;
+        RP_POWER_RANGE|RP_BATCH_RANGE)
+            [[ -z $value ]] || { [[ $value =~ $range ]] && ((BASH_REMATCH[1] <= BASH_REMATCH[2])); } || echo 'two numbers FROM-TO, such as 500000-599999, or empty' ;;
         RP_ADAPTER_URL)
             [[ $value =~ $adapter ]] && ((${BASH_REMATCH[2]:-1} <= 65535)) \
                 || echo "the address of the Oracle adapter by the name of its container, such as $ADAPTER" ;;
@@ -654,7 +682,7 @@ check_memory() {
         on "$name" || continue
         found=$(containers "$name") || die 'Docker does not answer. Nothing was changed'
         [[ -z $found ]] || continue
-        names+=("$name") sizes+=("RP_${name^^}_MEMORY") off+=("RP_${name^^}=off")
+        names+=("$name") sizes+=("$(memory_of "$name")") off+=("RP_${name^^}=off")
         found=${sizes[-1]} found=${!found}
         if [[ $found == *m ]]; then need=$((need + ${found%m})); else need=$((need + ${found%g} * 1024)); fi
     done
@@ -676,6 +704,7 @@ has_key() {
     [[ -n $folder && -s $folder/key ]]
 }
 gateway_key() { has_key gateway; }
+wom_key() { has_key wom; }
 make_key() { printf 'sudo bash rp-cut.sh key --domain forecast --project %s' "$PROJECT"; }
 app_containers() {
     docker ps --quiet --filter "label=com.docker.compose.project.working_dir=$RP_APP_DIR" --filter label=com.docker.compose.oneoff=False \
@@ -702,6 +731,8 @@ module_of() {
         worker) echo rp.forecast.worker ;;
         changes) echo rp.interfaces.change_worker ;;
         jobs) echo rp.interfaces.runner ;;
+        timed) echo rp.interfaces.timed_worker ;;
+        wom_people) echo rp.interfaces.wom_people ;;
         adapter) echo rp.interfaces.oracle.door ;;
     esac
 }
@@ -717,13 +748,15 @@ effect_of() {
     case $1 in
         worker) echo 'RP then calculates no run and sends no forecast to the App' ;;
         changes) echo 'The pages of RP then show the changes of the App after the next refresh' ;;
-        jobs) echo 'RP then starts no timed job' ;;
+        jobs) echo 'RP then starts no interface job' ;;
+        timed) echo 'RP then starts no timed job' ;;
+        wom_people) echo 'WOM then gets no change of a user from RP' ;;
     esac
 }
 check_worker() {
     local name found lines=()
     if ! worker_on; then
-        for name in changes jobs; do ! on "$name" || lines+=("RP_${name^^}=off"); done
+        for name in "${BACKGROUND[@]:1}"; do ! on "$name" || lines+=("RP_${name^^}=off"); done
         ! adapter_on || lines+=(RP_ADAPTER_URL=)
         ((${#lines[@]} == 0)) || die "RP_WORKER is off, and these settings need the worker. Use RP_WORKER=on, or put these lines too into the file of --config: ${lines[*]}. Nothing was changed"
     fi
@@ -740,8 +773,17 @@ check_worker() {
         || die "RP_WORKER is on, and RP_GATEWAY_URL is empty. Put RP_GATEWAY_URL=$GATEWAY into the file of --config. Nothing was changed"
     gateway_key \
         || die "RP_WORKER is on, and the key of the Gateway is missing. $(installed || printf 'First run %s with RP_WORKER=off. ' "$(how install)")Run: $(make_key). Nothing was changed"
+    check_wom
     find_app_network
     check_memory
+}
+check_wom() {
+    if [[ -z $RP_WOM_ENDPOINT ]]; then
+        ! on wom_people || die "RP_WOM_PEOPLE is on, and RP_WOM_ENDPOINT is empty. Put RP_WOM_ENDPOINT=$WOM into the file of --config. Nothing was changed"
+        return 0
+    fi
+    if ! on jobs && ! on timed && ! on wom_people; then return 0; fi
+    wom_key || die "RP_WOM_ENDPOINT is set, and the key of WOM is missing. First save the address with these services off, then run: $(how wom-key). Nothing was changed"
 }
 check_worker_image() {
     local name
@@ -1015,9 +1057,17 @@ compose_values() {
         "RP_SOURCE_USER=$SOURCE_USER" "RP_SOURCE_PASSWORD_FILE=$RP_APP_DIR/secrets/db_password"
     ! worker_on || printf '%s\n' "RP_WORKER_MEMORY=$RP_WORKER_MEMORY" "RP_GATEWAY_URL=$RP_GATEWAY_URL" "RP_APP_NETWORK=$APP_NETWORK"
     ! adapter_on || pairs RP_ADAPTER_URL
+    background_values
+}
+background_values() {
     ! on changes || pairs RP_CHANGES_MEMORY
     ! on jobs || pairs RP_JOBS RP_JOBS_MEMORY
+    ! on timed || pairs RP_TIMED_MEMORY
+    ! on wom_people || pairs RP_PEOPLE_MEMORY
+    [[ -z $RP_WOM_ENDPOINT ]] || pairs RP_WOM_ENDPOINT
+    [[ -z $RP_RPPC_MODE ]] || pairs RP_RPPC_MODE
 }
+saved_settings() { pairs "${SETTINGS[@]}" | grep -vxF -- "$UNSAVED"; }
 new_stage() {
     STAGE=$DEPLOY_DIR/.stage
     rm -rf -- "${DEPLOY_DIR:?}/.stage"
@@ -1031,7 +1081,7 @@ stage() {
     done
     install -m 0444 -- "$RELEASE_FILE" "$STAGE/release.env"
     install -m 0755 -- "$SCRIPT_PATH" "$STAGE/rp-service.sh"
-    pairs "${SETTINGS[@]}" | grep -vxF -- "$UNSAVED" > "$STAGE/rp-service.env"
+    saved_settings > "$STAGE/rp-service.env"
     compose_values > "$STAGE/compose.env"
     compose_in "$STAGE" --profile refresh config --quiet || die 'Docker Compose refuses the files of this release. The running service did not change.'
 }
@@ -1051,18 +1101,20 @@ wait_for_answer() {
         sleep 2
     done
 }
-start() {
-    local end LIMIT=(timeout -k 30 "$UP_SECONDS")
-    stop_worker --all || return 1
-    place_adapter_key || return 1
-    compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
-    wait_for_answer || return 1
-    worker_on || return 0
-    end=$((SECONDS + WAIT_SECONDS))
+steady() {
+    local end=$((SECONDS + WAIT_SECONDS))
     until worker_steady; do
         ((SECONDS < end)) || return 1
         sleep 2
     done
+}
+start() {
+    local LIMIT=(timeout -k 30 "$UP_SECONDS")
+    stop_worker --all || return 1
+    place_adapter_key || return 1
+    compose up --detach --no-build --force-recreate --remove-orphans < /dev/null || return 1
+    wait_for_answer || return 1
+    ! worker_on || steady
 }
 save_good() {
     local file good=$DEPLOY_DIR/$LAST_GOOD
@@ -1200,7 +1252,10 @@ plan() {
     printf '  start db, migrate, api and web, with one port: 127.0.0.1:%s\n' "$RP_PORT"
     ! worker_on || printf '  start the worker with %s of memory, in the network %s of the App, for %s\n' "$RP_WORKER_MEMORY" "$APP_NETWORK" "$RP_GATEWAY_URL"
     ! on changes || printf '  start changes, the reader of the changes of the App, with %s of memory\n' "$RP_CHANGES_MEMORY"
-    ! on jobs || printf '  start jobs, the timed jobs of RP, with %s of memory\n' "$RP_JOBS_MEMORY"
+    ! on jobs || printf '  start jobs, the interface jobs of RP, with %s of memory\n' "$RP_JOBS_MEMORY"
+    ! on timed || printf '  start timed, the timed jobs of RP, with %s of memory\n' "$RP_TIMED_MEMORY"
+    ! on wom_people || printf '  start wom_people, the users of RP for WOM, with %s of memory\n' "$RP_PEOPLE_MEMORY"
+    [[ -z $RP_WOM_ENDPOINT ]] || printf '  use WOM at %s\n' "$RP_WOM_ENDPOINT"
     [[ -z $ADAPTER_FILE ]] || printf '  take the key of RP from %s, prove it at %s, and save it in the volume %s_adapter\n' "$ADAPTER_FILE" "$RP_ADAPTER_URL" "$PROJECT"
     printf '  write and start the timers %s in %s (refresh at %s KL, and at %s KL when it is still missing)\n' "${TIMERS[*]}" "$UNIT_DIR" \
         "$RP_REFRESH_TIME" "$(again_time "$RP_REFRESH_TIME")"
@@ -1825,6 +1880,94 @@ cmd_adapter_key() {
     printf 'The key of the Oracle adapter is saved. Only the user %s of the containers can read it. RP uses it from its next question.\n' "$IMAGE_UID"
 }
 
+app_setting() { sed -n "s/^$1=//p" "$DEPLOY_DIR/compose.env"; }
+ask_app() {
+    local name given=()
+    for name in HOST PORT USER DATABASE; do given+=(--env "SOURCE_$name=$(app_setting "RP_SOURCE_$name")"); done
+    quick docker run --rm --init -i --pull never --log-driver none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --network "${PROJECT}_source" --volume "$(app_setting RP_SOURCE_PASSWORD_FILE):/run/source/db_password:ro" \
+        --env SOURCE_PASSWORD_FILE=/run/source/db_password "${given[@]}" --entrypoint python "$RP_REFRESH_IMAGE" - "$1" < "$CHECKS"
+}
+cmd_wom_key() {
+    local found
+    lock
+    open_deployment
+    worker_on || die "RP_WORKER is off, and only its services send to WOM. Put RP_WORKER=on into a file and run $(how update) --config FILE. Nothing was changed"
+    [[ -n $RP_WOM_ENDPOINT ]] || die "RP_WOM_ENDPOINT is empty. Put RP_WOM_ENDPOINT=$WOM into a file and run $(how update) --config FILE. Nothing was changed"
+    found=$(ask_app wom-place) || die 'The App does not say its WOM (above). Nothing was changed.'
+    [[ $found == "$RP_WOM_ENDPOINT" ]] || die "RP_WOM_ENDPOINT=$RP_WOM_ENDPOINT is not the WOM of the App: the App uses $found. Nothing was changed"
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: wom-key would take the key of %s from the App, and save it in the volume %s_wom. Nothing was changed.\n' "$found" "$PROJECT"
+        return 0
+    fi
+    save_key wom < <(ask_app wom-token) || die 'The key was not saved (above). A present key stays.'
+    printf 'The key of WOM (%s) is saved. Only the user %s of the containers can read it.\n' "$found" "$IMAGE_UID"
+}
+
+deployed_has() { grep -qx "  $1:" "$DEPLOY_DIR/beside.yml"; }
+stop_these() {
+    local name found ids=()
+    for name; do
+        found=$(containers "$name" --all) || return 1
+        [[ -z $found ]] || mapfile -t -O "${#ids[@]}" ids <<< "$found"
+    done
+    ((${#ids[@]})) || return 0
+    quick docker stop -t 30 "${ids[@]}" > /dev/null || return 1
+    quick docker rm --force "${ids[@]}" > /dev/null
+}
+save_background() {
+    new_stage
+    cp -p -- "$DEPLOY_DIR/rp-service.env" "$STAGE/settings.before" && cp -p -- "$DEPLOY_DIR/compose.env" "$STAGE/compose.before" || return 1
+    saved_settings > "$STAGE/rp-service.env" || return 1
+    { grep -vE "^($BACKGROUND_KEYS)=" "$DEPLOY_DIR/compose.env"; background_values; } > "$STAGE/compose.env" || return 1
+    mv -f -- "$STAGE/compose.env" "$DEPLOY_DIR/compose.env" && mv -f -- "$STAGE/rp-service.env" "$DEPLOY_DIR/rp-service.env"
+}
+background_before() {
+    mv -f -- "$STAGE/compose.before" "$DEPLOY_DIR/compose.env" && mv -f -- "$STAGE/settings.before" "$DEPLOY_DIR/rp-service.env"
+}
+cmd_background() {
+    local word=${ARGS[0]} name found names=() LIMIT=(timeout -k 30 "$UP_SECONDS")
+    lock
+    open_deployment
+    worker_on || die "RP_WORKER is off, and these containers need the worker. Put RP_WORKER=on into a file and run $(how update) --config FILE. Nothing was changed"
+    for name in "${ARGS[@]:1}"; do
+        found=$(containers "$name") || die 'Docker does not answer. Nothing was changed.'
+        if [[ $word == on ]]; then
+            deployed_has "$name" || die "The release ${RP_COMMIT:0:12} has no $name. First run $(how update) with a later release. Nothing was changed"
+            ! on "$name" || [[ -z $found ]] || continue
+        elif ! on "$name" && [[ -z $found ]]; then
+            continue
+        fi
+        names+=("$name")
+        printf -v "RP_${name^^}" '%s' "$word"
+    done
+    if ((${#names[@]} == 0)); then
+        printf 'These containers are %s already: %s. Nothing was changed.\n' "$word" "${ARGS[*]:1}"
+        return 0
+    fi
+    if [[ $word == on ]]; then
+        database_runs || die "The database of the RP service does not run. Run: $(how update). Nothing was changed"
+        check_wom
+        check_memory
+    fi
+    if ((DRY_RUN)); then
+        printf 'DRY-RUN: background would switch these containers %s: %s. Nothing was changed.\n' "$word" "${names[*]}"
+        return 0
+    fi
+    save_background || die "The settings in $DEPLOY_DIR were not saved (above). Run: $(how status)"
+    if [[ $word == off ]]; then
+        stop_these "${names[@]}" || die "The containers did not stop. Correct Docker, then run $(how "background off ${names[*]}") again"
+    elif ! compose up --detach --no-build --no-deps "${names[@]}" < /dev/null || ! steady; then
+        compose logs --no-color --tail 40 "${names[@]}" >&2 < /dev/null || true
+        background_before || warn "The settings before this command are not back. Run: $(how status)"
+        for name in "${names[@]}"; do printf -v "RP_${name^^}" off; done
+        stop_these "${names[@]}" || warn "These containers did not stop: ${names[*]}. Correct Docker"
+        die "These containers do not start (log above): ${names[*]}. They are off, and the others did not change"
+    fi
+    save_good
+    printf 'These containers are %s now: %s. The choice stays after an update.\n' "$word" "${names[*]}"
+}
+
 cmd_api() {
     local id
     lock
@@ -2210,7 +2353,7 @@ cmd_alarms() {
     if worker_on; then
         since=$(python3 "$CHECKS" alarms-since "$file")
         [[ -z $since ]] || more=(--since "$since")
-        if on changes || on jobs; then more+=(--until "$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')"); fi
+        if on changes || on jobs || on timed || on wom_people; then more+=(--until "$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')"); fi
         for name in "${BACKGROUND[@]}"; do
             if ! on "$name"; then
                 printf '%s \n' "${name^^}" >> "$TEMP_DIR/kit"
@@ -2301,6 +2444,13 @@ adapter_text() {
         printf 'set, answers. %s' "$text"
     fi
 }
+background_memory() {
+    local name size
+    for name in "${BACKGROUND[@]}"; do
+        size=$(memory_of "$name")
+        ! on "$name" || printf ', %s %s' "$name" "${!size}"
+    done
+}
 cmd_status() {
     local keys=$DEPLOY_DIR/keys/jwks.json code key timer reason pages
     open_deployment
@@ -2328,6 +2478,10 @@ cmd_status() {
     printf 'Adapter:  %s\n' "$(adapter_text)"
     printf 'Changes:  %s\n' "$(worker_text changes)"
     printf 'Jobs:     %s\n' "$(worker_text jobs)"
+    printf 'Timed:    %s\n' "$(worker_text timed)"
+    printf 'People:   %s\n' "$(worker_text wom_people)"
+    printf 'WOM:      %s\n' "${RP_WOM_ENDPOINT:-no address}"
+    printf 'WOM key:  %s\n' "$(if wom_key; then echo there; else echo missing; fi)"
     if alarms_on || [[ -f $DEPLOY_DIR/reports/alarms.json ]]; then
         printf 'Alarms:   %s\n' "$(python3 "$CHECKS" alarms-text "$DEPLOY_DIR/reports/alarms.json")"
     fi
@@ -2339,9 +2493,8 @@ cmd_status() {
     for timer in "${TIMERS[@]}"; do printf 'Timer:    %s: %s\n' "$timer" "$(timer_text "$timer")"; done
     backup_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-backup.timer"
     alarms_on || printf 'Timer:    %s: off, the default\n' "$PROJECT-alarms.timer"
-    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s%s%s%s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
-        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(! worker_on || printf ', worker %s' "$RP_WORKER_MEMORY")" \
-        "$(! on changes || printf ', changes %s' "$RP_CHANGES_MEMORY")" "$(! on jobs || printf ', jobs %s' "$RP_JOBS_MEMORY")"
+    printf 'Memory:   db %s, api %s, web %s, migrate %s, refresh %s%s\n' "$RP_DB_MEMORY" "$RP_API_MEMORY" "$RP_WEB_MEMORY" \
+        "$RP_MIGRATE_MEMORY" "$RP_REFRESH_MEMORY" "$(background_memory)"
     name_low_limit
     name_long_refresh 'The last refresh' "$(last USED)"
     reason=$(disk_problem "$DEPLOY_DIR")
@@ -2474,7 +2627,7 @@ case $COMMAND in
     install|update) allowed --config --release --dry-run ;;
     refresh) allowed --dry-run --timer --with-roll-lock --no-calculate --all ;;
     backup) allowed --dry-run --timer --with-roll-lock ;;
-    keys|stop|allow|timer|restore|gateway-key|adapter-key|alarms|api) allowed --dry-run ;;
+    keys|stop|allow|timer|restore|gateway-key|adapter-key|wom-key|background|alarms|api) allowed --dry-run ;;
     owner) allowed --dry-run --after-lost ;;
     tool)
         case ${ARGS[0]:-} in
@@ -2500,6 +2653,8 @@ elif [[ $COMMAND == timer ]]; then
         || usage_error 'timer needs on or off, and then refresh (the default), backup or alarms'
 elif [[ $COMMAND == api ]]; then
     [[ ${ARGS[*]} =~ ^(stop|start)$ ]] || usage_error 'api needs stop or start'
+elif [[ $COMMAND == background ]]; then
+    [[ ${ARGS[*]} =~ ^(on|off)(\ (changes|jobs|timed|wom_people))+$ ]] || usage_error 'background needs on or off, and then one or more of changes, jobs, timed and wom_people'
 elif [[ $COMMAND == owner ]]; then
     [[ ${ARGS[*]} == 'forecast odoo' || ${ARGS[*]} == 'demand odoo' ]] \
         || usage_error 'owner only gives the domain forecast or demand back: owner forecast odoo, or owner demand odoo. The owner rp comes from the App with the next refresh, and seasons has its own way back'
@@ -2561,6 +2716,8 @@ case $COMMAND in
     allow) cmd_allow ;;
     gateway-key) cmd_gateway_key ;;
     adapter-key) cmd_adapter_key ;;
+    wom-key) cmd_wom_key ;;
+    background) cmd_background ;;
     alarms) cmd_alarms ;;
     api) cmd_api ;;
     owner) cmd_owner ;;

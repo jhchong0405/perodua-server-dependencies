@@ -19,6 +19,9 @@ checks.py gateway-proof URL FILE  (the address of the Gateway and the saved key)
 checks.py adapter-key             (one line with the key of the Oracle adapter on the standard input)
 checks.py adapter-proof URL FILE QUERIES [oracle]
 checks.py queries hq|rppc QUERIES (the approved queries of one kind of demand load)
+checks.py wom-key                 (one line with the key of WOM on the standard input)
+checks.py wom-place               (in the refresh image: the address of WOM in the App)
+checks.py wom-token               (in the refresh image: the key of WOM in the App, for wom-key only)
 checks.py owners                  (the owner of each domain in the App, in the container refresh)
 checks.py left-out NAMES OWNED      (in the refresh image: the page sets that a load leaves out, the domains of RP)
 checks.py left-out-text FOLDER NAMES (the folder of the reports)
@@ -61,6 +64,9 @@ LOCKED = (
     " the account is locked, and only the database administrator of the client opens it."
 )
 OWNERS = "public.perodua_domain_owner"
+WOM_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{12,}")
+WOM_SETTING = "SELECT value FROM public.ir_config_parameter WHERE key = %s"
+WOM_PLACE, WOM_WORD = "perodua_integration.endpoint.WOM", "perodua_integration.auth_token.WOM"
 NEEDED = {
     "forecast": {
         "planning": "it has the forecast runs of the App, and the check of a refresh stops without it",
@@ -362,7 +368,7 @@ def adapter_proof(root, path, wanted, more=None):
     return said + (opened(root, sign_in) if more else "")
 
 
-def owners():
+def in_app(work, problem):
     import psycopg
 
     place = {
@@ -375,12 +381,40 @@ def owners():
     try:
         with psycopg.connect(**place, connect_timeout=ANSWER_SECONDS) as conn:
             conn.read_only = True
-            if conn.execute(f"SELECT to_regclass('{OWNERS}')").fetchone()[0] is None:
-                return None
-            found = conn.execute(f"SELECT domain, owner FROM {OWNERS} ORDER BY domain").fetchall()
+            return work(conn)
     except psycopg.Error as error:
-        raise ValueError(f"The database of the App does not say who owns each domain: {error}") from error
+        raise ValueError(f"{problem}: {error}") from error
+
+
+def owners_of(conn):
+    if conn.execute(f"SELECT to_regclass('{OWNERS}')").fetchone()[0] is None:
+        return None
+    found = conn.execute(f"SELECT domain, owner FROM {OWNERS} ORDER BY domain").fetchall()
     return "\n".join(f"{domain} {owner}" for domain, owner in found) or None
+
+
+def owners():
+    return in_app(owners_of, "The database of the App does not say who owns each domain")
+
+
+def wom_setting(key, missing):
+    row = in_app(lambda conn: conn.execute(WOM_SETTING, (key,)).fetchone(), "The database of the App does not give its settings of WOM")
+    value = (row[0] or "").strip() if row else ""
+    if not value:
+        raise ValueError(missing)
+    return value
+
+
+def wom_place():
+    return wom_setting(WOM_PLACE, "The App has no address of WOM. Set it on the page Integrations of Odoo first.")
+
+
+def wom_token():
+    return wom_setting(WOM_WORD, "The App has no key of WOM. Save it in Odoo first: RP sends nothing to WOM without a key.")
+
+
+def wom_key(stream):
+    return one_line(stream, WOM_TOKEN, "The key of WOM is not one line of 12 or more letters, digits and . _ ~ + / = -.")
 
 
 def without_need(domains, names):
@@ -569,6 +603,12 @@ def main(arguments):
         return adapter_proof(*arguments[1:])
     if len(arguments) == 3 and arguments[0] == "queries" and arguments[1] in DEMAND:
         return queries(*arguments[1:])
+    if arguments == ["wom-key"]:
+        return wom_key(sys.stdin.buffer)
+    if arguments == ["wom-place"]:
+        return wom_place()
+    if arguments == ["wom-token"]:
+        return wom_token()
     if arguments == ["owners"]:
         return owners()
     if len(arguments) == 3 and arguments[0] == "left-out":

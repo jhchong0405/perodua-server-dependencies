@@ -158,6 +158,23 @@ services:
     pids_limit: 100
     oom_score_adj: 1000
     logging: *logging
+  timed:
+    image: ${RP_REFRESH_IMAGE:?}
+    pull_policy: never
+    profiles: [timed]
+    networks: [source, app]
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
+    logging: *logging
+  wom_people:
+    image: ${RP_REFRESH_IMAGE:?}
+    pull_policy: never
+    profiles: [people]
+    cpus: 1
+    pids_limit: 100
+    oom_score_adj: 1000
+    logging: *logging
 networks:
   edge:
     driver_opts:

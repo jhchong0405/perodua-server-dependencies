@@ -525,7 +525,7 @@ class Background(AdapterCase):
         self.with_worker()
         self.on(**self.BOTH, RP_ADAPTER_URL=ADDRESS)
         output = self.deploy("update", "--dry-run")
-        self.assertIn("start changes, the reader of the changes of the App, with 384m of memory\n  start jobs, the timed jobs of RP, with 256m of memory\n", output)
+        self.assertIn("start changes, the reader of the changes of the App, with 384m of memory\n  start jobs, the interface jobs of RP, with 256m of memory\n", output)
         self.deploy("update")
         self.assertEqual([call["profiles"] for call in self.actions("up")], [["worker", "changes", "jobs"]])
         values = self.values()
@@ -545,7 +545,7 @@ class Background(AdapterCase):
         self.on(RP_CHANGES="off", RP_JOBS="off")
         output = self.deploy_output("update")
         self.assertIn("RP_CHANGES=off: this update stops the changes. The pages of RP then show the changes of the App after the next refresh", output)
-        self.assertIn("RP_JOBS=off: this update stops the jobs. RP then starts no timed job", output)
+        self.assertIn("RP_JOBS=off: this update stops the jobs. RP then starts no interface job", output)
         self.assertEqual(json.loads(self.state.read_text())["running"], ["db1", "api1", "web1", "worker1"])
         self.assertEqual({name for name in self.values() if "CHANGES" in name or "JOBS" in name}, set())
 

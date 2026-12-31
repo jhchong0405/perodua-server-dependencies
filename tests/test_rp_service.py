@@ -152,7 +152,8 @@ with open(os.environ["FAKE_LOADS"], "a") as lock:
 MARK = '{"schema": "rp.refresh-database/1", "live": "rp", "kind": "viewer", "run": "%s"}'
 CREATE = "CREATE DATABASE rp_restore TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8';\n"
 TOOLS = ("guard", "comparison", "proof", "demand-load", "demand-comparison")
-PROFILES = ("worker", "changes", "jobs")
+PROFILES = ("worker", "changes", "jobs", "timed", "people")
+BOXES = {"people": "wom_people"}
 KEYS = {"perodua-rp": "running", "perodua-rp-uat": "running of the second"}
 IDS = {"perodua-rp": ["db1", "api1", "web1"], "perodua-rp-uat": ["db2", "api2", "web2"]}
 
@@ -286,7 +287,7 @@ elif args[:1] == ["compose"]:
             json.dump(state, open(path, "w"))
             time.sleep(50)
         if status == 0:
-            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + [name + IDS[args[2]][0][-1] for name in entry["profiles"]]
+            state[KEYS[args[2]]] = IDS[args[2]][:1] if action[-1] == "db" else IDS[args[2]] + [BOXES.get(name, name) + IDS[args[2]][0][-1] for name in entry["profiles"]]
             state["halted"][args[2]] = []
     elif action[:4] == ["run", "--detach", "--no-deps", "-T"] and action[4] == "refresh" and action[5] in TOOLS:
         out, state["once"], state["tool"], state["result"] = "run1\n", ["run1"], action[5:], state["tool_code"]
@@ -349,7 +350,7 @@ elif args[:2] == ["exec", "-i"]:
     asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True)
     out, status = asked.stdout, asked.returncode
     sys.stderr.write(asked.stderr)
-elif args[:2] == ["inspect", "--format"] and args[-1].startswith(PROFILES):
+elif args[:2] == ["inspect", "--format"] and args[-1].startswith((*PROFILES, *BOXES.values())):
     status = 0
     now = state["worker_status"] if args[-1].startswith("worker") else state["other_status"].get(args[-1][:-1], "running")
     life = "exited" if any(args[-1] in names for names in state["halted"].values()) else now
@@ -369,6 +370,12 @@ elif args[:7] == ["run", "--rm", "--pull", "never", "--network", "none", "--entr
     if state["no_module"] in (True, args[args.index("-m") + 1]):
         sys.stderr.write("/usr/bin/python: No module named " + args[args.index("-m") + 1] + "\n")
         status = 1
+elif args[:3] == ["run", "--rm", "--init"] and args[-1] in ("wom-place", "wom-token"):
+    given = dict(args[place + 1].split("=", 1) for place, word in enumerate(args) if word == "--env")
+    given["SOURCE_PASSWORD_FILE"] = args[args.index("--volume") + 1].split(":")[0]
+    asked = subprocess.run([sys.executable, "-", args[-1]], input=sys.stdin.read(), env={**os.environ, **given}, capture_output=True, text=True)
+    out, status = asked.stdout, asked.returncode
+    sys.stderr.write(asked.stderr)
 elif args[:3] == ["run", "--rm", "--init"] and "left-out" in args:
     words = args[args.index("-"):]
     asked = subprocess.run([sys.executable, *words], input=sys.stdin.read(), capture_output=True, text=True, cwd=os.environ["PYTHONPATH"])
@@ -465,8 +472,8 @@ class Found:
 class Connection:
     read_only = False
 
-    def __init__(self, owners):
-        self.owners = owners
+    def __init__(self, owners, settings):
+        self.owners, self.settings = owners, settings
 
     def __enter__(self):
         return self
@@ -474,7 +481,9 @@ class Connection:
     def __exit__(self, *_):
         pass
 
-    def execute(self, text):
+    def execute(self, text, values=()):
+        if self.read_only and "public.ir_config_parameter" in text:
+            return Found([[self.settings[values[0]]] if values[0] in self.settings else None])
         assert self.read_only and "public.perodua_domain_owner" in text, text
         if "to_regclass" in text:
             return Found([[None if self.owners == "no table" else "perodua_domain_owner"]])
@@ -486,7 +495,7 @@ def connect(**given):
     assert given["password"] == os.environ["WANTED_PASSWORD"], "another password"
     if state["odoo_owners"] is None:
         raise Error(f"connection to {given['host']} port {given['port']} refused: {given['dbname']} for {given['user']}")
-    return Connection(state["odoo_owners"])
+    return Connection(state["odoo_owners"], state["app_settings"])
 '''
 FAKE_CARRY = r'''from collections import namedtuple
 
@@ -612,7 +621,7 @@ class Files(unittest.TestCase):
         self.assertNotIn("ports:", text)
         self.assertEqual((SOURCE / "beside.yml").read_text().count("    ports:\n"), 1)
         self.assertIn('  edge:\n    driver_opts:\n      com.docker.network.bridge.enable_ip_masquerade: "false"\n', text)
-        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 2, 4))
+        self.assertEqual((text.count("networks: [data, source]\n"), text.count("networks: [source, app]\n"), text.count("networks: [")), (2, 3, 5))
         self.assertTrue(text.endswith("  app:\n    external: true\n    name: ${RP_APP_NETWORK:-none}\n"))
 
     def test_the_worker_starts_only_with_its_profile(self):
@@ -623,11 +632,11 @@ class Files(unittest.TestCase):
         text = (SOURCE / "service.yml").read_text()
         blocks = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n)+)", text.split("\nservices:\n")[1].split("\nnetworks:\n")[0] + "\n"))
         self.assertEqual({name for name, block in blocks.items() if "    oom_score_adj: 1000\n" in block},
-                         {"db", "migrate", "api", "web", "refresh", "worker", "changes", "jobs"})
+                         {"db", "migrate", "api", "web", "refresh", "worker", "changes", "jobs", "timed", "wom_people"})
         self.assertEqual({name: re.findall(r"    profiles: \[(\w+)\]\n", block) for name, block in blocks.items() if "profiles" in block},
-                         {name: [name] for name in ("refresh", "worker", "changes", "jobs")})
+                         {**{name: [name] for name in ("refresh", "worker", "changes", "jobs", "timed")}, "wom_people": ["people"]})
         for limit in ("cpus", "pids_limit"):
-            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker", "changes", "jobs"})
+            self.assertEqual({name for name, block in blocks.items() if f"    {limit}: " in block}, {"db", "refresh", "worker", "changes", "jobs", "timed", "wom_people"})
 
 
 class Launch(unittest.TestCase):
@@ -936,7 +945,7 @@ class ServiceCase(unittest.TestCase):
             "saved_roles": ["rp_owner", "rp_app"], "pg_dump": 0, "pg_restore": 0, "lost_row": "", "swap_errors": 0, "swap_hangs": False, "slow_list": 0,
             "gateway": "", "halted": {}, "free_memory": 8 * GB, "worker_status": "running", "worker_log": [], "no_module": False,
             "adapters": {}, "adapter_address": "", "other_status": {}, "other_log": [], "page_sets": PAGE_SETS, "slow_load": 0,
-            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
+            "odoo_runs": [], "tool": [], "tool_code": 0, "tool_out": "", "answers": {}, "odoo_owners": "no table", "app_settings": {}, "rp_owners": "", "owner_row": "1 rp 0 0 0\n",
             "networks": {"app_default": "app", "app-uat_default": "app-uat", "shared": "proxy"},
             "odoo": {str(self.app): {"id": "odoo1", "project": "app", "networks": [["app_default", "app-odoo-1"], ["app_default", "odoo"]]},
                      str(self.tmp / "app-uat"): {"id": "odoo2", "project": "app-uat", "networks": [["shared", "odoo"], ["app-uat_default", "odoo"]]}}}))
@@ -2156,7 +2165,7 @@ class Worker(WorkerCase):
         status = self.ok("status")
         self.assertIn("Worker:   off\nGateway key: missing\n", status)
         self.assertIn("refresh 3g\n", status)
-        self.assertIn("Adapter:  off\nChanges:  off\nJobs:     off\n", status)
+        self.assertIn("Adapter:  off\nChanges:  off\nJobs:     off\nTimed:    off\nPeople:   off\nWOM:      no address\nWOM key:  missing\n", status)
         self.assertNotIn("Alarms:", status)
 
     def test_an_update_starts_the_worker(self):
