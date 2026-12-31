@@ -301,7 +301,7 @@ class Targets(TargetCase):
             (lambda: self.writes("svcpart_mvp,svcpart_mvp_lines"), "B1", "The setting ISS_WRITES_TARGETS of the adapter does not have: power_receipt_flag."),
             (lambda: self.writes(TARGETS, env=[*self.adapter()["env"], "ISS_WRITES_ENABLED=false"]), "B1", "its setting ISS_WRITES_ENABLED is off"),
             (lambda: self.writes(TARGETS), "A1", "This release has no owner day A1. Its owner days are: B1 B2."),
-            (lambda: (self.tmp / "modules/rp/interfaces/oracle/door.py").write_text(MODULES["rp/interfaces/oracle/door.py"].replace(', "svcpart_mvp_lines"', "")), "B1",
+            (lambda: (self.tmp / "modules/rp/interfaces/oracle/door.py").write_text(MODULES["rp/interfaces/oracle/door.py"].replace('"svcpart_mvp", "svcpart_mvp_lines"', '"svcpart_mvp",')), "B1",
              "ISS_SERVE_RP_TARGETS names svcpart_mvp without svcpart_mvp_lines"),
         ]
         for make, day, message in cases:

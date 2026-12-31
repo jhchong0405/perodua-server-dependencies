@@ -55,6 +55,7 @@ class Program(Calls, days.DayCase):
 
     @unittest.skipUnless(kit.IN_CONTAINER, "makes the roll locks in /root of a container")
     def test_a_day_that_writes_runs_under_the_locks_of_rp_day(self):
+        self.ok("refresh")
         for name in calls.ROLL_LOCKS:
             self.addCleanup((calls.ROOT / name).unlink, missing_ok=True)
             handle = calls.take(calls.ROOT / name)
