@@ -8,7 +8,7 @@ the App into a new database and then puts that database into service.
 | Part | Where |
 | --- | --- |
 | Folder | `/opt/perodua-rp` |
-| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs. With `RP_WORKER=on` also `worker`, and beside it `changes` with `RP_CHANGES=on` and `jobs` with `RP_JOBS=on` |
+| Compose project | `perodua-rp`: `db`, `migrate`, `api`, `web`, and `refresh` while it runs. With `RP_WORKER=on` also `worker`, and beside it `changes` with `RP_CHANGES=on`, `jobs` with `RP_JOBS=on`, `timed` with `RP_TIMED=on` and `wom_people` with `RP_WOM_PEOPLE=on` |
 | Port | `127.0.0.1:18762`, only for nginx on the same server |
 | Timers | `perodua-rp-refresh.timer` (02:30 KL time, and 04:30 when the refresh of 02:30 is missing), `perodua-rp-keys.timer` (each 5 minutes). `perodua-rp-backup.timer` and `perodua-rp-alarms.timer` are off by default |
 | Locks | One command of `rp-service.sh` for each service at a time. One `refresh`, `backup` or `restore` at a time on the server. `install`, `update`, `refresh`, `backup` and `restore` do not start while a roll holds `/root/grey-oracle.lock` or `/root/uat.lock` |
@@ -95,15 +95,22 @@ The script saves the settings in `/opt/perodua-rp/rp-service.env`.
 | `RP_ADAPTER_URL` | The address of the Oracle adapter of this App by the name of its container, such as `http://perodua-oracle-adapter2:8793`. Empty (default): RP reads nothing from Oracle. See [The Oracle adapter](#the-oracle-adapter) |
 | `RP_CHANGES` | `on` or `off` (default). `on` runs the container `changes`: it reads the changes of the App at once and compares the records of both sides. It needs the worker |
 | `RP_CHANGES_MEMORY` | The memory limit of `changes` (default 384m) |
-| `RP_JOBS` | `on` or `off` (default). `on` runs the container `jobs`: the timed jobs of RP and the queue of its Gateway. It needs the worker. A job works only when RP owns its domain |
+| `RP_JOBS` | `on` or `off` (default). `on` runs the container `jobs`: the interface jobs of RP and the queue of its Gateway. It needs the worker. A job works only when RP owns its domain |
 | `RP_JOBS_MEMORY` | The memory limit of `jobs` (default 384m) |
+| `RP_TIMED` | `on` or `off` (default). `on` runs the container `timed`: the work of RP that has a time. It needs the worker |
+| `RP_TIMED_MEMORY` | The memory limit of `timed` (default 384m) |
+| `RP_WOM_PEOPLE` | `on` or `off` (default). `on` runs the container `wom_people`: it sends the users of RP to WOM. It needs the worker and `RP_WOM_ENDPOINT` |
+| `RP_PEOPLE_MEMORY` | The memory limit of `wom_people` (default 256m) |
+| `RP_WOM_ENDPOINT` | The address of WOM, the same as in the App: `https://HOST/api`. Empty by default. See [WOM](#wom) |
+| `RP_RPPC_MODE` | `off`, `mock` or empty (default). The mode of the interface to the RPPCs in `jobs` and `timed` |
+| `RP_POWER_RANGE`, `RP_BATCH_RANGE` | The own numbers of RP, `FROM-TO`, for POWER and for the batches to Oracle. Empty by default. `rp-day.sh` gives them to an owner day |
 
 When the server has no memory left, the kernel stops the containers of this
 service before the App. The database has at most 2 CPUs and the refresh 1 CPU.
 
 The database makes its two passwords at its first start and keeps them in Docker
-volumes. Only the refresh container, the worker, `changes` and `jobs` have a way out of the
-networks of the service. All but `jobs` read the password file of the App, mounted read only.
+volumes. Only the refresh container, the worker, `changes`, `jobs`, `timed` and `wom_people` have a way out of the
+networks of the service. Only the first three read the password file of the App, mounted read only.
 
 ## 3. First refresh
 
@@ -434,6 +441,44 @@ restore on the same server keeps the volume. On a new server it is empty: Apply 
 Dry-run then fails with `The capture is unavailable.`, and a new Dry-run reads the rows again.
 RP removes no file of this volume. `uninstall --purge` removes it.
 
+### WOM
+
+`jobs`, `timed` and `wom_people` send to WOM with the key that the App has. RP takes it one time:
+
+1. Write a file with the address of WOM as in the App, and update the service. The three containers must
+   be off for this first time:
+
+   ```
+   RP_WOM_ENDPOINT=https://stgisswom.perodua.com.my/api
+   ```
+
+2. Take the key:
+
+   ```bash
+   sudo bash rp-service.sh wom-key --dry-run
+   sudo bash rp-service.sh wom-key
+   ```
+
+`wom-key` reads the key in the App and writes it into the volume `wom`, only for the user of the containers.
+No command, log or file shows it. It refuses when the App uses another WOM or has no key. When WOM has a new
+key, run it again. RP needs no restart.
+
+### Switch one container on or off
+
+```bash
+sudo bash rp-service.sh background on changes jobs timed --dry-run
+sudo bash rp-service.sh background on changes jobs timed
+sudo bash rp-service.sh background off timed
+```
+
+The other containers and the pages do not stop, and the choice stays after an update. A container that does
+not stay up goes off again, and the settings are as before. `rp-day.sh` uses these commands.
+
+### The program of the days
+
+`tool day`, `tool day-file`, `tool rights` and `tool targets` are the parts of
+[the switch days](rp-days.md). Use `rp-day.sh` for a day: it also makes the backups and holds the locks.
+
 ### Alarms
 
 `timer on alarms` starts `perodua-rp-alarms.timer`. Each 5 minutes it reads the `ALARM` and
@@ -451,7 +496,7 @@ or decision: they are in the journal and under `events` in the file, and they do
 
 | Code | Meaning |
 | --- | --- |
-| `WORKER`, `CHANGES`, `JOBS` | The container of the worker, `changes` or `jobs` does not run |
+| `WORKER`, `CHANGES`, `JOBS`, `TIMED`, `WOM_PEOPLE` | The container of the worker, `changes`, `jobs`, `timed` or `wom_people` does not run |
 | `ADAPTER` | RP cannot use the Oracle adapter. The text has the reason: see [The Oracle adapter](#the-oracle-adapter) |
 | `SETTINGS`, `ACCOUNT` | The address or the key is wrong, or the account has no right |
 | `SILENT` | The App does not answer |
@@ -748,10 +793,11 @@ An older kit also does not know the choice of `timer off`: its `update` starts t
 refresh timer again.
 
 `RP_BACKUP_TIME`, `RP_BACKUP_KEEP`, `RP_WORKER`, `RP_WORKER_MEMORY`, `RP_GATEWAY_URL`,
-`RP_ADAPTER_URL`, `RP_CHANGES`, `RP_CHANGES_MEMORY`, `RP_JOBS`, `RP_JOBS_MEMORY` and
+`RP_ADAPTER_URL`, `RP_CHANGES`, `RP_CHANGES_MEMORY`, `RP_JOBS`, `RP_JOBS_MEMORY`, `RP_TIMED`,
+`RP_TIMED_MEMORY`, `RP_WOM_PEOPLE`, `RP_PEOPLE_MEMORY`, `RP_WOM_ENDPOINT`, `RP_RPPC_MODE`, `RP_POWER_RANGE`, `RP_BATCH_RANGE` and
 `RP_REFRESH_WITHOUT` are in the saved settings only when they are not the default. Delete the lines that the older kit does
 not know before you run its `update`. Before that, run `timer off alarms` and `update` with
-`RP_ADAPTER_URL=`, `RP_CHANGES=off`, `RP_JOBS=off` and, for a kit without a worker, `RP_WORKER=off`
+`RP_ADAPTER_URL=`, `RP_CHANGES=off`, `RP_JOBS=off`, `RP_TIMED=off`, `RP_WOM_PEOPLE=off`, `RP_WOM_ENDPOINT=` and, for a kit without a worker, `RP_WORKER=off`
 from this kit: an older script does not stop these containers and does not remove the key.
 A `release.env` with `RP_ORACLE_QUERIES` also needs this kit or a later one. When the
 first service goes back to an older kit, no load of the second service starts, because the

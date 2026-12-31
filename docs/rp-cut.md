@@ -122,7 +122,7 @@ Each point gives one line with `GO` or `STOP`, and the reason:
 | `worker` | The worker runs, and the proof of [the key](#the-key-of-the-gateway) is good now: Odoo takes the saved key and refuses a wrong one. `--dry-run` makes no sign-in, so it does not prove the key |
 | `owner`, `guard` | The owner is `odoo` on both sides, and the guard is off |
 | `runs` | Odoo has no open forecast run and no open demand load |
-| `load` | The last nightly load has 0 differences and closed no page |
+| `load` | The last nightly load has 0 differences and closed no page. A page that the release closes by its own list, because Odoo has a newer rule, is no stop: the line names it |
 | `proof` | The proof is complete. For `/dev`, 5 good loads in a row are sufficient. See also [An owner decision](#an-owner-decision) |
 | `rights` | The report is not older than 24 hours at the start, with 0 differences |
 | `backups` | The timer is on, and the last good backup of RP is new |
