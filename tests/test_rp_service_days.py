@@ -108,14 +108,16 @@ class Days(DayCase):
         self.set_state(free={"/": 1024})
         self.assertIn("The day did not start. Free some space", self.day("go", "B1", "--apply").stderr)
         self.assertEqual(self.ran(), [])
+        self.assertEqual(self.day("abort", "B1", "--apply").returncode, 0)
         self.set_state(free={"/": 40 * kit.GB})
         self.change_setting("RP_REFRESH_WITHOUT=stock export")
-        for command in ("go", "back", "abort"):
+        result = self.day("go", "B1", "--apply")
+        self.assertEqual((result.returncode, self.ran()), (1, []))
+        self.assertIn("RP_REFRESH_WITHOUT=stock export leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file", result.stderr)
+        for command in ("back", "abort"):
             with self.subTest(command=command):
-                result = self.day(command, "B1", "--apply")
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("RP_REFRESH_WITHOUT=stock export leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file", result.stderr)
-                self.assertEqual(self.ran(), [])
+                self.assertEqual(self.day(command, "B1", "--apply").returncode, 0)
+                self.assertEqual(self.ran(), [["day", command, "B1", "--apply"]])
         self.assertEqual(self.day("check", "B1").returncode, 0)
 
     @unittest.skipUnless(kit.IN_CONTAINER, "makes the roll locks in /root of a container")

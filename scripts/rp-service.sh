@@ -2310,13 +2310,13 @@ tool_day() {
     gateway_key || die "The key of the Gateway is missing. Run: $(make_key). $stays"
     database_runs || die "The database of the RP service does not run. Run: $(how update). $stays"
     if day_writes; then
-        [[ -z $RP_REFRESH_WITHOUT ]] || die "RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file and run $(how update) --config FILE. $stays"
+        [[ ${WORDS[0]} != go || -z $RP_REFRESH_WITHOUT ]] || die "RP_REFRESH_WITHOUT=$RP_REFRESH_WITHOUT leaves page sets out, and a day needs all of them. Put RP_REFRESH_WITHOUT= into a file and run $(how update) --config FILE. $stays"
         started=$(now) minutes=$((2 * RP_REFRESH_LIMIT + DAY_REST))
         hold_loads "$started" "$stays"
         END=$((SECONDS + minutes * MINUTE))
         drop_unfinished
         reason=$(disk_problem "$DEPLOY_DIR")
-        [[ -z $reason ]] || die "$reason. $stays Free some space, or change RP_FREE_DISK"
+        [[ ${WORDS[0]} != go || -z $reason ]] || die "$reason. $stays Free some space, or change RP_FREE_DISK"
     fi
     END=$((SECONDS + minutes * MINUTE))
     run_once day "${WORDS[@]}" || code=$?

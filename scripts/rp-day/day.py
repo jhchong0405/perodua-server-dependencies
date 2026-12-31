@@ -700,7 +700,7 @@ def back(job):
         job.state.go_on()
         job.state.note(given=job.given)
     else:
-        first = [("service", cut.point_service), ("worker", cut.point_worker), ("sets", point_sets), ("roll", cut.point_roll)]
+        first = [("service", cut.point_service), ("worker", cut.point_worker), ("roll", cut.point_roll)]
         if wrong := cut.stops(cut.judge(job, first)):
             job.say(f"The way back does not start. These points are not ready: {', '.join(wrong)}. {cut.UNCHANGED}")
             return STOPPED
