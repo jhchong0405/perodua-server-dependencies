@@ -887,6 +887,7 @@ class Back(DayCase):
         self.assertIn(f"{files[0]} has the 3 rows of the MVPs of RP, and each of them was read again", text)
         self.assertIn(f"Values that users typed in the MVPs of RP are not in Odoo. They are in: {files[0]}, {files[1]}", (self.folder() / "log").read_text())
         self.assertEqual(self.changes()[:4], ["typed-plans", "timer off refresh", "day back B1 --apply", "typed-plans"])
+        self.assertIn("Values that you typed in an MVP in RP are not on these pages.", (self.folder() / "text-for-users.txt").read_text())
 
     def test_a_file_that_is_not_new_is_not_written_again(self):
         self.done()

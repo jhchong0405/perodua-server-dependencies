@@ -472,11 +472,13 @@ sudo bash rp-service.sh background off timed
 ```
 
 The other containers and the pages do not stop, and the choice stays after an update. A container that does
-not stay up goes off again, and the settings are as before. `rp-day.sh` uses these commands.
+not stay up goes away again, and the settings are as before. The same is true when the command is stopped.
+`background on` also starts a container that does not run although its setting says on. `rp-day.sh` uses these
+commands.
 
 ### The program of the days
 
-`tool day`, `tool day-file`, `tool rights` and `tool targets` are the parts of
+`tool day`, `tool day-file`, `tool rights`, `tool targets` and `tool typed-plans` are the parts of
 [the switch days](rp-days.md). Use `rp-day.sh` for a day: it also makes the backups and holds the locks.
 
 ### Alarms

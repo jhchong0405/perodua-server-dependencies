@@ -1675,7 +1675,7 @@ The classes `Key` and `KeyFaults` look for each key that `rp-cut.sh key` made in
 The proof of the key runs against a small HTTP server in the test. No test has a real Odoo.
 
 `test_rp_day.py` runs `rp-day.sh` with stand-ins for Docker, Odoo, `rp-service.sh` and the program of the days. The
-stand-in of the program knows only its command line, its exit codes and its last line. `test_rp_day_join.py` runs the
+stand-in of the program knows only its command line, its exit codes, its last line and the first line of its `status`. `test_rp_day_join.py` runs the
 calls of `rp-day.sh` against the real `rp-service.sh`. `test_rp_service_background.py` (the containers `timed` and
 `wom_people`, the key of WOM) and `test_rp_service_days.py` (`tool day`, `tool rights`, `tool targets`) use the fake Docker of
 `test_rp_service.py`. The class `Wom` looks for the key of WOM in all outputs, arguments and files.

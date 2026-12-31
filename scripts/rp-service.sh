@@ -2329,7 +2329,7 @@ tool_typed-plans() {
     local file code=0 LIMIT=(timeout -k 10 "$PLANS_SECONDS")
     database_runs || die "The database of the RP service does not run. Run: $(how update). No file was written."
     day_folder
-    file=/reports/$DAY_FILES/typed-plans-$(date '+%Y%m%d-%H%M%S').jsonl.gz
+    file=/reports/$DAY_FILES/typed-plans-$(date '+%Y%m%d-%H%M%S-%3N').jsonl.gz
     run_once --entrypoint python refresh -c "$(< "$CHECKS")" typed-plans "$file" "${ARGS[@]:1}" || code=$?
     [[ -z $LEFT ]] || warn 'The container of the command could not be stopped. Correct Docker'
     ((code == 0)) || die "The values that users typed in the MVPs of RP are in no file (above, exit $code)"

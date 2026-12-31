@@ -361,7 +361,10 @@ def closing_text(job, what):
 def back_text(job, what):
     if not job.is_owner:
         return f"The menu opens these pages in Odoo again: {what}. Close the page of RP if you still have it open."
-    return f"These pages take changes again: {what}.\nLoad an open page again before you work in it."
+    text = f"These pages take changes again: {what}.\nLoad an open page again before you work in it."
+    if TYPED_DAY in job.names and job.command == "back":
+        text += "\nValues that you typed in an MVP in RP are not on these pages. Ask for the list, and enter them again."
+    return text
 
 
 def check(job):

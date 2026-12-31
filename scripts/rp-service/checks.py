@@ -528,10 +528,9 @@ def written(lines, file):
         yield line
 
 
-def typed_plans(name, before=None):
+def saved_plans(part):
     import psycopg
 
-    path = Path(name)
     try:
         with psycopg.connect(os.environ["RP_ADMIN_DSN"], application_name="rp typed plans") as conn:
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
@@ -539,22 +538,26 @@ def typed_plans(name, before=None):
             conn.execute("SET LOCAL row_security = off")
             absent = absent_plans(conn)
             tables = [table for table in TYPED_PLANS if table not in absent]
-            with gzip.open(path, "xt", encoding="utf-8", newline="\n") as file:
-                live = rows_of(written(plan_lines(conn, tables), file))
-        with gzip.open(path, "rt", encoding="utf-8", newline="\n") as file:
-            kept = rows_of(line.removesuffix("\n") for line in file)
-        if kept.digest() != live.digest():
-            raise ValueError(f"The file has {sum(kept.count.values())} rows and RP has {sum(live.count.values())}, or they are not the same.")
+            with gzip.open(part, "wt", encoding="utf-8", newline="\n") as file:
+                return rows_of(written(plan_lines(conn, tables), file)), absent
     except psycopg.Error as error:
-        path.unlink(missing_ok=True)
         raise ValueError(f"RP does not give the rows of its MVPs: {error}") from error
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-    is_known = kept.digest() == before
-    if is_known:
-        path.unlink()
-    found = {"file": None if is_known else name, "rows": sum(kept.count.values()), "digest": kept.digest(), "tables": kept.count, "absent": absent}
+
+
+def typed_plans(name, before=None):
+    part = Path(f"{name}.part")
+    try:
+        live, absent = saved_plans(part)
+        with gzip.open(part, "rt", encoding="utf-8", newline="\n") as file:
+            kept = rows_of(line.removesuffix("\n") for line in file)
+        rows, digest = sum(kept.count.values()), kept.digest()
+        if digest != live.digest():
+            raise ValueError(f"The file has {rows} rows and RP has {sum(live.count.values())}, or they are not the same.")
+        if digest != before:
+            part.rename(name)
+    finally:
+        part.unlink(missing_ok=True)
+    found = {"file": None if digest == before else name, "rows": rows, "digest": digest, "tables": kept.count, "absent": absent}
     return json.dumps(found)
 
 

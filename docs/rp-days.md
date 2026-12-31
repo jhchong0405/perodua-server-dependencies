@@ -36,7 +36,8 @@ person. `P` is `perodua-rp` for `/dev` and `perodua-rp-uat` for `/uat`.
    ```
 
 4. Switch `jobs` on again if step 2 switched it off: `background on jobs`.
-5. Load all page sets, and read the end of the load:
+5. Load all page sets, and read the end of the load. The check of a day reads the report of the last good load,
+   and says STOP when that load left a page set out:
 
    ```bash
    sudo bash rp-service.sh refresh --project P
@@ -124,23 +125,29 @@ sudo bash rp-day.sh back B1 --project P
 sudo bash rp-day.sh back B1 --project P --apply
 ```
 
-- A day that is not complete, while RP does not own the data: `abort` in place of `back`.
+- A day that is not complete, while RP does not own the data: `abort` in place of `back`. `abort` refuses a day
+  that RP has already, and also page days that the menu opens in RP already.
 - No way back uses a backup. The numbers of Odoo go on above those of RP.
-- RP finishes the documents that a user made in RP. While such documents are open, `jobs` and `timed` stay
-  on, and the command names the later command that stops them.
+- RP finishes the documents that a user made in RP. While such documents of any owner day are open, `jobs` and
+  `timed` stay on, and the command names the later command that stops them.
 - `sudo bash rp-day.sh open B1 --project P` shows the open documents on both sides. Exit code 1 means that
   Odoo still has open documents of its own.
 
 | Day | Before and during its way back |
 | --- | --- |
 | Page day | Nothing. `--page PAGE` brings only one page back |
-| `B1` | Save the values that users typed in an MVP in RP: they do not go to Odoo. The program for it is `plans.py export` of the rehearsal |
+| `B1` | The values that users typed in an MVP in RP do not go to Odoo. The script writes them into a file before it changes anything, and again when a value changed until the end of the day. Its last lines and the log name the files. A person enters the values in Odoo |
 | `B2`, `B3`, `B4`, `BF` | Nothing. The script gives the number series back in the shell of Odoo |
 | `B5` | A person enters the changes of `B5-changes.csv` in Odoo and selects the records that Odoo sends: `--chosen FILE` |
 | `B6` | Close the sign-in of both systems: `--closed "WORDS"`. Let the web tier send the partner messages to Odoo: `--door "WORDS"`. An account that exists only in RP needs `--made FILE` |
 
 The files of the program are in `/opt/P/reports/days`. The path `/reports/days` in a line of the program is
 this folder.
+
+The typed values of `B1` are in `/opt/P/reports/day-files/typed-plans-TIME.jsonl.gz`. Each line has the name of a
+table of RP and one row as JSON: the plans, their lines, the allowances, the opening balances of a month and of
+a day, the notes and the reasons for no IDDI. The script reads the file again before it goes on. When the file
+is not complete, nothing goes back. The script deletes no such file.
 
 ## 6. The last day, B6
 
@@ -161,6 +168,7 @@ this folder.
 | A backup of both databases | `pg_dump` of the App with a proof that it can be read, and a backup of RP |
 | A step of `odoo_back.py` | Runs it in the shell of Odoo with the file of RP |
 | The number series | Gives them back in the shell of Odoo |
+| The typed values before the way back of `B1` | `rp-service.sh tool typed-plans` writes them into a file and reads it again |
 | `--names` and `--role-file` of `B6` | Runs the two scripts in the shell of Odoo |
 
 The backups of Odoo are in `/opt/perodua-rp-day/P/DAY/backups`. The script never deletes them. Remove an old

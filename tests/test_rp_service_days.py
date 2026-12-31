@@ -229,7 +229,7 @@ class TypedPlans(DayCase):
         found = json.loads(self.ok("tool", "typed-plans"))
         file, = self.files()
         self.assertEqual((found["file"], found["rows"], found["absent"], found["tables"]["mvp_line"]), (f"/reports/day-files/{file.name}", 3, [], 2))
-        self.assertRegex(file.name, r"^typed-plans-\d{8}-\d{6}\.jsonl\.gz$")
+        self.assertRegex(file.name, r"^typed-plans-\d{8}-\d{6}-\d{3}\.jsonl\.gz$")
         with gzip.open(file, "rt") as text:
             self.assertEqual(text.read().splitlines(), [f"{table} {row}" for table, rows in self.tables.items() for row in rows])
         self.assertEqual(stat.S_IMODE(file.parent.stat().st_mode), 0o700)

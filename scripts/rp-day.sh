@@ -37,9 +37,11 @@ go         Starts the containers that the day needs, switches the nightly load o
            the day and makes everything ready again. When the day does not take place,
            everything goes back by itself. When RP owns the data already, it stops, and
            the same command goes on at that step.
-abort      Ends a go that is not complete, while RP does not own the data.
+abort      Ends a go that is not complete, while RP does not own the data. It refuses a day
+           that RP has already.
 back       Brings the day back to Odoo. Bring the days back in the opposite order. The
-           containers of RP that finish documents of RP stay on.
+           containers of RP that finish documents of RP stay on. For B1 it first writes the
+           values that users typed in an MVP in RP into a file, and names the file.
 status     Shows the last command with its steps, the day and the containers. While a
            command runs, it shows the last lines of it.
 open       Shows the open documents of each owner day in Odoo and in RP.
@@ -57,7 +59,7 @@ Options of the day, one value each. The file options are files on this server:
   back of B5 and B6: --chosen FILE  --closed "TEXT"  --made FILE  --odoo-report FILE
 The number ranges come from RP_POWER_RANGE and RP_BATCH_RANGE of the settings when they
 are not given. The script makes --rights, --backups, --names, --role-file and
---odoo-report itself. Words after -- go to the program of the days unchanged.
+--odoo-report itself. Words after -- go to the program of the days unchanged. --apply is not one of them.
 
 The state, the log, the backups of Odoo and the text for the users are in
 /opt/perodua-rp-day/P/DAY.
